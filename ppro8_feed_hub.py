@@ -1,0 +1,700 @@
+"""
+PPro8 Feed Hub — 唯一的 PPro8 订阅/数据采集进程
+=====================================================
+
+背景:
+    market_monitor_clean.py / l2_alert_writer.py / ohlc_writer.py /
+    volatility_tracker.py 这四个程序过去各自独立向 PPro8 发送
+    Register / SetOutput / Deregister，且同时监控重叠的股票。
+
+    PPro8 的这些命令只用 symbol+feedtype(+region) 定位，协议里没有任何
+    客户端标识字段，无法证实服务端是否按"引用计数"管理多个调用者的
+    注册状态。一旦不是引用计数(更可能是全局唯一状态)，多进程并发调用
+    会出现以下问题:
+      - 进程A的 SetOutput 把同一 symbol+feedtype 的推送目标静默改到
+        自己的端口，进程B原来的端口收不到数据(无报错,纯粹断流)。
+      - 任意进程退出时的 Deregister 会把其他还在运行的进程依赖的
+        同一 symbol+feedtype 也注销掉。
+
+    本进程是解决方案: 全局只有这一个进程对 PPro8 发订阅相关命令、
+    只有这一个进程绑定 UDP 端口监听 TOS/L2/L1。所有数据写入 Redis，
+    其他程序改为纯读 Redis，不再触碰 PPro8 的订阅状态。
+
+数据写入 Redis 的结构(见 REDIS KEY 设计 一节):
+    ppro8:l1:{symbol}        Hash    {bid, ask, last, ts}
+    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq"
+    ppro8:l2:{symbol}:asks   Hash    同上
+    ppro8:lv1:{symbol}       Hash    {open,high,low,last,volume,ts} (GetLv1快照)
+    ppro8:tos:{symbol}       Stream  每条 {price,size,ts,market_time,
+                                     condition,tick,mmid,side}
+    ppro8:hub:heartbeat      String  本进程心跳时间戳(消费方可判断hub是否存活)
+    ppro8:hub:symbols        Set     当前实际订阅的股票全集
+
+用法:
+    python ppro8_feed_hub.py --file BL.txt
+    python ppro8_feed_hub.py --file BL.txt --redis-host 127.0.0.1 --redis-port 6379
+
+依赖:
+    pip install redis requests
+    ppro8_client.py / ppro8_models.py 与本文件同目录
+"""
+
+import os
+import sys
+import time
+import math
+import signal
+import logging
+import argparse
+import threading
+import datetime
+import xml.etree.ElementTree as ET
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
+
+try:
+    import redis
+    HAS_REDIS = True
+except ImportError:
+    HAS_REDIS = False
+    print("错误: 未找到 redis 库。pip install redis")
+
+try:
+    import requests
+    def _http_get(url, timeout=5):
+        try:
+            r = requests.get(url, timeout=timeout)
+            return r.text if r.status_code == 200 else None
+        except Exception:
+            return None
+except ImportError:
+    import urllib.request
+    def _http_get(url, timeout=5):
+        try:
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                return r.read().decode('utf-8', errors='replace')
+        except Exception:
+            return None
+
+try:
+    from ppro8_client import PPro8Client
+    from ppro8_models import (
+        FeedType, OutputStatus,
+        RegisterRequest, SetOutputRequest, DeregisterRequest,
+    )
+    HAS_PPRO8 = True
+except ImportError:
+    HAS_PPRO8 = False
+    print("错误: 未找到 ppro8_client.py，本进程无法运行")
+
+# ══════════════════════════════════════════════════════════════════
+# 1. 参数
+# ══════════════════════════════════════════════════════════════════
+
+parser = argparse.ArgumentParser(description='PPro8 Feed Hub(唯一订阅进程,数据写入Redis)')
+parser.add_argument('--file',          type=str,   required=True, help='股票白名单 txt 文件')
+parser.add_argument('--host',          type=str,   default='127.0.0.1', help='PPro8 host')
+parser.add_argument('--port',          type=int,   default=8080,   help='PPro8 HTTP port')
+parser.add_argument('--udp-port',      type=int,   default=7000,   help='UDP 基础端口(TOS用,L2/L1用+100)')
+parser.add_argument('--group-size',    type=int,   default=100,    help='每个 UDP 端口订阅的股票数')
+parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 轮询间隔秒')
+parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
+parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
+parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--redis-host',    type=str,   default='127.0.0.1')
+parser.add_argument('--redis-port',    type=int,   default=6379)
+parser.add_argument('--redis-db',      type=int,   default=0)
+parser.add_argument('--redis-password',type=str,   default=os.getenv('REDIS_PASSWORD', None))
+parser.add_argument('--key-prefix',    type=str,   default='ppro8', help='Redis key 前缀')
+parser.add_argument('--heartbeat-interval', type=float, default=2.0, help='心跳写入间隔秒')
+parser.add_argument('--unsubscribe-workers', type=int, default=32, help='unsubscribe concurrency')
+args = parser.parse_args()
+
+if not HAS_PPRO8:
+    sys.exit(1)
+if not HAS_REDIS:
+    sys.exit(1)
+
+BASE_URL = f"http://{args.host}:{args.port}"
+PFX = args.key_prefix
+
+TOS_UDP_BASE = args.udp_port
+L2_UDP_BASE  = args.udp_port + 100
+
+# ══════════════════════════════════════════════════════════════════
+# 2. 日志
+# ══════════════════════════════════════════════════════════════════
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S',
+    stream=sys.stdout,
+)
+logger = logging.getLogger('ppro8_feed_hub')
+
+# ══════════════════════════════════════════════════════════════════
+# 3. Redis 连接
+# ══════════════════════════════════════════════════════════════════
+
+_redis_pool = redis.ConnectionPool(
+    host=args.redis_host, port=args.redis_port, db=args.redis_db,
+    password=args.redis_password, decode_responses=True,
+    max_connections=64,
+)
+
+def get_redis() -> 'redis.Redis':
+    return redis.Redis(connection_pool=_redis_pool)
+
+_stop = threading.Event()
+
+def cleanup_redis_data():
+    r = get_redis()
+    patterns = (
+        f"{PFX}:l1:*",
+        f"{PFX}:l2:*",
+        f"{PFX}:lv1:*",
+        f"{PFX}:tos:*",
+        f"{PFX}:hub:*",
+    )
+    deleted = 0
+    try:
+        pipe = r.pipeline(transaction=False)
+        pending = 0
+        for pattern in patterns:
+            for key in r.scan_iter(match=pattern, count=1000):
+                pipe.delete(key)
+                pending += 1
+                deleted += 1
+                if pending >= 500:
+                    pipe.execute()
+                    pipe = r.pipeline(transaction=False)
+                    pending = 0
+        if pending:
+            pipe.execute()
+        logger.info("Redis cleanup done: %d keys", deleted)
+    except Exception as e:
+        logger.error("Redis cleanup failed: %s", e)
+
+# ══════════════════════════════════════════════════════════════════
+# 4. 白名单加载
+# ══════════════════════════════════════════════════════════════════
+
+def load_symbols() -> list:
+    path = args.file
+    if not os.path.exists(path):
+        logger.error("白名单文件不存在: %s", path)
+        sys.exit(1)
+    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+        try:
+            with open(path, 'r', encoding=enc) as f:
+                syms = [
+                    line.strip().split(',')[0].strip().upper()
+                    for line in f
+                    if line.strip() and not line.startswith('#')
+                ]
+            logger.info("白名单: %s  %d 只", path, len(syms))
+            return syms
+        except UnicodeDecodeError:
+            continue
+    logger.error("无法识别白名单文件编码: %s", path)
+    sys.exit(1)
+
+# ══════════════════════════════════════════════════════════════════
+# 5. PPro8 客户端
+# ══════════════════════════════════════════════════════════════════
+
+_client: Optional['PPro8Client'] = None
+
+def get_client() -> 'PPro8Client':
+    global _client
+    if _client is None:
+        _client = PPro8Client(host=args.host, port=args.port, timeout=5)
+    return _client
+
+# ══════════════════════════════════════════════════════════════════
+# 6. TOS 回调 → 写入 Redis Stream
+# ══════════════════════════════════════════════════════════════════
+# 攒批写入: 累积到 _TOS_BUF_SIZE 条或每隔 _TOS_FLUSH_SECS 秒,
+# 用一次 pipeline 批量 XADD,避免每条成交都单独往返 Redis。
+
+_TOS_BUF_SIZE   = 50
+_TOS_FLUSH_SECS = 0.5
+
+_tos_buf: list = []          # [(sym, ts, price, size), ...]
+_tos_buf_lock = threading.Lock()
+_tos_last_flush = [time.monotonic()]
+
+_current_l1_state = {}  # sym -> {'bid': 0.0, 'ask': 0.0}
+
+def _flush_tos_buf(buf: list):
+    if not buf:
+        return
+    r = get_redis()
+    try:
+        pipe = r.pipeline(transaction=False)
+        for sym, ts, price, size, market_time, condition, tick, mmid, side, bid, ask in buf:
+            key = f"{PFX}:tos:{sym}"
+            # price/size/ts 字段名和位置都不变，active_trading_detector.py
+            # 这类只读这三个字段的老消费者不受影响；新增字段是纯增量。
+            pipe.xadd(key, {
+                'price': price, 'size': size, 'ts': ts,
+                'market_time': market_time, 'condition': condition,
+                'tick': tick, 'mmid': mmid, 'side': side,
+                'bid': bid, 'ask': ask
+            }, maxlen=args.tos_stream_max, approximate=True)
+        pipe.execute()
+    except Exception as e:
+        logger.error("[TOS] Redis 写入失败: %s", e)
+
+def _tos_flush_timer():
+    """兜底:即使没攒够 _TOS_BUF_SIZE 条,也保证每 _TOS_FLUSH_SECS 秒落一次盘,
+    避免冷门股票的成交长时间不刷新到 Redis。"""
+    while not _stop.is_set():
+        time.sleep(_TOS_FLUSH_SECS)
+        with _tos_buf_lock:
+            if _tos_buf and (time.monotonic() - _tos_last_flush[0]) >= _TOS_FLUSH_SECS:
+                batch = _tos_buf[:]
+                _tos_buf.clear()
+                _tos_last_flush[0] = time.monotonic()
+            else:
+                batch = None
+        if batch:
+            _flush_tos_buf(batch)
+
+def _on_tos(raw_text: str):
+    local_buf = []
+    for line in raw_text.strip().split('\n'):
+        if ',Message=TOS' not in line:
+            continue
+        try:
+            pairs = dict(kv.split('=', 1) for kv in line.split(',') if '=' in kv)
+            sym   = pairs.get('Symbol', '').strip()
+            price = float(pairs.get('Price', 0) or 0)
+            if not sym or price <= 0:
+                continue
+            # Type: 0=live实时数据, 1/2/3=注册时的快照回放(start/record/end)。
+            # 只保留实时数据 —— 快照是PPro8在刚注册时一次性推送的历史成交，
+            # 不应该被当作"新成交"写入Stream，否则下游会重复计入成交量/K线。
+            try:
+                typ = int(pairs.get('Type', 0) or 0)
+            except Exception:
+                typ = 0
+            if typ != 0:
+                continue
+            try:
+                size = int(float(pairs.get('Size', 0) or 0))
+            except Exception:
+                size = 0
+            market_time = pairs.get('MarketTime', '').strip()
+            condition = pairs.get('Condition', '').strip()
+            tick = pairs.get('Tick', '').strip()
+            # 协议字段名是 MmId(大写I)，但留意有上游代码按 Mmid(小写i)取，
+            # 会因为大小写不匹配永远拿不到值——这里两种都尝试，谁有值用谁。
+            mmid = (pairs.get('MmId') or pairs.get('Mmid') or '').strip()
+            side = pairs.get('Side', '').strip()
+            
+            # 获取成交瞬间的 L1 报价，附加到成交流中以消除时间错位
+            l1 = _current_l1_state.get(sym, {'bid': 0.0, 'ask': 0.0})
+            current_bid = l1['bid']
+            current_ask = l1['ask']
+            
+            local_buf.append((sym, time.time(), price, size, market_time, condition, tick, mmid, side, current_bid, current_ask))
+        except Exception:
+            pass
+    if not local_buf:
+        return
+    with _tos_buf_lock:
+        _tos_buf.extend(local_buf)
+        if len(_tos_buf) >= _TOS_BUF_SIZE:
+            batch = _tos_buf[:]
+            _tos_buf.clear()
+            _tos_last_flush[0] = time.monotonic()
+        else:
+            batch = None
+    if batch:
+        _flush_tos_buf(batch)
+
+# ══════════════════════════════════════════════════════════════════
+# 7. L2/L1 回调 → 写入 Redis Hash
+# ══════════════════════════════════════════════════════════════════
+# L2: 维护每只股票的 bids/asks 两个 Hash, field = "{price}|{mmid}",
+#     value = "volume,seq"。volume=0 时删除该 field(对应挂单被撤)。
+# L1: 维护 bid/ask/last 三个字段的 Hash,每次收到更新即覆盖写入。
+#
+# 为避免每条 UDP 消息都单独往返 Redis,同样走攒批 pipeline 写入。
+
+_l2l1_buf: list = []     # [('L2', sym, side, mmid, price, volume, seq), ('L1', sym, bid, ask, last), ...]
+_l2l1_buf_lock = threading.Lock()
+_L2L1_BUF_SIZE = 80
+
+def _flush_l2l1_buf(buf: list):
+    if not buf:
+        return
+    r = get_redis()
+    try:
+        pipe = r.pipeline(transaction=False)
+        for item in buf:
+            if item[0] == 'L2':
+                _, sym, side, mmid, price, volume, seq = item
+                hkey = f"{PFX}:l2:{sym}:{'bids' if side == 'B' else 'asks'}"
+                field = f"{price:.6f}|{mmid}"
+                if volume <= 0:
+                    pipe.hdel(hkey, field)
+                else:
+                    pipe.hset(hkey, field, f"{volume},{seq}")
+            else:  # 'L1'
+                _, sym, bid, ask, last = item
+                hkey = f"{PFX}:l1:{sym}"
+                fields = {'ts': time.time()}
+                if bid  is not None: fields['bid']  = bid
+                if ask  is not None: fields['ask']  = ask
+                if last is not None: fields['last'] = last
+                pipe.hset(hkey, mapping=fields)
+        pipe.execute()
+    except Exception as e:
+        logger.error("[L2/L1] Redis 写入失败: %s", e)
+
+def _on_l2_l1(raw_text: str):
+    local_buf = []
+    for line in raw_text.strip().split('\n'):
+        line = line.strip()
+        if not line or ',Message=L' not in line:
+            continue
+        try:
+            pairs = dict(kv.split('=', 1) for kv in line.split(',') if '=' in kv)
+        except Exception:
+            continue
+        msg = pairs.get('Message', ''); sym = pairs.get('Symbol', '')
+        if not sym:
+            continue
+        if msg == 'L2':
+            try:
+                local_buf.append((
+                    'L2', sym, pairs['Side'], pairs['Mmid'],
+                    float(pairs['Price']), int(pairs['Volume']),
+                    int(pairs['SequenceNumber']),
+                ))
+            except (KeyError, ValueError):
+                pass
+        elif msg in ('L1', 'L1DB'):
+            def _fp(k):
+                v = pairs.get(k)
+                try: return float(v) if v else None
+                except Exception: return None
+            bid  = _fp('BidPrice')  or _fp('Bid')
+            ask  = _fp('AskPrice')  or _fp('Ask')
+            last = _fp('LastPrice') or _fp('Last')
+            if bid is not None or ask is not None or last is not None:
+                local_buf.append(('L1', sym, bid, ask, last))
+                if sym not in _current_l1_state:
+                    _current_l1_state[sym] = {'bid': 0.0, 'ask': 0.0}
+                if bid is not None:
+                    _current_l1_state[sym]['bid'] = bid
+                if ask is not None:
+                    _current_l1_state[sym]['ask'] = ask
+    if not local_buf:
+        return
+    with _l2l1_buf_lock:
+        _l2l1_buf.extend(local_buf)
+        if len(_l2l1_buf) >= _L2L1_BUF_SIZE:
+            batch = _l2l1_buf[:]
+            _l2l1_buf.clear()
+        else:
+            batch = None
+    if batch:
+        _flush_l2l1_buf(batch)
+
+def _l2l1_flush_timer():
+    """兜底刷新,同 TOS。"""
+    last_flush = time.monotonic()
+    while not _stop.is_set():
+        time.sleep(0.3)
+        with _l2l1_buf_lock:
+            if _l2l1_buf and (time.monotonic() - last_flush) >= 0.3:
+                batch = _l2l1_buf[:]
+                _l2l1_buf.clear()
+                last_flush = time.monotonic()
+            else:
+                batch = None
+        if batch:
+            _flush_l2l1_buf(batch)
+
+# ══════════════════════════════════════════════════════════════════
+# 8. TOS / L2+L1 订阅(本进程是唯一调用方)
+# ══════════════════════════════════════════════════════════════════
+
+_tos_ports: list = []
+_tos_syms:  list = []
+_l2_ports:  list = []
+_l2_syms:   list = []
+
+def subscribe_tos(symbols: list):
+    global _tos_ports, _tos_syms
+    client = get_client()
+    _tos_syms = symbols
+    cur = TOS_UDP_BASE
+    succeeded = 0
+    failed = []
+    for i in range(0, len(symbols), args.group_size):
+        batch = symbols[i: i + args.group_size]
+        started = False
+        for _ in range(10):
+            if client.start_udp_listener(udp_port=cur, callback=_on_tos):
+                started = True
+                break
+            logger.warning("[TOS] 端口 %d 绑定失败，尝试 %d...", cur, cur + 1)
+            cur += 1
+        if not started:
+            logger.error("[TOS] 连续 10 个端口绑定失败，跳过本批次 %d 只: %s", len(batch), batch)
+            failed.extend(batch)
+            continue
+        logger.info("[TOS] 端口 %d  %d 只", cur, len(batch))
+        for j, sym in enumerate(batch):
+            try:
+                resp = client.register_feed(
+                    RegisterRequest(symbol=sym, feedtype=FeedType.TOS, region=None))
+                if resp.success:
+                    client.set_output(SetOutputRequest(
+                        symbol=sym, feedtype=FeedType.TOS,
+                        output=cur, status=OutputStatus.ON, region=None))
+                    succeeded += 1
+                else:
+                    failed.append(sym)
+                    logger.warning("[TOS] register_feed 返回失败: %s  resp=%s", sym, resp)
+            except Exception as e:
+                failed.append(sym)
+                logger.warning("[TOS] 注册异常: %s  %s: %s", sym, type(e).__name__, e)
+            if (j + 1) % 20 == 0:
+                time.sleep(0.05)
+        _tos_ports.append(cur)
+        cur += 1
+        time.sleep(0.1)
+    logger.info("[TOS] 订阅完成 %d/%d 只成功", succeeded, len(symbols))
+    if failed:
+        logger.warning("[TOS] %d 只订阅失败: %s", len(failed),
+                        ', '.join(failed[:50]) + (' ...' if len(failed) > 50 else ''))
+
+def subscribe_l2(symbols: list):
+    global _l2_ports, _l2_syms
+    client = get_client()
+    _l2_syms = symbols
+    cur = L2_UDP_BASE
+    succeeded = 0
+    failed = []
+    for i in range(0, len(symbols), args.group_size):
+        batch = symbols[i: i + args.group_size]
+        started = False
+        for _ in range(10):
+            if client.start_udp_listener(udp_port=cur, callback=_on_l2_l1):
+                started = True
+                break
+            logger.warning("[L2] 端口 %d 绑定失败，尝试 %d...", cur, cur + 1)
+            cur += 1
+        if not started:
+            logger.error("[L2] 连续 10 个端口绑定失败，跳过本批次 %d 只: %s", len(batch), batch)
+            failed.extend(batch)
+            continue
+        logger.info("[L2] 端口 %d  %d 只", cur, len(batch))
+        for j, sym in enumerate(batch):
+            ok = True
+            try:
+                for ft in (FeedType.L2, FeedType.L1):
+                    resp = client.register_feed(
+                        RegisterRequest(symbol=sym, feedtype=ft, region=None))
+                    if resp.success:
+                        client.set_output(SetOutputRequest(
+                            symbol=sym, feedtype=ft,
+                            output=cur, status=OutputStatus.ON, region=None))
+                    else:
+                        ok = False
+                        logger.warning("[L2] register_feed(%s) 返回失败: %s  resp=%s", ft, sym, resp)
+            except Exception as e:
+                ok = False
+                logger.warning("[L2] 注册异常: %s  %s: %s", sym, type(e).__name__, e)
+            if ok:
+                succeeded += 1
+            else:
+                failed.append(sym)
+            if (j + 1) % 20 == 0:
+                time.sleep(0.05)
+        _l2_ports.append(cur)
+        cur += 1
+        time.sleep(0.1)
+    logger.info("[L2] 订阅完成 %d/%d 只成功", succeeded, len(symbols))
+    if failed:
+        logger.warning("[L2] %d 只订阅失败: %s", len(failed),
+                        ', '.join(failed[:50]) + (' ...' if len(failed) > 50 else ''))
+
+def unsubscribe_tos():
+    """退出时只停 UDP 监听、释放本地端口。
+    不再向 PPro8 发送 SetOutput(OFF)/Deregister —— 本进程是唯一调用者，
+    下次启动会重新 Register+SetOutput 覆盖旧状态，无需在退出时排队 35000+ 条
+    Deregister 命令堵塞 PPro8 队列。"""
+    client = get_client()
+    for port in _tos_ports:
+        try:
+            client.stop_udp_listener(port)
+            logger.info("[TOS] 已释放本地 UDP 端口 %d", port)
+        except Exception as e:
+            logger.warning("[TOS] 释放端口 %d 失败: %s", port, e)
+
+def unsubscribe_l2():
+    """同 unsubscribe_tos，只释放本地端口，不向 PPro8 发退订命令。"""
+    client = get_client()
+    for port in _l2_ports:
+        try:
+            client.stop_udp_listener(port)
+            logger.info("[L2] 已释放本地 UDP 端口 %d", port)
+        except Exception as e:
+            logger.warning("[L2] 释放端口 %d 失败: %s", port, e)
+
+# ══════════════════════════════════════════════════════════════════
+# 9. GetLv1 轮询 → 写入 Redis Hash(快照)
+# ══════════════════════════════════════════════════════════════════
+
+def _fetch_lv1_one(sym: str):
+    text = _http_get(f"{BASE_URL}/GetLv1?symbol={sym}", timeout=3)
+    if not text:
+        return None
+    try:
+        root = ET.fromstring(text.strip())
+        node = root if root.tag == 'Level1Data' else root.find('.//Level1Data')
+        if node is None:
+            return None
+        def _f(k):
+            v = node.get(k)
+            try: return float(v) if v not in (None, '', '0') else None
+            except Exception: return None
+        def _i(k):
+            v = node.get(k)
+            try: return int(float(v)) if v not in (None, '') else None
+            except Exception: return None
+        return sym, {
+            'open':   _f('OpenPrice'),
+            'high':   _f('HighPrice'),
+            'low':    _f('LowPrice'),
+            'last':   _f('LastPrice'),
+            'close':  _f('ClosePrice'),
+            'volume': _i('Volume'),
+            'ts':     time.time(),
+        }
+    except Exception:
+        return None
+
+def _lv1_loop(symbols: list):
+    BATCH = 100
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=args.lv1_workers) as ex:
+            for i in range(0, len(symbols), BATCH):
+                if _stop.is_set():
+                    break
+                batch = symbols[i: i + BATCH]
+                results = list(ex.map(_fetch_lv1_one, batch))
+                r = get_redis()
+                try:
+                    pipe = r.pipeline(transaction=False)
+                    n = 0
+                    for res in results:
+                        if res is None:
+                            continue
+                        sym, data = res
+                        fields = {k: v for k, v in data.items() if v is not None}
+                        if fields:
+                            pipe.hset(f"{PFX}:lv1:{sym}", mapping=fields)
+                            n += 1
+                    pipe.execute()
+                except Exception as e:
+                    logger.error("[GetLv1] Redis 写入失败: %s", e)
+        elapsed = time.monotonic() - t0
+        logger.info("[GetLv1] 一轮完成 %d 只，耗时 %.1fs", len(symbols), elapsed)
+        _stop.wait(max(0.0, args.lv1_interval - elapsed))
+
+# ══════════════════════════════════════════════════════════════════
+# 10. 心跳 & 订阅集合写入(供消费方判断 hub 是否存活/订阅范围)
+# ══════════════════════════════════════════════════════════════════
+
+def _heartbeat_loop(symbols: list):
+    r = get_redis()
+    sym_key = f"{PFX}:hub:symbols"
+    try:
+        r.delete(sym_key)
+        if symbols:
+            r.sadd(sym_key, *symbols)
+    except Exception as e:
+        logger.error("[心跳] 写入订阅集合失败: %s", e)
+    while not _stop.is_set():
+        try:
+            r.set(f"{PFX}:hub:heartbeat", time.time(), ex=int(args.heartbeat_interval * 5))
+        except Exception as e:
+            logger.error("[心跳] 写入失败: %s", e)
+        _stop.wait(args.heartbeat_interval)
+
+# ══════════════════════════════════════════════════════════════════
+# 11. 信号处理 & 入口
+# ══════════════════════════════════════════════════════════════════
+
+def _handle_signal(signum, _frame):
+    logger.info("收到信号 %s，准备退出...", signal.Signals(signum).name)
+    _stop.set()
+
+signal.signal(signal.SIGTERM, _handle_signal)
+signal.signal(signal.SIGINT,  _handle_signal)
+
+def main():
+    symbols = load_symbols()
+    if not symbols:
+        sys.exit(1)
+
+    logger.info("PPro8: %s", BASE_URL)
+    logger.info("Redis: %s:%d/%d  前缀=%s", args.redis_host, args.redis_port,
+                args.redis_db, PFX)
+    logger.info("股票: %d 只  TOS UDP: %d~  L2/L1 UDP: %d~",
+                len(symbols), TOS_UDP_BASE, L2_UDP_BASE)
+
+    # 验证 Redis 连接
+    try:
+        get_redis().ping()
+        logger.info("Redis 连接成功")
+    except Exception as e:
+        logger.error("Redis 连接失败: %s", e)
+        sys.exit(1)
+
+    # 验证 PPro8 连接
+    cleanup_redis_data()
+    test = _http_get(f"{BASE_URL}/", 3.0)
+    if test is None:
+        logger.error("无法连接 PPro8 (%s)，请确认 PPro8 已启动", BASE_URL)
+        sys.exit(1)
+    logger.info("PPro8 连接成功")
+
+    threads = [
+        threading.Thread(target=subscribe_tos, args=(symbols,), daemon=True, name='SubTOS'),
+        threading.Thread(target=subscribe_l2,  args=(symbols,), daemon=True, name='SubL2'),
+        threading.Thread(target=_lv1_loop,     args=(symbols,), daemon=True, name='Lv1Loop'),
+        threading.Thread(target=_tos_flush_timer,               daemon=True, name='TosFlush'),
+        threading.Thread(target=_l2l1_flush_timer,              daemon=True, name='L2L1Flush'),
+        threading.Thread(target=_heartbeat_loop, args=(symbols,), daemon=True, name='Heartbeat'),
+    ]
+    for t in threads:
+        t.start()
+
+    logger.info("Hub 运行中 (Ctrl+C 停止)")
+    try:
+        while not _stop.is_set():
+            time.sleep(1)
+    finally:
+        _stop.set()
+        logger.info("退订中...")
+        unsubscribe_tos()
+        unsubscribe_l2()
+        try:
+            get_redis().delete(f"{PFX}:hub:heartbeat")
+        except Exception:
+            pass
+        logger.info("已退出")
+
+if __name__ == '__main__':
+    main()
