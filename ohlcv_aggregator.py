@@ -13,6 +13,10 @@ class Bar1m:
     trade_count: int = 0
     total_pv: float = 0.0
 
+    @property
+    def vwap(self) -> float:
+        return self.total_pv / self.volume if self.volume > 0 else self.close_price
+
 class OHLCVAggregator:
     def __init__(self):
         self._current_bars: dict[str, Bar1m] = {}
