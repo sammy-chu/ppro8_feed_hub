@@ -43,10 +43,15 @@ class ScannerEngine:
                 try:
                     res = scanner.evaluate(fields)
                     if res is not None and 'score' in res:
+                        bar_time_val = fields.get('bar_time')
+                        # Only proceed if we have a valid bar_time string (cannot be null for DB constraint)
+                        if not bar_time_val or bar_time_val in ('None', 'null', ''):
+                            continue
+                            
                         results_to_write.append({
                             'symbol': fields.get('symbol', 'UNKNOWN'),
                             'timeframe': fields.get('timeframe', '1min'), # default to 1min if not in stream
-                            'bar_time': fields.get('bar_time'),
+                            'bar_time': bar_time_val,
                             'scanner_type': scanner.name,
                             'scanner_version': scanner.version,
                             'score': res['score'],
