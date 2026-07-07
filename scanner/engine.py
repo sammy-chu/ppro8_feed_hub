@@ -42,7 +42,7 @@ class ScannerEngine:
             for scanner in self.scanners:
                 try:
                     res = scanner.evaluate(fields)
-                    if res and res.get('score', 0) >= 75:
+                    if res is not None and 'score' in res:
                         results_to_write.append({
                             'symbol': fields.get('symbol', 'UNKNOWN'),
                             'timeframe': fields.get('timeframe', '1min'), # default to 1min if not in stream
@@ -50,7 +50,7 @@ class ScannerEngine:
                             'scanner_type': scanner.name,
                             'scanner_version': scanner.version,
                             'score': res['score'],
-                            'conditions': res['conditions']
+                            'conditions': res.get('conditions', {})
                         })
                 except Exception as e:
                     logger.error(f"Scanner {scanner.name} error on msg {msg_id}: {e}")
