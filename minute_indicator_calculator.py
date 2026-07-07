@@ -23,7 +23,7 @@ INSERT INTO market_data.minute_indicators (
     tr, atr10, atr30, ma_atr15, atr_day5, slope10,
     log_return, hv10, ma_hv15, vol10, vol60,
     hh10, ll10, range10, upper10, lower10, count_upper10, count_lower10,
-    hh20, ll20, mid20, up_count20, dn_count20
+    hh20, ll20, mid20, up_count20, dn_count20, publish_status
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time)
 DO UPDATE SET
@@ -53,6 +53,7 @@ DO UPDATE SET
     mid20 = EXCLUDED.mid20,
     up_count20 = EXCLUDED.up_count20,
     dn_count20 = EXCLUDED.dn_count20,
+    publish_status = 'PENDING',
     updated_at = now();
 """
 
@@ -242,8 +243,10 @@ class IndicatorState:
 
 
 import json
+import threading
 
 def run_calculator_redis(args):
+    _stop_event = threading.Event()
     symbols = []
     if os.path.exists(args.file):
         with open(args.file, 'r') as f:
@@ -312,6 +315,96 @@ def run_calculator_redis(args):
                 
     logger.info("Warmup completed. Starting Redis consumer loop...")
     
+    def _publish_to_redis_loop():
+        # separate connection for the publisher thread
+        pub_conn = psycopg2.connect(
+            host=args.db_host, port=args.db_port, dbname=args.db_name,
+            user=args.db_user, password=args.db_pass
+        )
+        pub_conn.autocommit = True
+        
+        pub_redis = redis.Redis(
+            host=args.redis_host, port=args.redis_port, db=args.redis_db,
+            password=args.redis_password, decode_responses=True
+        )
+        
+        target_stream = "ppro8:market:indicator_stream"
+        
+        while not _stop_event.is_set():
+            try:
+                with pub_conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+                    # fetch pending records
+                    cur.execute("""
+                        SELECT symbol, trade_date, bar_time, close, volume, synthetic,
+                               tr, atr10, atr30, ma_atr15, slope10, log_return, hv10, ma_hv15, vol10, vol60,
+                               hh10, ll10, range10, upper10, lower10, count_upper10, count_lower10,
+                               hh20, ll20, mid20, up_count20, dn_count20
+                        FROM market_data.minute_indicators
+                        WHERE publish_status = 'PENDING'
+                        ORDER BY bar_time ASC, symbol ASC LIMIT 5000
+                        FOR UPDATE SKIP LOCKED
+                    """)
+                    rows = cur.fetchall()
+                    
+                    if not rows:
+                        # also handle FAILED or stuck PROCESSING (e.g. older than 5 mins)
+                        cur.execute("""
+                            UPDATE market_data.minute_indicators
+                            SET publish_status = 'PENDING'
+                            WHERE publish_status = 'PROCESSING'
+                              AND updated_at < now() - interval '5 minutes'
+                        """)
+                        time.sleep(1)
+                        continue
+                        
+                    # Extract composite primary keys to mark as processing/published
+                    # since we don't have an 'id' column
+                    update_values = [(row['symbol'], row['trade_date'], row['bar_time']) for row in rows]
+                    
+                    # mark as processing
+                    execute_values(cur, """
+                        UPDATE market_data.minute_indicators
+                        SET publish_status = 'PROCESSING', updated_at = now()
+                        FROM (VALUES %s) AS v(s_sym, s_td, s_bt)
+                        WHERE symbol = v.s_sym AND trade_date = v.s_td::date AND bar_time = v.s_bt::timestamp
+                    """, update_values)
+                    
+                    # publish
+                    pipe = pub_redis.pipeline()
+                    for row in rows:
+                        payload = {}
+                        # Generate a synthetic indicator_id since we don't have an 'id' column
+                        payload['indicator_id'] = f"{row['symbol']}_{int(row['bar_time'].timestamp())}"
+                        for k, v in row.items():
+                            if v is not None:
+                                if isinstance(v, datetime):
+                                    payload[k] = v.isoformat()
+                                elif isinstance(v, bool):
+                                    payload[k] = str(v).lower()
+                                else:
+                                    payload[k] = str(v)
+                        pipe.xadd(target_stream, payload, maxlen=args.indicator_stream_maxlen)
+                    
+                    pipe.execute()
+                    
+                    # mark as published
+                    execute_values(cur, """
+                        UPDATE market_data.minute_indicators
+                        SET publish_status = 'PUBLISHED', updated_at = now()
+                        FROM (VALUES %s) AS v(s_sym, s_td, s_bt)
+                        WHERE symbol = v.s_sym AND trade_date = v.s_td::date AND bar_time = v.s_bt::timestamp
+                    """, update_values)
+                    
+            except Exception as e:
+                logger.error(f"Error in publish thread: {e}")
+                time.sleep(5)
+                
+        pub_conn.close()
+
+    pub_thread = threading.Thread(target=_publish_to_redis_loop, daemon=True)
+    pub_thread.start()
+
+    
     processed_bars_count = 0
     written_indicators_count = 0
     last_status_time = time.time()
@@ -366,7 +459,7 @@ def run_calculator_redis(args):
                         indicator_row['upper10'], indicator_row['lower10'],
                         indicator_row['count_upper10'], indicator_row['count_lower10'],
                         indicator_row['hh20'], indicator_row['ll20'], indicator_row['mid20'],
-                        indicator_row['up_count20'], indicator_row['dn_count20']
+                        indicator_row['up_count20'], indicator_row['dn_count20'], 'PENDING'
                     ))
                     pending_state_updates[sym].append(state_upd)
                     processed_bars_count += 1
@@ -470,6 +563,10 @@ def run_calculator_redis(args):
                     continue
         except psycopg2.Error as e:
             logger.error(f"DB Error: {e}")
+            _stop_event.set()
+            raise
+        except KeyboardInterrupt:
+            _stop_event.set()
             raise
 
 
@@ -489,6 +586,7 @@ def main():
     parser.add_argument("--redis-password", default=os.getenv("REDIS_PASSWORD", None))
     parser.add_argument("--redis-group", default="indicator_group")
     parser.add_argument("--redis-consumer", default="worker1")
+    parser.add_argument("--indicator-stream-maxlen", type=int, default=50000)
     
     parser.add_argument("--status-interval", type=int, default=60, help="Status print interval")
     
