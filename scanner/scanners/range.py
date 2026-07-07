@@ -2,7 +2,7 @@ from .base import BaseScanner
 
 class RangeScanner(BaseScanner):
     name = "RANGE"
-    version = "v1.2"
+    version = "v1.3"
     
     def evaluate(self, ind: dict) -> dict:
         def _get_float(key):
@@ -99,8 +99,8 @@ class RangeScanner(BaseScanner):
         else:
             score = 0
         
+        conds['data_quality'] = data_quality
         return {
             'score': score,
-            'conditions': conds,
-            'data_quality': data_quality
+            'conditions': conds
         }
