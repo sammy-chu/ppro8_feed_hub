@@ -2,7 +2,7 @@ from .base import BaseScanner
 
 class RangeScanner(BaseScanner):
     name = "RANGE"
-    version = "v1.0"
+    version = "v1.1"
     
     def evaluate(self, ind: dict) -> dict:
         try:
@@ -20,17 +20,49 @@ class RangeScanner(BaseScanner):
         if any(x is None for x in [atr10, atr30, slope10, close, hh20, ll20, up_count20, dn_count20]):
             return {'score': 0, 'conditions': {}}
             
-        if close <= 0:
+        if close <= 0 or atr30 <= 0:
             return {'score': 0, 'conditions': {}}
             
-        conds = {
-            'atr_stable': atr10 <= atr30 * 1.1, # Not expanding wildly
-            'normalized_slope_flat': abs(slope10 / close) < 0.0005,
-            'range_narrow': (hh20 - ll20) / close < 0.02, # Range within 2% of price
-            'bounds_balanced': abs(up_count20 - dn_count20) <= 2
+        conds = {}
+        
+        # 1. ATR Stable (not expanding wildly)
+        atr_ratio = atr10 / atr30
+        conds['atr_stable'] = {
+            'passed': atr_ratio <= 1.1,
+            'actual': round(atr_ratio, 4),
+            'threshold': '<=1.1',
+            'formula': 'atr10 / atr30'
         }
         
-        score = int((sum(conds.values()) / 4.0) * 100)
+        # 2. Normalized Slope
+        norm_slope = abs(slope10 / close)
+        conds['normalized_slope_flat'] = {
+            'passed': norm_slope < 0.0005,
+            'actual': round(norm_slope, 6),
+            'threshold': '<0.0005',
+            'formula': 'abs(slope10 / close)'
+        }
+        
+        # 3. Range Narrow
+        range_pct = (hh20 - ll20) / close
+        conds['range_narrow'] = {
+            'passed': range_pct < 0.02,
+            'actual': round(range_pct, 4),
+            'threshold': '<0.02',
+            'formula': '(hh20 - ll20) / close'
+        }
+        
+        # 4. Bounds Balanced
+        bounds_diff = abs(up_count20 - dn_count20)
+        conds['bounds_balanced'] = {
+            'passed': bounds_diff <= 2,
+            'actual': bounds_diff,
+            'threshold': '<=2',
+            'formula': 'abs(up_count20 - dn_count20)'
+        }
+        
+        passed_count = sum(1 for x in conds.values() if x['passed'])
+        score = int((passed_count / len(conds)) * 100)
         
         return {
             'score': score,
