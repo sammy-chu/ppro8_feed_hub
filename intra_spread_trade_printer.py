@@ -320,8 +320,8 @@ CREATE TABLE IF NOT EXISTS {schema}.{table} (
     ask             NUMERIC(14,6) NOT NULL,
     spread_abs      NUMERIC(14,6) NOT NULL,
     spread_bps      NUMERIC(12,4) NOT NULL,
-    side            VARCHAR(4),
-    condition       VARCHAR(20),
+    side            VARCHAR(10),
+    condition       VARCHAR(50),
     tick            VARCHAR(10),
     mmid            VARCHAR(20),
     trade_ts        TIMESTAMPTZ   NOT NULL,
@@ -334,6 +334,10 @@ CREATE INDEX IF NOT EXISTS idx_istrades_symbol_ts
     ON {schema}.{table} (symbol, trade_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_istrades_detected
     ON {schema}.{table} (detected_at DESC);
+
+-- 修复字段长度
+ALTER TABLE {schema}.{table} ALTER COLUMN side TYPE VARCHAR(10);
+ALTER TABLE {schema}.{table} ALTER COLUMN condition TYPE VARCHAR(50);
 """
 
 INSERT_SQL = """
@@ -388,6 +392,22 @@ def ensure_table():
         print(f"[DB] 表已就绪: {schema}.{table}")
     except Exception as e:
         print(f"[DB] 建表失败: {e}")
+        conn.rollback()
+
+
+def clear_table():
+    """启动时清空数据表中的历史记录"""
+    conn = get_db_conn()
+    if conn is None:
+        return
+    schema, table = _split_table(args.table)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE TABLE {schema}.{table} RESTART IDENTITY;")
+        conn.commit()
+        print(f"[DB] 已清空历史记录: {schema}.{table}")
+    except Exception as e:
+        print(f"[DB] 清空历史记录失败: {e}")
         conn.rollback()
 
 
@@ -446,11 +466,12 @@ def insert_one_trade(row: dict) -> bool:
             )
         conn.commit()
         return True
-    except Exception:
+    except Exception as e:
         try:
             conn.rollback()
         except Exception:
             pass
+        print(f"  [DB] INSERT 失败: {e}")
         return False
 
 
@@ -644,6 +665,7 @@ def main():
 
     # 建表
     ensure_table()
+    # clear_table() # 修复：不要每次启动都清空历史数据
 
     def get_symbols() -> List[str]:
         with _symbols_lock:

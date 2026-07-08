@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 UPSERT_SQL = """
 INSERT INTO market_data.minute_indicators (
     symbol, trade_date, bar_time, close, volume, synthetic,
-    tr, atr10, atr30, ma_atr15, atr_day5, slope10,
+    tr, atr10, atr30, ma_atr15, atr_day5, atr_day5_pct, slope10,
     log_return, hv10, ma_hv15, vol10, vol60,
     hh10, ll10, range10, upper10, lower10, count_upper10, count_lower10,
     hh20, ll20, mid20, up_count20, dn_count20, publish_status
@@ -35,6 +35,7 @@ DO UPDATE SET
     atr30 = EXCLUDED.atr30,
     ma_atr15 = EXCLUDED.ma_atr15,
     atr_day5 = EXCLUDED.atr_day5,
+    atr_day5_pct = EXCLUDED.atr_day5_pct,
     slope10 = EXCLUDED.slope10,
     log_return = EXCLUDED.log_return,
     hv10 = EXCLUDED.hv10,
@@ -74,7 +75,7 @@ class IndicatorState:
         self.hv10_values = deque(maxlen=15)
         self.last_processed_bar_time = None
 
-    def calculate_indicators(self, bar):
+    def calculate_indicators(self, bar, atr_day5_map):
         """
         仅计算指标并返回状态更新负载，绝不修改当前滑动窗口（纯函数性质）。
         """
@@ -183,6 +184,11 @@ class IndicatorState:
             up_count20 = sum(1 for cx in closes if cx > mid20)
             dn_count20 = sum(1 for cx in closes if cx < mid20)
             
+        atr_day5 = atr_day5_map.get(self.symbol)
+        atr_day5_pct = None
+        if atr_day5 is not None and c > 0:
+            atr_day5_pct = (atr_day5 / c) * 100
+            
         indicators = {
             'symbol': self.symbol,
             'trade_date': bar['trade_date'],
@@ -194,7 +200,8 @@ class IndicatorState:
             'atr10': clean_float(atr10),
             'atr30': clean_float(atr30),
             'ma_atr15': clean_float(ma_atr15),
-            'atr_day5': None,
+            'atr_day5': clean_float(atr_day5),
+            'atr_day5_pct': clean_float(atr_day5_pct),
             'slope10': clean_float(slope10),
             'log_return': clean_float(log_return),
             'hv10': clean_float(hv10),
@@ -271,6 +278,64 @@ def run_calculator_redis(args):
         password=args.redis_password, decode_responses=True
     )
     
+    # 获取所有白名单股票昨天的 ATR_DAY5
+    logger.info("Fetching yesterday's ATR_DAY5 from daily_summary...")
+    atr_day5_map = {}
+    with conn.cursor() as cursor:
+        cursor.execute("""
+            WITH daily_data AS (
+                SELECT symbol, trade_date, high_price, low_price, close_price
+                FROM market_data.daily_summary
+                WHERE symbol = ANY(%s)
+                  AND high_price IS NOT NULL 
+                  AND low_price IS NOT NULL 
+                  AND close_price IS NOT NULL
+            ),
+            calc_prev_close AS (
+                SELECT symbol, trade_date, high_price, low_price, close_price,
+                       LAG(close_price) OVER (PARTITION BY symbol ORDER BY trade_date) AS prev_close
+                FROM daily_data
+            ),
+            calc_tr AS (
+                SELECT symbol, trade_date, close_price,
+                       CASE 
+                           WHEN prev_close IS NULL THEN high_price - low_price 
+                           ELSE GREATEST(
+                               high_price - low_price, 
+                               ABS(high_price - prev_close), 
+                               ABS(low_price - prev_close)
+                           ) 
+                       END AS tr
+                FROM calc_prev_close
+            ),
+            calc_atr AS (
+                SELECT symbol, trade_date, close_price, tr,
+                       AVG(tr) OVER (
+                           PARTITION BY symbol ORDER BY trade_date 
+                           ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
+                       ) AS atr_day5,
+                       COUNT(tr) OVER (
+                           PARTITION BY symbol ORDER BY trade_date 
+                           ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
+                       ) AS days_counted
+                FROM calc_tr
+            ),
+            latest_trade_date AS (
+                SELECT symbol, MAX(trade_date) as max_date
+                FROM calc_atr
+                GROUP BY symbol
+            )
+            SELECT a.symbol, a.atr_day5
+            FROM calc_atr a
+            JOIN latest_trade_date ltd ON a.symbol = ltd.symbol AND a.trade_date = ltd.max_date
+            WHERE a.days_counted = 5;
+        """, (symbols,))
+        
+        for row in cursor.fetchall():
+            atr_day5_map[row[0]] = float(row[1])
+            
+    logger.info(f"Loaded ATR_DAY5 for {len(atr_day5_map)} symbols.")
+    
     stream_key = "ppro8:bars"
     try:
         r_client.xgroup_create(stream_key, args.redis_group, id='0', mkstream=True)
@@ -310,7 +375,7 @@ def run_calculator_redis(args):
                     'high': float(r[4]), 'low': float(r[5]), 'close': float(r[6]),
                     'volume': float(r[7]), 'synthetic': r[8]
                 }
-                _, state_upd = states[sym].calculate_indicators(bar)
+                _, state_upd = states[sym].calculate_indicators(bar, atr_day5_map)
                 states[sym].apply_state(state_upd)
                 
     logger.info("Warmup completed. Starting Redis consumer loop...")
@@ -336,7 +401,7 @@ def run_calculator_redis(args):
                     # fetch pending records
                     cur.execute("""
                         SELECT symbol, trade_date, bar_time, close, volume, synthetic,
-                               tr, atr10, atr30, ma_atr15, slope10, log_return, hv10, ma_hv15, vol10, vol60,
+                               tr, atr10, atr30, ma_atr15, atr_day5, atr_day5_pct, slope10, log_return, hv10, ma_hv15, vol10, vol60,
                                hh10, ll10, range10, upper10, lower10, count_upper10, count_lower10,
                                hh20, ll20, mid20, up_count20, dn_count20
                         FROM market_data.minute_indicators
@@ -446,13 +511,13 @@ def run_calculator_redis(args):
                 if st_last is not None and bar['bar_time'] <= st_last:
                     continue
                     
-                indicator_row, state_upd = states[sym].calculate_indicators(bar)
+                indicator_row, state_upd = states[sym].calculate_indicators(bar, atr_day5_map)
                 if indicator_row:
                     to_insert.append((
                         indicator_row['symbol'], indicator_row['trade_date'], indicator_row['bar_time'],
                         indicator_row['close'], indicator_row['volume'], indicator_row['synthetic'],
                         indicator_row['tr'], indicator_row['atr10'], indicator_row['atr30'],
-                        indicator_row['ma_atr15'], indicator_row['atr_day5'], indicator_row['slope10'],
+                        indicator_row['ma_atr15'], indicator_row['atr_day5'], indicator_row['atr_day5_pct'], indicator_row['slope10'],
                         indicator_row['log_return'], indicator_row['hv10'], indicator_row['ma_hv15'],
                         indicator_row['vol10'], indicator_row['vol60'],
                         indicator_row['hh10'], indicator_row['ll10'], indicator_row['range10'],
