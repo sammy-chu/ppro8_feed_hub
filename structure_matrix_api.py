@@ -965,11 +965,12 @@ def get_cm_chart():
     finally:
         conn.close()
 
-    # ── 组装 bars (统一字段: time) ──
+    # ── 组装 bars ──
+    # 注意: _aggregate_bars 要求字段名为 bar_time，聚合完成后再统一为 time
     bars_1m = []
     for r in reversed(bar_rows):
         bars_1m.append({
-            'time': r['bar_time'].isoformat() if isinstance(r['bar_time'], (datetime, date)) else r['bar_time'],
+            'bar_time': r['bar_time'].isoformat() if isinstance(r['bar_time'], (datetime, date)) else r['bar_time'],
             'open': float(r['open']) if r['open'] is not None else None,
             'high': float(r['high']) if r['high'] is not None else None,
             'low': float(r['low']) if r['low'] is not None else None,
@@ -980,10 +981,11 @@ def get_cm_chart():
     # 聚合为目标周期
     if tf_minutes > 1:
         bars_1m = _aggregate_bars(bars_1m, tf_minutes)
-        # 聚合后 bar_time → time
-        for b in bars_1m:
-            if 'bar_time' in b:
-                b['time'] = b.pop('bar_time')
+
+    # 统一字段: bar_time → time
+    for b in bars_1m:
+        if 'bar_time' in b:
+            b['time'] = b.pop('bar_time')
 
     # ── 组装 swings (统一字段: time, type, price) ──
     swings = []
