@@ -181,19 +181,25 @@ def fetch_books(symbols: List[str]) -> Dict[str, dict]:
             }
 
             def _parse(raw: dict, is_bid: bool) -> List[list]:
-                pm: Dict[float, Dict[str, int]] = {}
+                # pm 结构: { price: { mmid: (vol, seq) } }
+                pm: Dict[float, Dict[str, tuple]] = {}
                 for field, val in (raw or {}).items():
                     try:
                         price_s, mmid = field.split('|', 1)
-                        vol_s, _      = val.split(',', 1)
+                        vol_s, seq_s  = val.split(',', 1)
                         price = float(price_s)
                         vol   = int(vol_s)
+                        seq   = int(seq_s)
                     except (ValueError, AttributeError):
                         continue
                     if vol <= 0:
                         continue
-                    pm.setdefault(price, {})[mmid] = vol
-                levels = [[p, sum(mm.values()), mm] for p, mm in pm.items()]
+                    # 过滤掉以 +++ 开头的汇总层数据
+                    if mmid == '+++':
+                        continue
+                    pm.setdefault(price, {})[mmid] = (vol, seq)
+                # 计算每一档的汇总 vol、保留 mmid 详情，并计算 Depth（该价格下有多少个不同的MM挂单）
+                levels = [[p, sum(info[0] for info in mm.values()), mm, len(mm)] for p, mm in pm.items()]
                 levels.sort(key=lambda x: x[0], reverse=is_bid)
                 return levels[:LEVELS]
 
@@ -309,15 +315,15 @@ def print_book(sym: str, book: dict):
 
     # 表头
     hdr = (
-        c(f"  {'量条':<{col_bar}} {'挂单量':>{col_vol}} {'价格':>{col_p}}", C.BOLD + C.GREEN)
+        c(f"  {'量条':<{col_bar}} {'挂单量':>{col_vol}} {'D':>2} {'价格':>{col_p}}", C.BOLD + C.GREEN)
         + c('  ║  ', C.CYAN)
-        + c(f"{'价格':<{col_p}} {'挂单量':<{col_vol}} {'量条'}", C.BOLD + C.RED)
+        + c(f"{'价格':<{col_p}} {'D':<2} {'挂单量':<{col_vol}} {'量条'}", C.BOLD + C.RED)
     )
     print(c('│', C.CYAN) + hdr + c('  │', C.CYAN))
     print(c('│', C.CYAN)
-          + c('  ' + '─' * (col_bar + col_vol + col_p + 3)
+          + c('  ' + '─' * (col_bar + col_vol + col_p + 6)
               + '─║─'
-              + '─' * (col_bar + col_vol + col_p + 3), C.GRAY)
+              + '─' * (col_bar + col_vol + col_p + 6), C.GRAY)
           + c(' │', C.CYAN))
 
     # 档位行
@@ -325,48 +331,55 @@ def print_book(sym: str, book: dict):
     for idx in range(n_rows):
         b_stale = False
         if idx < len(bids):
-            bp, bv, bmm = bids[idx]
+            bp, bv, bmm, bd = bids[idx]
             if bid_p > 0 and bp > bid_p:
                 b_stale = True
                 b_bar = c(_bar(bv, max_vol, col_bar), C.GRAY)
                 b_vol = c(f"{bv:>{col_vol},}", C.GRAY)
+                b_d   = c(f"{bd:>2}", C.GRAY)
                 b_p   = c(f"{bp:>{col_p}.4f}", C.GRAY)
             else:
                 b_bar = c(_bar(bv, max_vol, col_bar), C.GREEN)
                 b_vol = c(f"{bv:>{col_vol},}", C.GREEN)
+                b_d   = c(f"{bd:>2}", C.GREEN)
                 b_p   = c(f"{bp:>{col_p}.4f}", C.BOLD + C.GREEN if bp == bid_p else C.GREEN)
         else:
             b_bar = ' ' * col_bar
             b_vol = ' ' * col_vol
+            b_d   = ' ' * 2
             b_p   = ' ' * col_p
 
         a_stale = False
         if idx < len(asks):
-            ap, av, amm = asks[idx]
+            ap, av, amm, ad = asks[idx]
             if ask_p > 0 and ap < ask_p:
                 a_stale = True
                 a_p   = c(f"{ap:<{col_p}.4f}", C.GRAY)
+                a_d   = c(f"{ad:<2}", C.GRAY)
                 a_vol = c(f"{av:<{col_vol},}", C.GRAY)
                 a_bar = c(_bar(av, max_vol, col_bar), C.GRAY)
             else:
                 a_p   = c(f"{ap:<{col_p}.4f}", C.BOLD + C.RED if ap == ask_p else C.RED)
+                a_d   = c(f"{ad:<2}", C.RED)
                 a_vol = c(f"{av:<{col_vol},}", C.RED)
                 a_bar = c(_bar(av, max_vol, col_bar), C.RED)
         else:
             a_p   = ' ' * col_p
+            a_d   = ' ' * 2
             a_vol = ' ' * col_vol
             a_bar = ' ' * col_bar
 
-        row = (f"  {b_bar} {b_vol} {b_p}"
+        row = (f"  {b_bar} {b_vol} {b_d} {b_p}"
                + c('  ║  ', C.CYAN)
-               + f"{a_p} {a_vol} {a_bar}")
+               + f"{a_p} {a_d} {a_vol} {a_bar}")
         print(c('│', C.CYAN) + row + c('  │', C.CYAN))
 
         if args.show_mm:
             def _mm_str(mm: dict) -> str:
+                # mm: { mmid: (vol, seq) }
                 return '  '.join(
-                    f"{mid}:{v:,}"
-                    for mid, v in sorted(mm.items(), key=lambda x: -x[1])
+                    f"{mid}:{v[0]:,}#{v[1]}" if v[1] > 0 else f"{mid}:{v[0]:,}"
+                    for mid, v in sorted(mm.items(), key=lambda x: -x[1][0])
                 )
             b_mm = _mm_str(bmm) if idx < len(bids) else ''
             a_mm = _mm_str(amm) if idx < len(asks) else ''
@@ -374,7 +387,7 @@ def print_book(sym: str, book: dict):
                 b_mm_color = C.DIM + C.GRAY if b_stale else C.DIM + C.GREEN
                 a_mm_color = C.DIM + C.GRAY if a_stale else C.DIM + C.RED
                 mm_row = (
-                    c(f"  {' ':{col_bar}} {' ':{col_vol}} {b_mm:>{col_p}}", b_mm_color)
+                    c(f"  {' ':{col_bar}} {' ':{col_vol}} {' ':{2}} {b_mm:>{col_p}}", b_mm_color)
                     + c('       ', C.CYAN)
                     + c(f"{a_mm}", a_mm_color)
                 )
