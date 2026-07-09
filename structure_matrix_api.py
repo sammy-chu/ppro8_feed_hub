@@ -1046,6 +1046,111 @@ def get_cm_chart():
     )
 
 
+@app.route('/api/cm/replay')
+def get_cm_replay():
+    """CM Event Replay — 返回事件信息 + 事件前后 K 线。
+    参数:
+        event_id      (必需) 事件 ID
+        bars_before   (默认 100) 事件前 K 线数量
+        bars_after    (默认 50) 事件后 K 线数量
+    返回:
+        { event:{}, before:[bars], after:[bars] }
+    用途:
+        复盘"市场结构如何形成" — 观察 BOS/CHoCH 前后的 K 线走势。
+    """
+    conn = get_conn()
+    if conn is None:
+        return jsonify({'error': 'DB connection failed'}), 503
+
+    event_id = request.args.get('event_id', type=int)
+    if not event_id:
+        return jsonify({'error': 'event_id is required'}), 400
+
+    bars_before = request.args.get('bars_before', 100, type=int)
+    bars_after = request.args.get('bars_after', 50, type=int)
+
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            # ── 查找事件 ──
+            cur.execute(f"""
+                SELECT id, symbol, timeframe, event_time, event_type, direction,
+                       price, reference_price, break_size, break_percent, confidence
+                FROM {EVENT_TABLE}
+                WHERE id = %s
+            """, (event_id,))
+            event_row = cur.fetchone()
+
+            if not event_row:
+                conn.close()
+                return jsonify({'error': f'Event not found: {event_id}'}), 404
+
+            symbol = event_row['symbol']
+            event_time = event_row['event_time']
+
+            # ── 事件前 K 线 (含事件所在 bar) ──
+            cur.execute(f"""
+                SELECT bar_time, open, high, low, close, volume
+                FROM {BAR_TABLE}
+                WHERE symbol = %s AND synthetic = FALSE AND bar_time <= %s
+                ORDER BY bar_time DESC
+                LIMIT %s
+            """, (symbol, event_time, bars_before))
+            before_rows = cur.fetchall()
+
+            # ── 事件后 K 线 ──
+            cur.execute(f"""
+                SELECT bar_time, open, high, low, close, volume
+                FROM {BAR_TABLE}
+                WHERE symbol = %s AND synthetic = FALSE AND bar_time > %s
+                ORDER BY bar_time ASC
+                LIMIT %s
+            """, (symbol, event_time, bars_after))
+            after_rows = cur.fetchall()
+    finally:
+        conn.close()
+
+    # ── 组装 event (统一字段) ──
+    event = {
+        'id': event_row['id'],
+        'symbol': event_row['symbol'],
+        'timeframe': event_row['timeframe'],
+        'event_type': event_row['event_type'],
+        'direction': event_row['direction'],
+        'price': float(event_row['price']) if event_row['price'] is not None else None,
+        'reference_price': float(event_row['reference_price']) if event_row['reference_price'] is not None else None,
+        'break_size': float(event_row['break_size']) if event_row['break_size'] is not None else None,
+        'break_percent': float(event_row['break_percent']) if event_row['break_percent'] is not None else None,
+        'confidence': float(event_row['confidence']) if event_row['confidence'] is not None else None,
+        'time': event_row['event_time'].isoformat() if isinstance(event_row['event_time'], (datetime, date)) else event_row['event_time'],
+    }
+
+    # ── 组装 before bars (时间升序) ──
+    def format_bar(r):
+        return {
+            'time': r['bar_time'].isoformat() if isinstance(r['bar_time'], (datetime, date)) else r['bar_time'],
+            'open': float(r['open']) if r['open'] is not None else None,
+            'high': float(r['high']) if r['high'] is not None else None,
+            'low': float(r['low']) if r['low'] is not None else None,
+            'close': float(r['close']) if r['close'] is not None else None,
+            'volume': int(r['volume']) if r['volume'] is not None else 0,
+        }
+
+    before = [format_bar(r) for r in reversed(before_rows)]
+    after = [format_bar(r) for r in after_rows]
+
+    result = {
+        'event': event,
+        'before': before,
+        'after': after,
+    }
+
+    return app.response_class(
+        response=json.dumps(result, default=_json_serial),
+        status=200,
+        mimetype='application/json'
+    )
+
+
 @app.route('/cm-kline')
 def cm_kline_page():
     """Serve the CM K-line (candlestick-only) HTML page"""
@@ -1070,6 +1175,7 @@ if __name__ == '__main__':
     print(f"  GET http://{api_args.host}:{api_args.port}/api/stats/events?symbol=&days=")
     print(f"  GET http://{api_args.host}:{api_args.port}/api/cm/bars?symbol=&timeframe=&limit=")
     print(f"  GET http://{api_args.host}:{api_args.port}/api/cm/chart?symbol=&timeframe=&limit=")
+    print(f"  GET http://{api_args.host}:{api_args.port}/api/cm/replay?event_id=&bars_before=&bars_after=")
     print(f"  GET http://{api_args.host}:{api_args.port}/dashboard")
     print(f"  GET http://{api_args.host}:{api_args.port}/cm-kline")
     print()
