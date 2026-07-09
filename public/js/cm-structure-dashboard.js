@@ -27,6 +27,8 @@ let currentTimeframe = '1m';
 let lastOverlays = null;
 let lastBars = null;
 let replayPriceLines = [];
+let markerEventMap = new Map(); // time -> event_id (for click-to-replay)
+let isReplayMode = false;
 
 const API_BASE = '';
 
@@ -143,6 +145,16 @@ function createChart() {
         chart.applyOptions({ width: container.clientWidth, height: container.clientHeight });
     });
     ro.observe(container);
+
+    // ── Click handler: detect clicks on event markers for replay ──
+    chart.subscribeClick((param) => {
+        if (!param.time || isReplayMode) return;
+        const eventId = markerEventMap.get(param.time);
+        if (eventId) {
+            console.log(`[Replay] Marker clicked, event_id=${eventId}`);
+            loadReplay(eventId);
+        }
+    });
 }
 
 function toggleVolume() {
@@ -414,6 +426,7 @@ function renderOverlays(overlays) {
             addToBucket(parseTime(ev.event_time), {
                 priority,
                 category: 'event',
+                event_id: ev.id || null,
                 summary: `${ev.event_type} ${ev.direction} @${formatPrice(ev.price)}`,
                 marker: {
                     position: isUp ? 'belowBar' : 'aboveBar',
@@ -436,6 +449,7 @@ function renderOverlays(overlays) {
 
     const finalMarkers = [];
     const maxPerBar = mode === 'trading' ? 1 : 2;
+    markerEventMap = new Map(); // Reset on each render
 
     for (const [time, items] of barBuckets.entries()) {
         // Sort by priority (ascending = higher priority first)
@@ -444,6 +458,14 @@ function renderOverlays(overlays) {
         // Winners
         const winners = items.slice(0, maxPerBar);
         const hidden = items.slice(maxPerBar);
+
+        // Track event_id for the highest-priority event on this bar
+        const primaryEventId = winners.find(w => w.event_id)?.event_id
+            || hidden.find(h => h.event_id)?.event_id
+            || null;
+        if (primaryEventId) {
+            markerEventMap.set(time, primaryEventId);
+        }
 
         winners.forEach((item, idx) => {
             let text = item.marker.text;
@@ -724,7 +746,146 @@ function renderStats(stats) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// 复盘 (Replay Mode)
+// 复盘 (CM Replay — click-to-replay via /api/cm/replay)
+// ══════════════════════════════════════════════════════════════════
+
+async function loadReplay(eventId) {
+    if (!eventId) return;
+    setStatus(`Replay #${eventId}...`);
+    isReplayMode = true;
+
+    try {
+        const data = await fetchJSON(`${API_BASE}/api/cm/replay?event_id=${eventId}`);
+        const ev = data.event;
+
+        // ── 合并 before + after 为一条 K 线序列 ──
+        const allBars = [...(data.before || []), ...(data.after || [])];
+
+        if (allBars.length === 0) {
+            setStatus('Replay: no bars');
+            isReplayMode = false;
+            return;
+        }
+
+        // ── 渲染 K 线 (使用 time 字段) ──
+        candleSeries.setData(allBars.map(b => ({
+            time: parseTime(b.time),
+            open: b.open, high: b.high, low: b.low, close: b.close,
+        })));
+
+        volumeSeries.setData(allBars.map(b => ({
+            time: parseTime(b.time),
+            value: b.volume || 0,
+            color: b.close >= b.open ? '#34d39944' : '#fb718544',
+        })));
+
+        // ── 在事件时间放置高亮 marker ──
+        const evTime = parseTime(ev.time);
+        const isUp = ev.direction === 'UP';
+        const evColor = ev.event_type === 'BOS' ? '#60a5fa'
+            : ev.event_type === 'CHoCH' ? '#f472b6' : '#a78bfa';
+
+        candleSeries.setMarkers([{
+            time: evTime,
+            position: isUp ? 'belowBar' : 'aboveBar',
+            color: '#fff',
+            shape: isUp ? 'arrowUp' : 'arrowDown',
+            text: `▶ ${ev.event_type} ${ev.direction}`,
+            size: 3,
+        }]);
+
+        // ── Break level 水平线 ──
+        clearPriceLines();
+        if (ev.reference_price) {
+            addBreakLevelLine(ev.reference_price, `Ref: ${formatPrice(ev.reference_price)}`, '#fbbf24');
+        }
+        if (ev.price) {
+            addBreakLevelLine(ev.price, `Break: ${formatPrice(ev.price)}`, isUp ? '#34d399' : '#fb7185');
+        }
+
+        // ── 定位到事件附近 ──
+        const barIndex = allBars.findIndex(b => parseTime(b.time) >= evTime);
+        if (barIndex >= 0) {
+            chart.timeScale().scrollToPosition(-(allBars.length - barIndex - 15), false);
+        } else {
+            chart.timeScale().fitContent();
+        }
+
+        // ── 更新 Structure Panel 为 Replay 信息 ──
+        renderReplayPanel(ev, data.before.length, data.after.length);
+
+        setStatus(`Replay: #${eventId} ${ev.event_type} ${ev.direction} @${formatPrice(ev.price)}`);
+    } catch (e) {
+        setStatus('Replay error: ' + e.message);
+        console.error(e);
+        isReplayMode = false;
+    }
+}
+
+/**
+ * 退出 Replay 模式，恢复正常视图
+ */
+function exitReplay() {
+    isReplayMode = false;
+    loadData(); // 重新加载正常数据
+}
+
+/**
+ * Replay 模式下的右侧面板
+ */
+function renderReplayPanel(ev, beforeCount, afterCount) {
+    const container = document.getElementById('structure-panel-content');
+    const evColor = ev.direction === 'UP' ? '#34d399' : '#fb7185';
+    const evTypeColor = ev.event_type === 'BOS' ? '#60a5fa'
+        : ev.event_type === 'CHoCH' ? '#f472b6' : '#a78bfa';
+    const evTime = ev.time
+        ? formatTime(ev.time)
+        : '-';
+
+    let html = `
+        <div class="sp-section">
+            <div class="sp-label">Replay Mode</div>
+            <div class="sp-value" style="color:#4cc9f0;font-size:12px;">Event #${ev.id}</div>
+        </div>
+        <div class="sp-section">
+            <div class="sp-label">Event</div>
+            <div class="sp-event-card" style="cursor:default;">
+                <div class="sp-event-type" style="color:${evTypeColor}">${ev.event_type}
+                    <span style="color:${evColor}; margin-left:4px">${ev.direction}</span>
+                </div>
+                <div class="sp-event-detail">Price: <strong>${formatPrice(ev.price)}</strong></div>
+                <div class="sp-event-detail">Ref: ${formatPrice(ev.reference_price)}</div>
+                <div class="sp-event-detail">Time: ${evTime}</div>
+                ${ev.break_size != null ? `<div class="sp-event-detail">Break: ${formatPrice(ev.break_size)} (${ev.break_percent != null ? ev.break_percent.toFixed(4) + '%' : '-'})</div>` : ''}
+                ${ev.confidence != null ? `<div class="sp-event-detail">Conf: ${Math.round(ev.confidence)}</div>` : ''}
+            </div>
+        </div>
+        <div class="sp-section">
+            <div class="sp-label">Chart Range</div>
+            <div style="font-size:12px;color:#aaa;">
+                Before: <strong style="color:#e0e0e0;">${beforeCount}</strong> bars<br>
+                After: <strong style="color:#e0e0e0;">${afterCount}</strong> bars
+            </div>
+        </div>
+        <div class="sp-section" style="border-bottom:none;">
+            <button onclick="exitReplay()" style="
+                background:#4cc9f0; color:#1a1a2e; border:none;
+                padding:6px 14px; border-radius:4px; font-size:12px;
+                font-weight:600; cursor:pointer; width:100%;
+            ">← Exit Replay</button>
+        </div>
+    `;
+
+    container.innerHTML = html;
+}
+
+// Expose for onclick
+window.loadReplay = loadReplay;
+window.exitReplay = exitReplay;
+
+
+// ══════════════════════════════════════════════════════════════════
+// 复盘 (Legacy Replay — via /api/replay, used by bottom event list)
 // ══════════════════════════════════════════════════════════════════
 
 async function replayEvent(eventId) {
