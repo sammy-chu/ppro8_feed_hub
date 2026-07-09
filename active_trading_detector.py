@@ -36,7 +36,7 @@ import signal
 import argparse
 import datetime
 import threading
-from collections import deque
+from collections import deque, Counter
 from typing import Optional
 
 try:
@@ -157,7 +157,7 @@ def check_hub_alive() -> bool:
 # 跟 volatility_tracker.py/market_monitor_clean.py 一样用 Stream 游标
 # 增量读取，避免重复处理同一条成交。
 
-_trade_times: dict = {}        # symbol -> deque[float] (成交时刻,本地时间戳)
+_trade_times: dict = {}        # symbol -> deque[(float, int)] (成交时刻, 股数)
 _trade_times_lock = threading.Lock()
 
 _tos_cursor: dict = {}         # symbol -> 上次读到的 Stream entry-id
@@ -188,11 +188,12 @@ def _poll_tos_batch(r: 'redis.Redis', symbols: list):
             for entry_id, fields in entries:
                 try:
                     ts = float(fields.get('ts', 0) or 0)
+                    size = int(fields.get('size', 0) or 0)
                 except (ValueError, TypeError):
                     continue
-                if ts <= 0:
+                if ts <= 0 or size <= 0:
                     continue
-                _trade_times[sym].append(ts)
+                _trade_times[sym].append((ts, size))
             new_cursors[sym] = entries[-1][0]
 
     if new_cursors:
@@ -200,15 +201,19 @@ def _poll_tos_batch(r: 'redis.Redis', symbols: list):
             _tos_cursor.update(new_cursors)
 
 def _prune_and_count(now: float) -> dict:
-    """清掉所有股票超过窗口期的旧时间戳，返回 {symbol: 窗口内成交次数}(只含>0的)。"""
+    """清掉所有股票超过窗口期的旧时间戳，返回 {symbol: (最大同股数出现次数, 触发的股数)}。"""
     cutoff = now - args.window_secs
     counts = {}
     with _trade_times_lock:
         for sym, times in _trade_times.items():
-            while times and times[0] < cutoff:
+            while times and times[0][0] < cutoff:
                 times.popleft()
             if times:
-                counts[sym] = len(times)
+                sizes = [size for ts, size in times]
+                size_counts = Counter(sizes)
+                # most_common(1) 返回类似 [(100, 4)]
+                trigger_size, max_freq = size_counts.most_common(1)[0]
+                counts[sym] = (max_freq, trigger_size)
     return counts
 
 def _tos_poll_loop(symbols: list):
@@ -264,6 +269,7 @@ CREATE SCHEMA IF NOT EXISTS market_data;
 CREATE TABLE IF NOT EXISTS {table} (
     symbol             VARCHAR(20)  NOT NULL,
     trade_count        INTEGER      NOT NULL,
+    trigger_size       INTEGER      NOT NULL DEFAULT 0,
     window_secs        INTEGER      NOT NULL,
     first_detected_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
@@ -276,6 +282,16 @@ def ensure_table(conn):
         with conn.cursor() as cur:
             cur.execute(CREATE_TABLE_SQL.format(table=args.table))
         conn.commit()
+        # 尝试升级表结构：添加 trigger_size 字段
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN trigger_size INTEGER NOT NULL DEFAULT 0;")
+            conn.commit()
+            print(f"[{_ts()}] 成功升级表结构：已添加 trigger_size 字段")
+        except Exception:
+            # 字段可能已存在
+            conn.rollback()
+            
         print(f"[{_ts()}] 表已就绪: {args.table}")
     except Exception as e:
         print(f"[{_ts()}] 建表失败: {e}")
@@ -302,12 +318,13 @@ def clear_table(conn):
 # 写入量远小于"每轮整表删了重插"。
 
 UPSERT_SQL = """
-INSERT INTO {table} (symbol, trade_count, window_secs, first_detected_at, updated_at)
+INSERT INTO {table} (symbol, trade_count, trigger_size, window_secs, first_detected_at, updated_at)
 VALUES %s
 ON CONFLICT (symbol) DO UPDATE SET
-    trade_count = EXCLUDED.trade_count,
-    window_secs = EXCLUDED.window_secs,
-    updated_at  = EXCLUDED.updated_at
+    trade_count  = EXCLUDED.trade_count,
+    trigger_size = EXCLUDED.trigger_size,
+    window_secs  = EXCLUDED.window_secs,
+    updated_at   = EXCLUDED.updated_at
 """
 
 DELETE_SQL = "DELETE FROM {table} WHERE symbol = ANY(%s)"
@@ -315,7 +332,7 @@ DELETE_SQL = "DELETE FROM {table} WHERE symbol = ANY(%s)"
 _prev_active: set = set()   # 上一轮判定为活跃的股票集合(本地缓存,避免每轮查表)
 
 def sync_active_symbols(conn, counts: dict) -> tuple:
-    """counts: {symbol: 窗口内成交次数}，只含 > min_count 的判定在外层做。
+    """counts: {symbol: (最大同股数出现次数, 触发的股数)}，只含 max_freq > min_count 的判定在外层做。
     返回 (新增数, 更新数, 删除数)。
     """
     global _prev_active
@@ -334,7 +351,7 @@ def sync_active_symbols(conn, counts: dict) -> tuple:
             upsert_syms = newly_active | still_active
             if upsert_syms:
                 values = [
-                    (sym, counts[sym], int(args.window_secs), now_dt, now_dt)
+                    (sym, counts[sym][0], counts[sym][1], int(args.window_secs), now_dt, now_dt)
                     for sym in upsert_syms
                 ]
                 psycopg2.extras.execute_values(
@@ -359,7 +376,8 @@ def run_once(conn, round_num: int):
     now = time.time()
     counts = _prune_and_count(now)
     # 只保留真正超过阈值的(>min_count，严格大于，符合"次数>3"的要求)
-    active_counts = {s: c for s, c in counts.items() if c > args.min_count}
+    # c[0] 是 max_freq
+    active_counts = {s: c for s, c in counts.items() if c[0] > args.min_count}
 
     n_new = n_upd = n_del = 0
     if conn is not None:
