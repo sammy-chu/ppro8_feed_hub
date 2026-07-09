@@ -190,11 +190,12 @@ async function loadData() {
     clearPriceLines();
 
     try {
-        const [bars, overlays, matrix, stats] = await Promise.all([
+        const [bars, overlays, matrix, stats, chartData] = await Promise.all([
             fetchJSON(`${API_BASE}/api/bars?symbol=${encodeURIComponent(currentSymbol)}&timeframe=${currentTimeframe}&limit=${limit}`),
             fetchJSON(`${API_BASE}/api/overlays?symbol=${encodeURIComponent(currentSymbol)}&timeframe=${currentTimeframe}&limit=${limit}`),
             fetchJSON(`${API_BASE}/api/matrix/${encodeURIComponent(currentSymbol)}`),
             fetchJSON(`${API_BASE}/api/stats/events?symbol=${encodeURIComponent(currentSymbol)}&days=1`),
+            fetchJSON(`${API_BASE}/api/cm/chart?symbol=${encodeURIComponent(currentSymbol)}&timeframe=${currentTimeframe}&limit=${limit}`),
         ]);
 
         // V1.4.2 架构守卫: bars 和 overlays 必须是同一 timeframe
@@ -207,7 +208,7 @@ async function loadData() {
 
         renderChart(bars);
         applyOverlayFilters();
-        renderMatrix(matrix);
+        renderStructurePanel(chartData, matrix);
         renderStructureHeader(matrix);
         renderEvents(matrix.recent_events || []);
         renderStats(stats);
@@ -556,54 +557,125 @@ function renderStructureHeader(matrix) {
 }
 
 // ══════════════════════════════════════════════════════════════════
-// 右侧矩阵
+// 右侧 Structure Panel
 // ══════════════════════════════════════════════════════════════════
 
-function renderMatrix(matrix) {
-    const container = document.getElementById('matrix-content');
-    if (!matrix || !matrix.timeframes) {
+function renderStructurePanel(chartData, matrix) {
+    const container = document.getElementById('structure-panel-content');
+    if (!chartData) {
         container.innerHTML = '<div style="color:#555;font-size:12px;">No data</div>';
         return;
     }
 
-    const tfOrder = ['1h', '15m', '5m', '1m'];
-    let html = '';
-    tfOrder.forEach(tf => {
-        const info = matrix.timeframes[tf];
-        if (!info) return;
-        const dur = info.trend_duration_seconds || 0;
-        const durStr = dur >= 60 ? `${Math.floor(dur / 60)}m` : `${dur}s`;
-        const conf = info.confidence != null ? Math.round(info.confidence) : '-';
-        html += `<div class="matrix-row">
-            <span class="tf">${tf}</span>
-            <span class="trend-badge trend-${info.trend}">${info.trend}</span>
-            <span class="conf">${conf}</span>
-            <span class="dur">${durStr}</span>
-        </div>`;
-    });
-    container.innerHTML = html || '<div style="color:#555;font-size:12px;">No data</div>';
-    renderRecentEvents(matrix.recent_events || []);
-}
+    const state = chartData.state || {};
+    const latestEvent = chartData.latest_event || null;
+    const trend = state.trend || 'UNKNOWN';
 
-function renderRecentEvents(events) {
-    const container = document.getElementById('recent-events-content');
-    if (!events.length) {
-        container.innerHTML = '<div style="color:#555;font-size:11px;">No recent events</div>';
-        return;
-    }
     let html = '';
-    events.slice(0, 8).forEach(ev => {
-        const time = ev.event_time ? new Date(ev.event_time).toLocaleTimeString('zh-CN', { hour12: false }) : '';
-        html += `<div class="event-item">
-            <span class="ev-${ev.event_type} ev-type">${ev.event_type}</span>
-            <span class="ev-${ev.direction}">${ev.direction}</span>
-            <span style="color:#666;margin-left:4px">${ev.timeframe}</span>
-            <span style="color:#555;margin-left:4px">${formatPrice(ev.price)}</span>
-            <span style="color:#444;float:right">${time}</span>
+
+    // ── Symbol & Timeframe ──
+    html += `<div class="sp-section">
+        <div class="sp-label">Symbol</div>
+        <div class="sp-value">${chartData.symbol || '-'}</div>
+        <div class="sp-label" style="margin-top:6px">Timeframe</div>
+        <div class="sp-value">${chartData.timeframe || '-'}</div>
+    </div>`;
+
+    // ── Current Trend ──
+    html += `<div class="sp-section">
+        <div class="sp-label">Current Trend</div>
+        <div class="sp-value sp-trend-${trend}">${trend}</div>
+        ${state.previous_trend ? `<div style="font-size:10px;color:#666;margin-top:2px">prev: ${state.previous_trend}</div>` : ''}
+        ${state.confidence != null ? `<div style="font-size:10px;color:#666">conf: ${Math.round(state.confidence)}</div>` : ''}
+    </div>`;
+
+    // ── Structure Levels (HH/HL/LH/LL) ──
+    html += `<div class="sp-section">
+        <div class="sp-label">Structure Levels</div>
+        <div class="sp-levels">
+            <div class="sp-level-item"><span class="lbl">HH</span> <span class="val up">${formatPrice(state.last_hh)}</span></div>
+            <div class="sp-level-item"><span class="lbl">HL</span> <span class="val up">${formatPrice(state.last_hl)}</span></div>
+            <div class="sp-level-item"><span class="lbl">LH</span> <span class="val down">${formatPrice(state.last_lh)}</span></div>
+            <div class="sp-level-item"><span class="lbl">LL</span> <span class="val down">${formatPrice(state.last_ll)}</span></div>
+        </div>
+    </div>`;
+
+    // ── Sequence ──
+    if (state.structure_sequence) {
+        const seq = state.structure_sequence;
+        const seqDisplay = Array.isArray(seq) ? seq.join(' → ') : String(seq);
+        html += `<div class="sp-section">
+            <div class="sp-label">Sequence</div>
+            <div class="sp-sequence">${seqDisplay}</div>
         </div>`;
-    });
+    }
+
+    // ── Latest Event ──
+    html += `<div class="sp-section">
+        <div class="sp-label">Last Event</div>`;
+
+    if (latestEvent) {
+        const evColor = latestEvent.direction === 'UP' ? '#34d399' : '#fb7185';
+        const evTypeColor = latestEvent.event_type === 'BOS' ? '#60a5fa'
+            : latestEvent.event_type === 'CHoCH' ? '#f472b6' : '#a78bfa';
+        const evTime = latestEvent.bar_time
+            ? new Date(latestEvent.bar_time.endsWith('Z') ? latestEvent.bar_time : latestEvent.bar_time + 'Z')
+                .toISOString().replace('T', ' ').slice(11, 19)
+            : '-';
+
+        html += `<div class="sp-event-card" onclick="scrollToEventTime('${latestEvent.bar_time}')">
+            <div class="sp-event-type" style="color:${evTypeColor}">${latestEvent.event_type}
+                <span style="color:${evColor}; margin-left:4px">${latestEvent.direction}</span>
+            </div>
+            <div class="sp-event-detail">
+                Price: <strong>${formatPrice(latestEvent.price)}</strong>
+            </div>
+            <div class="sp-event-detail">
+                Time: ${evTime}
+            </div>
+            ${latestEvent.confidence != null ? `<div class="sp-event-detail">Conf: ${Math.round(latestEvent.confidence)}</div>` : ''}
+        </div>`;
+    } else {
+        html += `<div style="color:#555;font-size:11px;">No events</div>`;
+    }
+    html += `</div>`;
+
+    // ── Multi-TF mini matrix ──
+    if (matrix && matrix.timeframes) {
+        html += `<div class="sp-section">
+            <div class="sp-label">Multi-TF Overview</div>`;
+        const tfOrder = ['1h', '15m', '5m', '1m'];
+        tfOrder.forEach(tf => {
+            const info = matrix.timeframes[tf];
+            if (!info) return;
+            html += `<div class="sp-tf-row">
+                <span class="tf">${tf}</span>
+                <span class="trend-badge trend-${info.trend}">${info.trend}</span>
+            </div>`;
+        });
+        html += `</div>`;
+    }
+
     container.innerHTML = html;
 }
+
+/**
+ * 点击事件卡片时，滚动 K 线图到对应时间
+ */
+function scrollToEventTime(barTimeStr) {
+    if (!barTimeStr || !lastBars || lastBars.length === 0) return;
+    const targetTime = parseTime(barTimeStr);
+    // Find the closest bar index
+    const barIndex = lastBars.findIndex(b => parseTime(b.bar_time) >= targetTime);
+    if (barIndex >= 0) {
+        // Scroll so the event is roughly centered
+        const offset = -(lastBars.length - barIndex - Math.min(20, Math.floor(lastBars.length / 4)));
+        chart.timeScale().scrollToPosition(offset, false);
+    }
+}
+
+// Expose for onclick
+window.scrollToEventTime = scrollToEventTime;
 
 // ══════════════════════════════════════════════════════════════════
 // 底部事件列表

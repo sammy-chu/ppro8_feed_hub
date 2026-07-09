@@ -85,7 +85,7 @@
             height: 100%;
         }
 
-        /* 右侧 结构矩阵 */
+        /* 右侧 结构面板 */
         .matrix-panel {
             grid-column: 2;
             grid-row: 1;
@@ -101,59 +101,103 @@
             padding-bottom: 6px;
             border-bottom: 1px solid #0f3460;
         }
-        .matrix-row {
+
+        /* Structure Panel sections */
+        .sp-section {
+            margin-bottom: 14px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid #0f346044;
+        }
+        .sp-section:last-child {
+            border-bottom: none;
+        }
+        .sp-label {
+            font-size: 10px;
+            color: #666;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 4px;
+        }
+        .sp-value {
+            font-size: 14px;
+            font-weight: 700;
+            color: #e0e0e0;
+        }
+        .sp-trend-UP { color: #34d399; }
+        .sp-trend-DOWN { color: #fb7185; }
+        .sp-trend-RANGE { color: #fbbf24; }
+
+        .sp-levels {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+        }
+        .sp-level-item {
+            font-size: 11px;
+        }
+        .sp-level-item .lbl {
+            color: #888;
+            font-size: 10px;
+        }
+        .sp-level-item .val {
+            font-weight: 600;
+            color: #e0e0e0;
+        }
+        .sp-level-item .val.up { color: #34d399; }
+        .sp-level-item .val.down { color: #fb7185; }
+
+        .sp-sequence {
+            font-size: 11px;
+            color: #aaa;
+            font-family: monospace;
+            line-height: 1.6;
+            white-space: pre-line;
+        }
+
+        .sp-event-card {
+            background: #0f3460;
+            border-radius: 4px;
+            padding: 8px 10px;
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+        .sp-event-card:hover {
+            background: #1a4080;
+        }
+        .sp-event-type {
+            font-size: 13px;
+            font-weight: 700;
+        }
+        .sp-event-detail {
+            font-size: 11px;
+            color: #aaa;
+            margin-top: 3px;
+        }
+
+        /* Multi-TF mini matrix */
+        .sp-tf-row {
             display: flex;
             align-items: center;
-            padding: 6px 0;
-            border-bottom: 1px solid #0f346033;
+            padding: 3px 0;
         }
-        .matrix-row .tf {
-            width: 36px;
-            font-size: 12px;
-            font-weight: 600;
-            color: #aaa;
-        }
-        .matrix-row .trend-badge {
-            padding: 2px 8px;
-            border-radius: 3px;
+        .sp-tf-row .tf {
+            width: 32px;
             font-size: 11px;
+            font-weight: 600;
+            color: #888;
+        }
+        .sp-tf-row .trend-badge {
+            padding: 1px 6px;
+            border-radius: 3px;
+            font-size: 10px;
             font-weight: 700;
-            min-width: 52px;
+            min-width: 44px;
             text-align: center;
         }
         .trend-UP { background: #064e3b; color: #34d399; }
         .trend-DOWN { background: #4c0519; color: #fb7185; }
         .trend-RANGE { background: #3b3b00; color: #fbbf24; }
-        .matrix-row .conf {
-            margin-left: 8px;
-            font-size: 11px;
-            color: #666;
-        }
-        .matrix-row .dur {
-            margin-left: auto;
-            font-size: 11px;
-            color: #555;
-        }
 
-        /* 事件摘要 */
-        .event-summary {
-            margin-top: 16px;
-        }
-        .event-summary h3 {
-            font-size: 13px;
-            color: #4cc9f0;
-            margin-bottom: 8px;
-            padding-bottom: 6px;
-            border-bottom: 1px solid #0f3460;
-        }
-        .event-item {
-            padding: 5px 0;
-            font-size: 11px;
-            border-bottom: 1px solid #0f346033;
-        }
-        .event-item .ev-type {
-            font-weight: 700;
-        }
         .ev-BOS { color: #60a5fa; }
         .ev-CHoCH { color: #f472b6; }
         .ev-CHoCH_CONFIRM { color: #a78bfa; }
@@ -260,15 +304,11 @@
             <div id="chart-container"></div>
         </div>
 
-        <!-- 右侧矩阵 -->
+        <!-- 右侧结构面板 -->
         <div class="matrix-panel">
-            <h3>Multi-TF Structure</h3>
-            <div id="matrix-content">
+            <h3>CM Structure</h3>
+            <div id="structure-panel-content">
                 <div style="color:#555; font-size:12px;">Select a symbol to view</div>
-            </div>
-            <div class="event-summary">
-                <h3>Recent Events</h3>
-                <div id="recent-events-content"></div>
             </div>
         </div>
 

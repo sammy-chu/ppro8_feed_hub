@@ -1026,6 +1026,9 @@ def get_cm_chart():
             'determined_at': state_row['determined_at'].isoformat() if isinstance(state_row['determined_at'], (datetime, date)) else state_row['determined_at'],
         }
 
+    # ── latest_event (最近一条事件，方便前端直接读取) ──
+    latest_event = events[-1] if events else None
+
     result = {
         'symbol': symbol,
         'timeframe': timeframe,
@@ -1033,6 +1036,7 @@ def get_cm_chart():
         'swings': swings,
         'events': events,
         'state': state,
+        'latest_event': latest_event,
     }
 
     return app.response_class(
