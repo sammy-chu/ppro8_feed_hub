@@ -1,15 +1,16 @@
-import { useEffect } from 'react';
-import { fetchBars } from './api/chart';
+import { useState } from 'react';
+import CandleChart from './components/Chart/CandleChart';
+import SymbolSelector from './components/SymbolSelector';
 
 function App() {
-  useEffect(() => {
-    fetchBars("MES\\U26.CM").then(console.log).catch(console.error);
-  }, []);
+  const [symbol, setSymbol] = useState("MES\\U26.CM");
 
   return (
-    <div>
-      <h1>Trading Dashboard</h1>
-      <p>Check console for Chart API Client test</p>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', boxSizing: 'border-box' }}>
+      <SymbolSelector currentSymbol={symbol} onSymbolChange={setSymbol} />
+      <div style={{ flex: 1, position: 'relative' }}>
+        <CandleChart symbol={symbol} />
+      </div>
     </div>
   )
 }
