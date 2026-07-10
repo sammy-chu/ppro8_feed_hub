@@ -43,6 +43,9 @@ export default function CandleChart({ symbol }: CandleChartProps) {
                 type: 'volume',
             },
             priceScaleId: '', // set as an overlay by setting a blank priceScaleId
+        });
+
+        chart.priceScale('').applyOptions({
             scaleMargins: {
                 top: 0.8, // highest point of the series will be at 80% of the window
                 bottom: 0,
