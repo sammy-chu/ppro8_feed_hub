@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { createChart, IChartApi } from 'lightweight-charts';
 import { fetchBars } from '../../api/chart';
 import { UP_COLOR, DOWN_COLOR } from './chartTheme';
+import { ChartSocket } from '../../websocket/chartSocket';
 
 interface CandleChartProps {
     symbol: string;
@@ -106,8 +107,24 @@ export default function CandleChart({ symbol }: CandleChartProps) {
             }
         });
 
+        // 建立 WebSocket 实时连接
+        const socket = new ChartSocket();
+        socket.connect(symbol, (bar) => {
+            // @ts-ignore
+            candleSeries.update(bar);
+            
+            const volumeBar = {
+                time: bar.time,
+                value: bar.volume,
+                color: bar.close >= bar.open ? UP_COLOR : DOWN_COLOR,
+            };
+            // @ts-ignore
+            volumeSeries.update(volumeBar);
+        });
+
         // 清理逻辑，防止HMR导致zombie series
         return () => {
+            socket.close();
             chart.timeScale().unsubscribeVisibleLogicalRangeChange(() => {});
             resizeObserver.disconnect();
             chart.remove();
@@ -118,6 +135,7 @@ export default function CandleChart({ symbol }: CandleChartProps) {
         <div 
             ref={chartContainerRef} 
             style={{ width: '100%', height: '100%', minHeight: '600px' }} 
-        />
+        ></div>
+
     );
 }
