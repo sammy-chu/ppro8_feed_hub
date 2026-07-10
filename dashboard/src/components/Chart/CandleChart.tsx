@@ -59,23 +59,53 @@ export default function CandleChart({ symbol }: CandleChartProps) {
         resizeObserver.observe(chartContainerRef.current);
 
         // 加载数据
-        fetchBars(symbol)
-            .then((res) => {
-                // @ts-ignore
-                candleSeries.setData(res.bars);
+        let barsCache: any[] = [];
+        let loadingMore = false;
+        let hasMore = true;
+
+        const loadData = async (before?: number) => {
+            if (loadingMore || !hasMore) return;
+            loadingMore = true;
+            try {
+                const res = await fetchBars(symbol, 1000, before);
+                hasMore = res.has_more;
                 
-                const volumeData = res.bars.map((bar) => ({
+                barsCache = [...res.bars, ...barsCache];
+                
+                // @ts-ignore
+                candleSeries.setData(barsCache);
+                
+                const volumeData = barsCache.map((bar) => ({
                     time: bar.time,
                     value: bar.volume,
                     color: bar.close >= bar.open ? UP_COLOR : DOWN_COLOR,
                 }));
                 // @ts-ignore
                 volumeSeries.setData(volumeData);
-            })
-            .catch(console.error);
+            } catch (err) {
+                console.error(err);
+            } finally {
+                loadingMore = false;
+            }
+        };
+
+        // 初始加载
+        loadData();
+
+        // 历史分页加载
+        chart.timeScale().subscribeVisibleLogicalRangeChange((logicalRange) => {
+            if (logicalRange !== null && logicalRange.from < 10) {
+                // 如果最老的K线靠近视口左侧边缘，加载更多
+                if (!loadingMore && hasMore && barsCache.length > 0) {
+                    const oldestTime = barsCache[0].time;
+                    loadData(oldestTime);
+                }
+            }
+        });
 
         // 清理逻辑，防止HMR导致zombie series
         return () => {
+            chart.timeScale().unsubscribeVisibleLogicalRangeChange(() => {});
             resizeObserver.disconnect();
             chart.remove();
         };
