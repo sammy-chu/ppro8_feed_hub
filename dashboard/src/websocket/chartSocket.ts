@@ -17,7 +17,9 @@ export class ChartSocket {
         onMessage: (bar: ChartBar) => void
     ) {
         this.isIntentionallyClosed = false;
-        this.ws = new WebSocket(`${WS_BASE_URL}/ws/chart/${symbol}`);
+        // encodeURIComponent is crucial here because symbol contains backslashes like "MES\U26.CM"
+        const encodedSymbol = encodeURIComponent(symbol);
+        this.ws = new WebSocket(`${WS_BASE_URL}/ws/chart/${encodedSymbol}`);
 
         this.ws.onmessage = (event) => {
             try {

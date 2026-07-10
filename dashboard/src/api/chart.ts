@@ -21,7 +21,8 @@ export async function fetchBars(
     limit: number = 1000,
     before?: number
 ): Promise<ChartResponse> {
-    let url = `${API_BASE_URL}/api/chart/bars?symbol=${symbol}&limit=${limit}`;
+    const encodedSymbol = encodeURIComponent(symbol);
+    let url = `${API_BASE_URL}/api/chart/bars?symbol=${encodedSymbol}&limit=${limit}`;
     
     if (before) {
         url += `&before=${before}`;
