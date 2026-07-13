@@ -1,1 +1,81 @@
-"""Pipeline主流程 - 占位"""
+"""Pipeline主流程"""
+import argparse
+import sys
+from .loader import load_csv
+from .awakening import detect_awakenings
+
+
+def run():
+    parser = argparse.ArgumentParser(description='Range Arb Backtest V2')
+    parser.add_argument('--date', type=str, required=True, help='回测日期 YYYY-MM-DD')
+    parser.add_argument('--csv-dir', type=str, required=True, help='CSV文件路径或目录')
+    parser.add_argument('--start-time', type=str, default='13:00', help='扫描开始(默认13:00)')
+    parser.add_argument('--end-time', type=str, default='16:00', help='扫描结束(默认16:00)')
+    parser.add_argument('--lookback', type=int, default=30, help='回看分钟数(默认30)')
+    parser.add_argument('--symbols', type=str, default=None, help='指定股票(逗号分隔)')
+    args = parser.parse_args()
+
+    # 加载数据(前推lookback分钟)
+    start_h, start_m = map(int, args.start_time.split(':'))
+    load_start_minutes = start_h * 60 + start_m - args.lookback
+    load_start = f"{load_start_minutes // 60:02d}:{load_start_minutes % 60:02d}"
+
+    print("=" * 60)
+    print("  Range Arb Backtest V2 - Phase 1: Awakening Detection")
+    print(f"  Date: {args.date}")
+    print(f"  Scan: {args.start_time} ~ {args.end_time}")
+    print(f"  Lookback: {args.lookback} min (loading from {load_start})")
+    print("=" * 60)
+
+    df = load_csv(args.csv_dir, start_time=load_start, end_time=args.end_time)
+    if df.empty:
+        print("No data loaded.")
+        return
+
+    # 过滤symbols
+    if args.symbols:
+        symbols = [s.strip().upper() for s in args.symbols.split(',')]
+        df = df[df['symbol'].isin(symbols)]
+
+    sym_list = df['symbol'].unique()
+    print(f"\nLoaded {len(df)} bars, {len(sym_list)} symbols")
+
+    # 逐symbol检测
+    all_events = []
+    for sym in sym_list:
+        sym_df = df[df['symbol'] == sym].copy()
+        events = detect_awakenings(
+            symbol=sym,
+            bars=sym_df,
+            scan_start=args.start_time,
+            scan_end=args.end_time,
+            lookback=args.lookback,
+        )
+        all_events.extend(events)
+
+    # 输出
+    print(f"\n{'=' * 60}")
+    print(f"  Awakening Events: {len(all_events)}")
+    print(f"{'=' * 60}\n")
+
+    if not all_events:
+        print("No awakening events detected.")
+        return
+
+    # 表头
+    print(f"{'Symbol':<12}{'First':<10}{'Confirmed':<12}{'Quiet':<7}"
+          f"{'ActRatio':<10}{'Sequence':<10}{'Vol30m':<8}{'Vol5m':<8}")
+    print("-" * 77)
+
+    for e in all_events:
+        ratio_str = f"{e.activation_ratio:.1f}" if e.activation_ratio else "INF"
+        print(f"{e.symbol:<12}"
+              f"{e.first_activity_time.strftime('%H:%M'):<10}"
+              f"{e.confirmed_activity_time.strftime('%H:%M'):<12}"
+              f"{e.quiet_minutes:<7}"
+              f"{ratio_str:<10}"
+              f"{e.active_sequence_length:<10}"
+              f"{e.previous_30min_volume:<8}"
+              f"{e.current_5min_volume:<8}")
+
+    print(f"\n{'=' * 60}")
