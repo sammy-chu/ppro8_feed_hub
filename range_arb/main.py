@@ -34,6 +34,68 @@ def parse_date_range(date_str: str = None, date_range_str: str = None) -> list:
     return []
 
 
+def process_single_day(
+    trade_date: str,
+    csv_dir: str = None,
+    start_time: str = '13:00',
+    end_time: str = '16:00',
+    lookback: int = 30,
+    symbols: list = None,
+    verbose: bool = True,
+) -> list:
+    """处理单日数据，返回该日全部 AwakenEvent 列表。"""
+    # 加载
+    start_h, start_m = map(int, start_time.split(':'))
+    load_start_minutes = start_h * 60 + start_m - lookback
+    load_start = f"{load_start_minutes // 60:02d}:{load_start_minutes % 60:02d}"
+
+    if csv_dir:
+        df = load_csv(csv_dir, start_time=load_start, end_time=end_time)
+    else:
+        # TODO: DB loader for specific date
+        print(f"  [SKIP] {trade_date}: DB loader not yet implemented for multi-day")
+        return []
+
+    if df.empty:
+        if verbose:
+            print(f"  [{trade_date}] No data")
+        return []
+
+    if symbols:
+        df = df[df['symbol'].isin(symbols)]
+
+    sym_list = df['symbol'].unique()
+    if verbose:
+        print(f"  [{trade_date}] {len(df)} bars, {len(sym_list)} symbols")
+
+    # Pipeline
+    all_events = []
+    for sym in sym_list:
+        sym_df = df[df['symbol'] == sym].copy()
+        events = detect_awakenings(
+            symbol=sym,
+            bars=sym_df,
+            scan_start=start_time,
+            scan_end=end_time,
+            lookback=lookback,
+        )
+        
+        for event in events:
+            event.ranges = discover_ranges(event, sym_df)
+            for r in event.ranges:
+                r.quality = assess_quality(r, sym_df, event.confirmed_activity_time)
+                r.validation = validate_range(r, sym_df, event.confirmed_activity_time)
+        
+        all_events.extend(events)
+
+    if verbose:
+        validated_count = sum(1 for e in all_events for r in e.ranges 
+                           if r.validation and r.validation.validated)
+        print(f"  [{trade_date}] Events: {len(all_events)}, Validated ranges: {validated_count}")
+
+    return all_events
+
+
 def run():
     parser = argparse.ArgumentParser(description='Range Arb Backtest V2')
     parser.add_argument('--date', type=str, default=None, help='单日回测 YYYY-MM-DD')
@@ -46,146 +108,59 @@ def run():
     parser.add_argument('--symbols', type=str, default=None, help='指定股票(逗号分隔)')
     args = parser.parse_args()
 
-    # 加载数据(前推lookback分钟)
-    start_h, start_m = map(int, args.start_time.split(':'))
-    load_start_minutes = start_h * 60 + start_m - args.lookback
-    load_start = f"{load_start_minutes // 60:02d}:{load_start_minutes % 60:02d}"
-
-    print("=" * 60)
-    print("  Range Arb Backtest V2 - Phase 1: Awakening Detection")
-    print(f"  Date: {args.date}")
-    print(f"  Scan: {args.start_time} ~ {args.end_time}")
-    print(f"  Lookback: {args.lookback} min (loading from {load_start})")
-    print("=" * 60)
-
-    df = load_csv(args.csv_dir, start_time=load_start, end_time=args.end_time)
-    if df.empty:
-        print("No data loaded.")
+    dates = parse_date_range(args.date, getattr(args, 'date_range', None))
+    if not dates:
         return
 
-    # 过滤symbols
+    symbols = None
     if args.symbols:
         symbols = [s.strip().upper() for s in args.symbols.split(',')]
-        df = df[df['symbol'].isin(symbols)]
 
-    sym_list = df['symbol'].unique()
-    print(f"\nLoaded {len(df)} bars, {len(sym_list)} symbols")
+    print("=" * 60)
+    print("  Range Arb Backtest V2")
+    print(f"  Dates: {dates[0]}" + (f" ~ {dates[-1]} ({len(dates)} days)" if len(dates) > 1 else ""))
+    print(f"  Scan: {args.start_time} ~ {args.end_time}")
+    print("=" * 60)
 
-    # 逐symbol检测
+    # 多日循环
     all_events = []
-    for sym in sym_list:
-        sym_df = df[df['symbol'] == sym].copy()
-        events = detect_awakenings(
-            symbol=sym,
-            bars=sym_df,
-            scan_start=args.start_time,
-            scan_end=args.end_time,
+    for trade_date in dates:
+        day_events = process_single_day(
+            trade_date=trade_date,
+            csv_dir=args.csv_dir,
+            start_time=args.start_time,
+            end_time=args.end_time,
             lookback=args.lookback,
+            symbols=symbols,
+            verbose=True,
         )
-        
-        # Phase 2: Range Discovery
-        for event in events:
-            ranges = discover_ranges(event, sym_df)
-            event.ranges = ranges
-            
-            # Phase 3: Forward Validation
-            for r in event.ranges:
-                r.quality = assess_quality(r, sym_df, event.confirmed_activity_time)
-                r.validation = validate_range(r, sym_df, event.confirmed_activity_time)
-            
-        all_events.extend(events)
-
-    # 输出
-    print(f"\n{'=' * 60}")
-    print(f"  Awakening Events: {len(all_events)}")
-    print(f"{'=' * 60}\n")
+        # 为每个事件标记日期(用于聚合)
+        for e in day_events:
+            e._trade_date = trade_date  # 临时属性
+        all_events.extend(day_events)
 
     if not all_events:
-        print("No awakening events detected.")
+        print("\nNo events detected across all dates.")
         return
 
-    # 表头
-    print(f"{'Symbol':<12}{'First':<10}{'Confirmed':<12}{'Quiet':<7}"
-          f"{'ActRatio':<10}{'Sequence':<10}{'Vol30m':<8}{'Vol5m':<8}")
-    print("-" * 77)
-
-    for e in all_events:
-        ratio_str = f"{e.activation_ratio:.1f}" if e.activation_ratio else "INF"
-        print(f"{e.symbol:<12}"
-              f"{e.first_activity_time.strftime('%H:%M'):<10}"
-              f"{e.confirmed_activity_time.strftime('%H:%M'):<12}"
-              f"{e.quiet_minutes:<7}"
-              f"{ratio_str:<10}"
-              f"{e.active_sequence_length:<10}"
-              f"{e.previous_30min_volume:<8}"
-              f"{e.current_5min_volume:<8}")
-
-    print(f"\n{'=' * 60}")
-    
-    # 输出 Range Discovery 结果
-    print(f"\n{'=' * 60}")
-    print(f"  Range Discovery Results")
-    print(f"{'=' * 60}\n")
-
-    for e in all_events:
-        if not e.ranges:
-            print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}: No ranges found")
-            continue
-        
-        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}:")
-        print(f"  {'Horizon':<10}{'VA Low':<10}{'VA High':<10}{'Width':<8}"
-              f"{'VolInVA':<10}{'Bars':<6}{'Volume':<8}{'Duration'}")
-        print(f"  {'-' * 68}")
-        for r in e.ranges:
-            print(f"  {r.horizon_minutes:<10}"
-                  f"${r.value_area_low:<9.2f}"
-                  f"${r.value_area_high:<9.2f}"
-                  f"${r.range_width:<7.2f}"
-                  f"{r.volume_in_va_pct:<10.0%}"
-                  f"{r.active_bars_in_window:<6}"
-                  f"{r.total_volume_in_window:<8}"
-                  f"{r.range_duration}")
-        print()
-
-    # 合并输出: Range + Quality + Validation
-    print(f"\n{'=' * 60}")
-    print(f"  Complete Results: Range + Quality + Validation")
-    print(f"{'=' * 60}\n")
-
-    for e in all_events:
-        if not e.ranges:
-            continue
-        
-        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')} "
-              f"(seq={e.active_sequence_length}min, ratio={e.activation_ratio or 'INF':.1f}):")
-        print(f"  {'Hz':<5}{'VA':<20}{'Q':<5}{'Hold':<7}{'Act':<6}"
-              f"{'RT':<4}{'PnL':<8}{'Valid':<7}{'Revert':<7}{'Bal':<6}{'Drift'}")
-        print(f"  {'-' * 80}")
-        
-        for r in e.ranges:
-            q = r.quality
-            v = r.validation
-            
-            q_score = q.score if q else '-'
-            hold = f"{v.hold_rate:.0%}" if v else '-'
-            act = f"{v.active_rate:.0%}" if v else '-'
-            rt = v.round_trips if v else '-'
-            pnl = f"${v.theoretical_pnl:.1f}" if v else '-'
-            valid = '✓' if (v and v.validated) else '✗'
-            revert = q.mean_reversion_count if q else '-'
-            bal = f"{q.volume_balance:.1f}" if q else '-'
-            drift = f"{q.vwap_drift:.2f}" if q else '-'
-            
-            print(f"  {r.horizon_minutes:<5}"
-                  f"${r.value_area_low:.1f}-${r.value_area_high:.1f}({r.range_width:.1f})  "
-                  f"{q_score:<5}{hold:<7}{act:<6}"
-                  f"{rt:<4}{pnl:<8}{valid:<7}{revert:<7}{bal:<6}{drift}")
-        print()
-
-    # Phase 5: Analysis
+    # 构建结果表
     results_df = build_results_table(all_events)
+    # 添加日期列
+    date_col = []
+    for e in all_events:
+        for _ in e.ranges:
+            date_col.append(getattr(e, '_trade_date', 'unknown'))
+    if len(date_col) == len(results_df):
+        results_df.insert(0, 'trade_date', date_col)
+
+    # 输出
+    print_ranking(results_df)
     
-    if not results_df.empty:
-        print_ranking(results_df)
-        print_feature_comparison(results_df)
-        save_results(results_df, args.date)
+    # if len(dates) > 1:
+    #     print_regulars(results_df)
+    
+    print_feature_comparison(results_df)
+    
+    # 保存
+    date_label = dates[0] if len(dates) == 1 else f"{dates[0]}_{dates[-1]}"
+    save_results(results_df, date_label)
