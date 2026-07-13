@@ -4,6 +4,17 @@ from datetime import datetime
 from typing import Optional, List
 
 @dataclass
+class QualityScore:
+    """区间质量评估"""
+    mean_reversion_count: int     # 价格从VA边界回归中间50%的次数
+    volume_balance: float          # 前半volume / 后半volume (1.0=完美)
+    vwap_drift: float              # |首尾vwap差| / range_width (0=无趋势)
+    max_single_bar_pct: float      # 最大单根volume / 总volume
+    trade_count_avg: float         # 平均每分钟trade_count
+    score: int                     # 综合分 0-100
+
+
+@dataclass
 class ValidationResult:
     """前向验证结果"""
     validation_start: datetime      # 验证窗口起始
@@ -30,7 +41,8 @@ class RangeEvent:
     active_bars_in_window: int    # 窗口内有成交的K线数
     total_volume_in_window: int   # 窗口内总成交量
     range_duration: int           # VWAP连续落在VA内的最长分钟数
-    validation: Optional['ValidationResult'] = None  # Phase 3 新增
+    quality: Optional['QualityScore'] = None       # Phase 4
+    validation: Optional['ValidationResult'] = None  # Phase 3
 
 
 @dataclass
