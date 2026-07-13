@@ -177,6 +177,49 @@ def print_feature_comparison(df: pd.DataFrame):
         print(f"{label:<22}{v_mean:<15.3f}{nv_mean:<15.3f}{diff:+.3f}")
 
 
+def print_regulars(df: pd.DataFrame, top_n: int = 20):
+    """打印多日扫描中反复出现的"常客"股票排名。"""
+    if 'trade_date' not in df.columns or df.empty:
+        return
+    
+    # 只看有验证通过的记录
+    valid_df = df[df.get('v_validated', pd.Series(dtype=bool)) == True]
+    
+    if valid_df.empty:
+        print("\n  No validated events for regular analysis.")
+        return
+    
+    # 按 symbol 聚合
+    agg = valid_df.groupby('symbol').agg(
+        days=('trade_date', 'nunique'),
+        total_rt=('v_round_trips', 'sum'),
+        avg_rt=('v_round_trips', 'mean'),
+        avg_score=('opportunity_score', 'mean'),
+        avg_pnl=('v_pnl', 'mean'),
+        avg_width=('range_width', 'mean'),
+        total_events=('symbol', 'count'),
+    ).reset_index()
+    
+    # 常客分 = 出现天数 * 平均RT
+    agg['regular_score'] = agg['days'] * agg['avg_rt']
+    agg = agg.sort_values('regular_score', ascending=False).head(top_n)
+    
+    print(f"\n{'=' * 70}")
+    print(f"  Regular Candidates (appear across multiple days)")
+    print(f"{'=' * 70}\n")
+    
+    print(f"{'#':<4}{'Symbol':<12}{'Days':<6}{'Events':<8}{'TotalRT':<9}"
+          f"{'AvgRT':<7}{'AvgPnL':<8}{'AvgWidth':<9}{'RegScore'}")
+    print("-" * 70)
+    
+    for rank, (_, row) in enumerate(agg.iterrows(), 1):
+        print(f"{rank:<4}{row['symbol']:<12}"
+              f"{int(row['days']):<6}{int(row['total_events']):<8}"
+              f"{int(row['total_rt']):<9}{row['avg_rt']:<7.1f}"
+              f"${row['avg_pnl']:<7.1f}${row['avg_width']:<8.1f}"
+              f"{row['regular_score']:.1f}")
+
+
 def save_results(df: pd.DataFrame, date: str, output_dir: str = '.'):
     """保存排名表(txt)和全量事件(csv)。"""
     # 排名表 txt

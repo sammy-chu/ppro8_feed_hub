@@ -6,7 +6,7 @@ from .awakening import detect_awakenings
 from .range_discovery import discover_ranges
 from .range_quality import assess_quality
 from .validation import validate_range
-from .analyzer import build_results_table, print_ranking, print_feature_comparison, save_results
+from .analyzer import build_results_table, print_ranking, print_feature_comparison, save_results, print_regulars
 from datetime import date, timedelta, datetime
 
 def parse_date_range(date_str: str = None, date_range_str: str = None) -> list:
@@ -156,8 +156,8 @@ def run():
     # 输出
     print_ranking(results_df)
     
-    # if len(dates) > 1:
-    #     print_regulars(results_df)
+    if len(dates) >= 1:
+        print_regulars(results_df)
     
     print_feature_comparison(results_df)
     
