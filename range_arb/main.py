@@ -3,6 +3,7 @@ import argparse
 import sys
 from .loader import load_csv
 from .awakening import detect_awakenings
+from .range_discovery import discover_ranges
 
 
 def run():
@@ -51,6 +52,12 @@ def run():
             scan_end=args.end_time,
             lookback=args.lookback,
         )
+        
+        # Phase 2: Range Discovery
+        for event in events:
+            ranges = discover_ranges(event, sym_df)
+            event.ranges = ranges
+            
         all_events.extend(events)
 
     # 输出
@@ -79,3 +86,28 @@ def run():
               f"{e.current_5min_volume:<8}")
 
     print(f"\n{'=' * 60}")
+    
+    # 输出 Range Discovery 结果
+    print(f"\n{'=' * 60}")
+    print(f"  Range Discovery Results")
+    print(f"{'=' * 60}\n")
+
+    for e in all_events:
+        if not e.ranges:
+            print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}: No ranges found")
+            continue
+        
+        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}:")
+        print(f"  {'Horizon':<10}{'VA Low':<10}{'VA High':<10}{'Width':<8}"
+              f"{'VolInVA':<10}{'Bars':<6}{'Volume':<8}{'Duration'}")
+        print(f"  {'-' * 68}")
+        for r in e.ranges:
+            print(f"  {r.horizon_minutes:<10}"
+                  f"${r.value_area_low:<9.2f}"
+                  f"${r.value_area_high:<9.2f}"
+                  f"${r.range_width:<7.2f}"
+                  f"{r.volume_in_va_pct:<10.0%}"
+                  f"{r.active_bars_in_window:<6}"
+                  f"{r.total_volume_in_window:<8}"
+                  f"{r.range_duration}")
+        print()
