@@ -4,6 +4,7 @@ import sys
 from .loader import load_csv
 from .awakening import detect_awakenings
 from .range_discovery import discover_ranges
+from .range_quality import assess_quality
 from .validation import validate_range
 
 
@@ -61,6 +62,7 @@ def run():
             
             # Phase 3: Forward Validation
             for r in event.ranges:
+                r.quality = assess_quality(r, sym_df, event.confirmed_activity_time)
                 r.validation = validate_range(r, sym_df, event.confirmed_activity_time)
             
         all_events.extend(events)
@@ -117,35 +119,37 @@ def run():
                   f"{r.range_duration}")
         print()
 
-    # 输出 Forward Validation 结果
+    # 合并输出: Range + Quality + Validation
     print(f"\n{'=' * 60}")
-    print(f"  Forward Validation Results")
+    print(f"  Complete Results: Range + Quality + Validation")
     print(f"{'=' * 60}\n")
 
     for e in all_events:
         if not e.ranges:
             continue
-
-        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}:")
-        print(f"  {'Hz':<5}{'VA':<22}{'Hold':<7}{'Active':<8}"
-              f"{'Excur':<8}{'RT':<4}{'Entry':<7}{'Exit':<6}{'PnL':<8}{'Valid'}")
-        print(f"  {'-' * 75}")
-
+        
+        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')} "
+              f"(seq={e.active_sequence_length}min, ratio={e.activation_ratio or 'INF':.1f}):")
+        print(f"  {'Hz':<5}{'VA':<20}{'Q':<5}{'Hold':<7}{'Act':<6}"
+              f"{'RT':<4}{'PnL':<8}{'Valid':<7}{'Revert':<7}{'Bal':<6}{'Drift'}")
+        print(f"  {'-' * 80}")
+        
         for r in e.ranges:
+            q = r.quality
             v = r.validation
-            if v is None:
-                print(f"  {r.horizon_minutes:<5}{'N/A'}")
-                continue
-
-            valid_mark = '✓ YES' if v.validated else '✗ no'
+            
+            q_score = q.score if q else '-'
+            hold = f"{v.hold_rate:.0%}" if v else '-'
+            act = f"{v.active_rate:.0%}" if v else '-'
+            rt = v.round_trips if v else '-'
+            pnl = f"${v.theoretical_pnl:.1f}" if v else '-'
+            valid = '✓' if (v and v.validated) else '✗'
+            revert = q.mean_reversion_count if q else '-'
+            bal = f"{q.volume_balance:.1f}" if q else '-'
+            drift = f"{q.vwap_drift:.2f}" if q else '-'
+            
             print(f"  {r.horizon_minutes:<5}"
                   f"${r.value_area_low:.1f}-${r.value_area_high:.1f}({r.range_width:.1f})  "
-                  f"{v.hold_rate:<7.0%}"
-                  f"{v.active_rate:<8.0%}"
-                  f"${v.max_excursion:<7.2f}"
-                  f"{v.round_trips:<4}"
-                  f"{v.entry_hits:<7}"
-                  f"{v.exit_hits:<6}"
-                  f"${v.theoretical_pnl:<7.2f}"
-                  f"{valid_mark}")
+                  f"{q_score:<5}{hold:<7}{act:<6}"
+                  f"{rt:<4}{pnl:<8}{valid:<7}{revert:<7}{bal:<6}{drift}")
         print()
