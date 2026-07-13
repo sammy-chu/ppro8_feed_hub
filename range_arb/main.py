@@ -68,7 +68,9 @@ def process_single_day(
 
     # Pipeline
     all_events = []
-    for sym in sym_list:
+    for i, sym in enumerate(sym_list):
+        if (i+1) % 10 == 0:
+            print(f"  [DEBUG] Processed {i+1}/{len(sym_list)} symbols...", flush=True)
         sym_df = df[df['symbol'] == sym].copy()
         events = detect_awakenings(
             symbol=sym,

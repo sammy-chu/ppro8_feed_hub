@@ -58,59 +58,81 @@ def load_db(
     end_time: str = '16:00',
     symbols: list = None,
     table: str = 'market_data.minute_bars',
+    max_active_ratio: float = 0.70,
+    min_active_bars: int = 5,
 ) -> pd.DataFrame:
-    """从数据库加载单日K线数据。
-    
-    Args:
-        trade_date: 日期 YYYY-MM-DD
-        start_time: 开始时间 HH:MM
-        end_time: 结束时间 HH:MM
-        symbols: 限定股票列表(None=全部)
-        table: 表名
-    """
-    try:
-        from sqlalchemy import create_engine
-    except ImportError:
-        print("  sqlalchemy not installed, cannot use DB mode")
-        return pd.DataFrame()
-    
-    import os
+    """两步加载：先预筛稀疏股票，再加载数据。"""
+    import psycopg2
+
     db_config = {
         'host': os.getenv('DB_HOST', 'localhost'),
         'port': int(os.getenv('DB_PORT', '5432')),
         'dbname': os.getenv('DB_NAME', 'ppro8_market_data'),
         'user': os.getenv('DB_USER', 'postgres'),
         'password': os.getenv('DB_PASSWORD', 'postgres'),
+        'connect_timeout': 30,
     }
-    
+
     try:
-        db_url = f"postgresql://{db_config['user']}:{db_config['password']}@{db_config['host']}:{db_config['port']}/{db_config['dbname']}"
-        engine = create_engine(db_url, connect_args={'connect_timeout': 30})
+        conn = psycopg2.connect(**db_config)
+        cur = conn.cursor()
     except Exception as e:
         print(f"  DB connection failed: {e}")
         return pd.DataFrame()
+
+    # Step 1: 预筛候选(如果没有指定symbols)
+    if symbols:
+        candidates = symbols
+        print(f"  Using specified symbols: {len(candidates)}")
+    else:
+        scan_start_ts = f"{trade_date} {start_time}:00"
+        # 用于预筛的时间段(不含lookback)
+        prefilter_start = f"{trade_date} 13:00:00"  # 核心套利窗口
+        prefilter_end = f"{trade_date} {end_time}:00"
+        
+        prefilter_sql = f"""
+            SELECT symbol,
+                   COUNT(*) as total_bars,
+                   SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END) as active_bars
+            FROM {table}
+            WHERE trade_date = %s
+              AND bar_time >= %s::timestamp
+              AND bar_time <= %s::timestamp
+            GROUP BY symbol
+            HAVING SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END)::float / NULLIF(COUNT(*), 0) <= %s
+               AND SUM(CASE WHEN volume > 0 THEN 1 ELSE 0 END) >= %s
+        """
+        print(f"  Step 1: Pre-filtering sparse symbols (active_ratio <= {max_active_ratio:.0%})...")
+        cur.execute(prefilter_sql, [trade_date, prefilter_start, prefilter_end,
+                                     max_active_ratio, min_active_bars])
+        rows = cur.fetchall()
+        candidates = [row[0] for row in rows]
+        print(f"  Found {len(candidates)} candidate symbols (from {len(rows)} results)")
+        
+        if not candidates:
+            conn.close()
+            return pd.DataFrame()
+
+    # Step 2: 加载候选股票数据
+    load_start_ts = f"{trade_date} {start_time}:00"
+    load_end_ts = f"{trade_date} {end_time}:00"
     
-    start_ts = f"{trade_date} {start_time}:00"
-    end_ts = f"{trade_date} {end_time}:00"
-    
-    sql = f"""
+    data_sql = f"""
         SELECT symbol, bar_time, open, high, low, close, volume, trade_count, vwap, synthetic
         FROM {table}
         WHERE trade_date = %s
+          AND symbol = ANY(%s)
           AND bar_time >= %s::timestamp
           AND bar_time <= %s::timestamp
+        ORDER BY symbol, bar_time
     """
-    params = [trade_date, start_ts, end_ts]
-    
-    if symbols:
-        sql += " AND symbol = ANY(%s)"
-        params.append(symbols)
-    
-    sql += " ORDER BY symbol, bar_time"
-    
-    # SQLAlchemy expects tuple for positional params
-    df = pd.read_sql(sql, engine, params=tuple(params))
-    engine.dispose()
+    print(f"  Step 2: Loading data for {len(candidates)} symbols...")
+    cur.execute(data_sql, [trade_date, candidates, load_start_ts, load_end_ts])
+    columns = [desc[0] for desc in cur.description]
+    data = cur.fetchall()
+    conn.close()
+
+    df = pd.DataFrame(data, columns=columns)
     
     if not df.empty:
         df['bar_time'] = pd.to_datetime(df['bar_time'])
@@ -118,5 +140,8 @@ def load_db(
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors='coerce')
         df['volume'] = df['volume'].fillna(0).astype(int)
-    
+        if 'vwap' in df.columns:
+            df['vwap'] = pd.to_numeric(df['vwap'], errors='coerce')
+
+    print(f"  Loaded {len(df)} bars, {df['symbol'].nunique() if not df.empty else 0} symbols", flush=True)
     return df

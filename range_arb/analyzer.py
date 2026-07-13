@@ -123,7 +123,7 @@ def print_ranking(df: pd.DataFrame, top_n: int = 30):
     print("-" * 70)
     
     for rank, (_, row) in enumerate(ranked.iterrows(), 1):
-        valid = '✓' if row.get('v_validated', False) else '✗'
+        valid = 'Y' if row.get('v_validated', False) else 'N'
         rt = int(row.get('v_round_trips', 0))
         hold = f"{row.get('v_hold_rate', 0):.0%}"
         pnl = f"${row.get('v_pnl', 0):.1f}"
