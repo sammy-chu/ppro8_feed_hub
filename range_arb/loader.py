@@ -50,5 +50,71 @@ def load_csv(csv_path: str, start_time: str = '12:30', end_time: str = '16:00') 
     df['hhmm'] = df['bar_time'].dt.strftime('%H:%M')
     df = df[(df['hhmm'] >= start_time) & (df['hhmm'] <= end_time)].copy()
     df = df.sort_values(['symbol', 'bar_time']).reset_index(drop=True)
+    return df
 
+def load_db(
+    trade_date: str,
+    start_time: str = '12:30',
+    end_time: str = '16:00',
+    symbols: list = None,
+    table: str = 'market_data.minute_bars',
+) -> pd.DataFrame:
+    """从数据库加载单日K线数据。
+    
+    Args:
+        trade_date: 日期 YYYY-MM-DD
+        start_time: 开始时间 HH:MM
+        end_time: 结束时间 HH:MM
+        symbols: 限定股票列表(None=全部)
+        table: 表名
+    """
+    try:
+        import psycopg2
+    except ImportError:
+        print("  psycopg2 not installed, cannot use DB mode")
+        return pd.DataFrame()
+    
+    db_config = {
+        'host': os.getenv('DB_HOST', 'localhost'),
+        'port': int(os.getenv('DB_PORT', '5432')),
+        'dbname': os.getenv('DB_NAME', 'ppro8_market_data'),
+        'user': os.getenv('DB_USER', 'postgres'),
+        'password': os.getenv('DB_PASSWORD', 'postgres'),
+        'connect_timeout': 30,
+    }
+    
+    try:
+        conn = psycopg2.connect(**db_config)
+    except Exception as e:
+        print(f"  DB connection failed: {e}")
+        return pd.DataFrame()
+    
+    start_ts = f"{trade_date} {start_time}:00"
+    end_ts = f"{trade_date} {end_time}:00"
+    
+    sql = f"""
+        SELECT symbol, bar_time, open, high, low, close, volume, trade_count, vwap, synthetic
+        FROM {table}
+        WHERE trade_date = %s
+          AND bar_time >= %s::timestamp
+          AND bar_time <= %s::timestamp
+    """
+    params = [trade_date, start_ts, end_ts]
+    
+    if symbols:
+        sql += " AND symbol = ANY(%s)"
+        params.append(symbols)
+    
+    sql += " ORDER BY symbol, bar_time"
+    
+    df = pd.read_sql(sql, conn, params=params)
+    conn.close()
+    
+    if not df.empty:
+        df['bar_time'] = pd.to_datetime(df['bar_time'])
+        for col in ['open', 'high', 'low', 'close', 'volume', 'trade_count']:
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors='coerce')
+        df['volume'] = df['volume'].fillna(0).astype(int)
+    
     return df

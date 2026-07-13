@@ -1,7 +1,7 @@
 """Pipeline主流程"""
 import argparse
 import sys
-from .loader import load_csv
+from .loader import load_csv, load_db
 from .awakening import detect_awakenings
 from .range_discovery import discover_ranges
 from .range_quality import assess_quality
@@ -52,9 +52,7 @@ def process_single_day(
     if csv_dir:
         df = load_csv(csv_dir, start_time=load_start, end_time=end_time)
     else:
-        # TODO: DB loader for specific date
-        print(f"  [SKIP] {trade_date}: DB loader not yet implemented for multi-day")
-        return []
+        df = load_db(trade_date, start_time=load_start, end_time=end_time, symbols=symbols)
 
     if df.empty:
         if verbose:
