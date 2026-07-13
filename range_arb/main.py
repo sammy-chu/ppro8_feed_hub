@@ -7,12 +7,39 @@ from .range_discovery import discover_ranges
 from .range_quality import assess_quality
 from .validation import validate_range
 from .analyzer import build_results_table, print_ranking, print_feature_comparison, save_results
+from datetime import date, timedelta, datetime
+
+def parse_date_range(date_str: str = None, date_range_str: str = None) -> list:
+    """解析日期参数，返回日期字符串列表。"""
+    if date_str:
+        return [date_str]
+    
+    if date_range_str:
+        parts = date_range_str.split(':')
+        if len(parts) != 2:
+            print(f"错误: --date-range 格式应为 START:END, 如 2026-09-07:2026-10-07")
+            return []
+        start = datetime.strptime(parts[0], '%Y-%m-%d').date()
+        end = datetime.strptime(parts[1], '%Y-%m-%d').date()
+        dates = []
+        d = start
+        while d <= end:
+            # 只包含工作日(周一到周五)
+            if d.weekday() < 5:
+                dates.append(d.strftime('%Y-%m-%d'))
+            d += timedelta(days=1)
+        return dates
+    
+    print("错误: 必须指定 --date 或 --date-range")
+    return []
 
 
 def run():
     parser = argparse.ArgumentParser(description='Range Arb Backtest V2')
-    parser.add_argument('--date', type=str, required=True, help='回测日期 YYYY-MM-DD')
-    parser.add_argument('--csv-dir', type=str, required=True, help='CSV文件路径或目录')
+    parser.add_argument('--date', type=str, default=None, help='单日回测 YYYY-MM-DD')
+    parser.add_argument('--date-range', type=str, default=None, 
+                        help='多日回测 START:END (例: 2026-09-07:2026-10-07)')
+    parser.add_argument('--csv-dir', type=str, required=False, help='CSV文件路径或目录')
     parser.add_argument('--start-time', type=str, default='13:00', help='扫描开始(默认13:00)')
     parser.add_argument('--end-time', type=str, default='16:00', help='扫描结束(默认16:00)')
     parser.add_argument('--lookback', type=int, default=30, help='回看分钟数(默认30)')
