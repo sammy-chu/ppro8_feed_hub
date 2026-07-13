@@ -4,6 +4,7 @@ import sys
 from .loader import load_csv
 from .awakening import detect_awakenings
 from .range_discovery import discover_ranges
+from .validation import validate_range
 
 
 def run():
@@ -58,6 +59,10 @@ def run():
             ranges = discover_ranges(event, sym_df)
             event.ranges = ranges
             
+            # Phase 3: Forward Validation
+            for r in event.ranges:
+                r.validation = validate_range(r, sym_df, event.confirmed_activity_time)
+            
         all_events.extend(events)
 
     # 输出
@@ -110,4 +115,37 @@ def run():
                   f"{r.active_bars_in_window:<6}"
                   f"{r.total_volume_in_window:<8}"
                   f"{r.range_duration}")
+        print()
+
+    # 输出 Forward Validation 结果
+    print(f"\n{'=' * 60}")
+    print(f"  Forward Validation Results")
+    print(f"{'=' * 60}\n")
+
+    for e in all_events:
+        if not e.ranges:
+            continue
+
+        print(f"{e.symbol} @ {e.confirmed_activity_time.strftime('%H:%M')}:")
+        print(f"  {'Hz':<5}{'VA':<22}{'Hold':<7}{'Active':<8}"
+              f"{'Excur':<8}{'RT':<4}{'Entry':<7}{'Exit':<6}{'PnL':<8}{'Valid'}")
+        print(f"  {'-' * 75}")
+
+        for r in e.ranges:
+            v = r.validation
+            if v is None:
+                print(f"  {r.horizon_minutes:<5}{'N/A'}")
+                continue
+
+            valid_mark = '✓ YES' if v.validated else '✗ no'
+            print(f"  {r.horizon_minutes:<5}"
+                  f"${r.value_area_low:.1f}-${r.value_area_high:.1f}({r.range_width:.1f})  "
+                  f"{v.hold_rate:<7.0%}"
+                  f"{v.active_rate:<8.0%}"
+                  f"${v.max_excursion:<7.2f}"
+                  f"{v.round_trips:<4}"
+                  f"{v.entry_hits:<7}"
+                  f"{v.exit_hits:<6}"
+                  f"${v.theoretical_pnl:<7.2f}"
+                  f"{valid_mark}")
         print()
