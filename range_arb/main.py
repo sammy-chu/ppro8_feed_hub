@@ -6,6 +6,7 @@ from .awakening import detect_awakenings
 from .range_discovery import discover_ranges
 from .range_quality import assess_quality
 from .validation import validate_range
+from .analyzer import build_results_table, print_ranking, print_feature_comparison, save_results
 
 
 def run():
@@ -153,3 +154,11 @@ def run():
                   f"{q_score:<5}{hold:<7}{act:<6}"
                   f"{rt:<4}{pnl:<8}{valid:<7}{revert:<7}{bal:<6}{drift}")
         print()
+
+    # Phase 5: Analysis
+    results_df = build_results_table(all_events)
+    
+    if not results_df.empty:
+        print_ranking(results_df)
+        print_feature_comparison(results_df)
+        save_results(results_df, args.date)
