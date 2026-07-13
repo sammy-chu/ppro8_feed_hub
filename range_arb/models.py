@@ -1,0 +1,30 @@
+"""数据模型定义"""
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Optional
+
+
+@dataclass
+class DormantState:
+    """某一时刻的沉睡状态快照"""
+    timestamp: datetime
+    lookback_minutes: int
+    active_minutes: int       # lookback内有成交的分钟数
+    active_ratio: float       # active_minutes / lookback_minutes
+    total_volume: int         # lookback内总成交量
+    quiet_minutes: int        # 从当前向前连续volume=0的分钟数
+
+
+@dataclass
+class AwakenEvent:
+    """一个觉醒事件"""
+    symbol: str
+    first_activity_time: datetime       # 沉睡后第一根volume>0
+    confirmed_activity_time: datetime   # 连续3根有成交的起点
+    quiet_minutes: int                  # 觉醒前连续无成交分钟数
+    previous_30min_volume: int          # 前30分钟总量
+    current_5min_volume: int            # confirmed起5分钟总量
+    activation_ratio: Optional[float]   # current_5min / (prev_30min/6), None if prev=0
+    active_sequence_length: int         # 从confirmed起连续有成交的分钟数
+    first_active_volume: int            # first_activity那分钟的volume
+    active_ratio_before: float          # 前30分钟有成交占比
