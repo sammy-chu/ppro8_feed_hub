@@ -62,7 +62,7 @@ def detect_awakenings(
         dormant = calculate_dormant_state(bars, t, lookback=lookback)
 
         # 宽松条件: quiet_minutes >= 2 (之前至少2分钟无成交)
-        if dormant.quiet_minutes < 2:
+        if dormant.quiet_minutes < 2 or current_bar.iloc[0]['volume'] < 50:
             t += timedelta(minutes=1)
             continue
 
@@ -95,10 +95,18 @@ def detect_awakenings(
 
         # 跳过当前事件的active_sequence范围，避免重复检测
         skip_until = confirmed_time + timedelta(minutes=event.active_sequence_length)
-        t += timedelta(minutes=1)
+        t = max(t + timedelta(minutes=1), skip_until)
 
     # 去重: dedup_window分钟内保留activation_ratio最大的
     events = _dedup_events(events, dedup_window)
+
+    # 追加过滤: 保留 active_sequence_length >= 60 的长期觉醒事件
+    # events = [e for e in events if e.active_sequence_length >= 60]
+
+    # 保留最长的一个
+    if events:
+        events.sort(key=lambda e: e.active_sequence_length, reverse=True)
+        events = [events[0]]
 
     return events
 
@@ -107,9 +115,9 @@ def _find_confirmed(bars: pd.DataFrame, start: datetime, confirm_bars: int) -> d
     """从start开始，找连续confirm_bars根volume>0的起点。
     
     如果start本身开始就连续满足，返回start。
-    否则在start后10分钟内搜索。
+    否则在start后20分钟内搜索。
     """
-    search_end = start + timedelta(minutes=10)
+    search_end = start + timedelta(minutes=20)
     window = bars[(bars['bar_time'] >= start) & (bars['bar_time'] <= search_end)]
     window = window.sort_values('bar_time')
 
@@ -130,23 +138,55 @@ def _find_confirmed(bars: pd.DataFrame, start: datetime, confirm_bars: int) -> d
     return None
 
 
-def _calculate_active_sequence(bars: pd.DataFrame, start: datetime) -> int:
-    """从start开始，计算连续有成交的分钟数(允许单根gap，连续2根无成交则终止)。"""
+def _calculate_active_sequence(bars: pd.DataFrame, start: datetime, min_active_ratio: float = 0.60, window_size: int = 10) -> int:
+    """从start开始，找有成交K线占比≥min_active_ratio的最长连续窗口。
+    
+    方法：从start向后逐分钟扩展，每次检查最近window_size根的活跃占比。
+    当最近window_size根的占比 < min_active_ratio 时终止。
+    
+    Args:
+        bars: 全部K线
+        start: 起始时间
+        min_active_ratio: 最低活跃占比(默认60%)
+        window_size: 检查窗口大小(默认10分钟)
+    
+    Returns:
+        活跃序列总分钟数
+    """
     after = bars[bars['bar_time'] >= start].sort_values('bar_time')
     
+    if after.empty:
+        return 0
+    
+    volumes = after['volume'].values
     length = 0
-    gap_count = 0
+    
+    # 增加一个整体宽容度，允许偶尔的低迷不至于立即打断整个超长sequence
+    for i in range(len(volumes)):
+        length = i + 1
+        
+        # 前window_size根还不够，无条件继续
+        if length <= window_size:
+            continue
+        
+        # 检查最近window_size根的活跃占比
+        recent = volumes[max(0, i - window_size + 1):i + 1]
+        active_count = (recent > 0).sum()
+        ratio = active_count / len(recent)
+        
+        # 同时检查更大窗口(例如30分钟)的占比，如果大窗口占比很高，允许小窗口偶尔不达标
+        large_window_size = 30
+        if length > large_window_size:
+            large_recent = volumes[max(0, i - large_window_size + 1):i + 1]
+            large_active_count = (large_recent > 0).sum()
+            large_ratio = large_active_count / len(large_recent)
+            if large_ratio >= 0.5: # 大窗口有一半时间活跃，继续容忍
+                continue
 
-    for _, row in after.iterrows():
-        if row['volume'] > 0:
-            length += 1
-            gap_count = 0
-        else:
-            gap_count += 1
-            if gap_count >= 2:
-                break
-            length += 1  # 单根gap算在sequence内
-
+        if ratio < min_active_ratio:
+            length = i  # 回退到上一根
+            break
+            
     return length
 
 
