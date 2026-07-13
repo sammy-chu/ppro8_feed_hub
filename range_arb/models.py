@@ -1,7 +1,19 @@
 """数据模型定义"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from typing import Optional, List
+
+@dataclass
+class RangeEvent:
+    """一个区间检测结果"""
+    horizon_minutes: int          # 检测窗口: 15/30/45/60
+    value_area_low: float         # VA下沿
+    value_area_high: float        # VA上沿
+    range_width: float            # VA宽度
+    volume_in_va_pct: float       # VA内成交量占总成交量的比例
+    active_bars_in_window: int    # 窗口内有成交的K线数
+    total_volume_in_window: int   # 窗口内总成交量
+    range_duration: int           # VWAP连续落在VA内的最长分钟数
 
 
 @dataclass
@@ -28,3 +40,4 @@ class AwakenEvent:
     active_sequence_length: int         # 从confirmed起连续有成交的分钟数
     first_active_volume: int            # first_activity那分钟的volume
     active_ratio_before: float          # 前30分钟有成交占比
+    ranges: List['RangeEvent'] = field(default_factory=list)  # Phase 2 新增
