@@ -4,6 +4,22 @@ from datetime import datetime
 from typing import Optional, List
 
 @dataclass
+class ValidationResult:
+    """前向验证结果"""
+    validation_start: datetime      # 验证窗口起始
+    validation_end: datetime        # 验证窗口结束
+    hold_rate: float                # VWAP在VA内的K线占比
+    active_rate: float              # 有成交K线占比
+    max_excursion: float            # VWAP超出VA的最大距离
+    broke_at_minute: Optional[int]  # 首次突破的分钟(None=未突破)
+    entry_hits: int                 # 触及VA下沿的次数(买入机会)
+    exit_hits: int                  # 触及VA上沿的次数(卖出机会)
+    round_trips: int                # 状态机完成的完整来回数
+    theoretical_pnl: float          # round_trips * range_width
+    validated: bool                 # 综合判定是否通过
+
+
+@dataclass
 class RangeEvent:
     """一个区间检测结果"""
     horizon_minutes: int          # 检测窗口: 15/30/45/60
@@ -14,6 +30,7 @@ class RangeEvent:
     active_bars_in_window: int    # 窗口内有成交的K线数
     total_volume_in_window: int   # 窗口内总成交量
     range_duration: int           # VWAP连续落在VA内的最长分钟数
+    validation: Optional['ValidationResult'] = None  # Phase 3 新增
 
 
 @dataclass
