@@ -94,6 +94,7 @@ def assess_quality(
         vwap_drift=round(vwap_drift, 3),
         max_single_bar_pct=round(max_single_bar_pct, 3),
         trade_count_avg=round(trade_count_avg, 2),
+        total_volume=int(total_vol),
         score=score,
     )
 

@@ -11,6 +11,7 @@ class QualityScore:
     vwap_drift: float              # |首尾vwap差| / range_width (0=无趋势)
     max_single_bar_pct: float      # 最大单根volume / 总volume
     trade_count_avg: float         # 平均每分钟trade_count
+    total_volume: int              # 窗口内总成交量
     score: int                     # 综合分 0-100
 
 
