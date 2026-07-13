@@ -69,22 +69,23 @@ def load_db(
         table: 表名
     """
     try:
-        import psycopg2
+        from sqlalchemy import create_engine
     except ImportError:
-        print("  psycopg2 not installed, cannot use DB mode")
+        print("  sqlalchemy not installed, cannot use DB mode")
         return pd.DataFrame()
     
+    import os
     db_config = {
         'host': os.getenv('DB_HOST', 'localhost'),
         'port': int(os.getenv('DB_PORT', '5432')),
         'dbname': os.getenv('DB_NAME', 'ppro8_market_data'),
         'user': os.getenv('DB_USER', 'postgres'),
         'password': os.getenv('DB_PASSWORD', 'postgres'),
-        'connect_timeout': 30,
     }
     
     try:
-        conn = psycopg2.connect(**db_config)
+        db_url = f"postgresql://{db_config['user']}:{db_config['password']}@{db_config['host']}:{db_config['port']}/{db_config['dbname']}"
+        engine = create_engine(db_url, connect_args={'connect_timeout': 30})
     except Exception as e:
         print(f"  DB connection failed: {e}")
         return pd.DataFrame()
@@ -107,8 +108,9 @@ def load_db(
     
     sql += " ORDER BY symbol, bar_time"
     
-    df = pd.read_sql(sql, conn, params=params)
-    conn.close()
+    # SQLAlchemy expects tuple for positional params
+    df = pd.read_sql(sql, engine, params=tuple(params))
+    engine.dispose()
     
     if not df.empty:
         df['bar_time'] = pd.to_datetime(df['bar_time'])
