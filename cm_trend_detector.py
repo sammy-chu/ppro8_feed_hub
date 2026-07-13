@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CM Trend Detector — 基于 Swing 点的趋势识别程序 (V1.2)
+CM Trend Detector — 基于 Swing 点的趋势识别程序 (V1.3)
 =====================================================
 
 核心逻辑:
     1. 从 market_data.cm_minute_bars 读取K线数据
-    2. 检测 Swing High / Swing Low 点 (左右各 N 根确认)
+    2. 检测 Swing High / Swing Low 点 (左右各 N 根确认, 含 strength)
     3. 写入 market_data.cm_swing_points
     4. 对 Swing 序列做 HH/HL/LH/LL 分类 (V1.1)
     5. 趋势确认: HH+HL+HH → UP, LH+LL+LH → DOWN (V1.1)
     6. 写入 market_data.cm_structure_states (含 confidence / previous_trend / duration)
-    7. 检测结构事件: BOS / CHoCH (V1.2)
-    8. 写入 market_data.cm_structure_events
+    7. 检测结构事件: BOS / CHoCH / CHoCH_CONFIRM (V1.2 + V1.3)
+    8. 写入 market_data.cm_structure_events (含 break_size / break_percent)
+    9. 写入 market_data.cm_structure_snapshots (多周期结构汇总)
 
 V1.1 改进:
     - 趋势确认需要至少 3 个连续同方向结构标签 (减少频繁跳变)
@@ -25,11 +26,16 @@ V1.1.1 改进:
     - 趋势未变时 duration 持续累加，趋势变化时重置
 
 V1.2 改进:
-    - BOS_UP: current_trend=UP 且 close > last_hh (结构延续突破)
-    - BOS_DOWN: current_trend=DOWN 且 close < last_ll (结构延续突破)
-    - CHoCH_DOWN: previous_trend=UP 且 close < last_hl (上涨结构破坏)
-    - CHoCH_UP: previous_trend=DOWN 且 close > last_lh (下跌结构破坏)
+    - BOS_UP / BOS_DOWN: 结构延续突破
+    - CHoCH_UP / CHoCH_DOWN: 结构性质变化
     - 优先级: CHoCH > BOS (同一 bar 不重复)
+    - reference_swing_id 关联 cm_swing_points
+
+V1.3 改进:
+    - Swing strength (1=普通 2=明显 3=重要): 基于突出度百分位
+    - break_size / break_percent: 突破距离量化
+    - CHoCH_CONFIRM: CHoCH 后等待趋势确认再写入确认事件
+    - cm_structure_snapshots: 多周期结构快照
 
 Swing 点定义 (经典 N-bar pivot):
     Swing High: bar[i].high > 所有 bar[i-N..i-1].high 且 > 所有 bar[i+1..i+N].high
@@ -94,6 +100,7 @@ parser.add_argument('--bar-table',     type=str, default='market_data.cm_minute_
 parser.add_argument('--swing-table',   type=str, default='market_data.cm_swing_points')
 parser.add_argument('--state-table',   type=str, default='market_data.cm_structure_states')
 parser.add_argument('--event-table',   type=str, default='market_data.cm_structure_events')
+parser.add_argument('--snapshot-table', type=str, default='market_data.cm_structure_snapshots')
 args = parser.parse_args()
 
 DB_CONFIG = {
@@ -200,6 +207,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     bar_time    TIMESTAMP       NOT NULL,
     type        TEXT            NOT NULL,   -- 'HIGH' / 'LOW'
     price       NUMERIC(18,6)   NOT NULL,
+    strength    INTEGER         NOT NULL DEFAULT 1,  -- V1.3: 1=普通 2=明显 3=重要
     created_at  TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
     UNIQUE (symbol, timeframe, bar_time, type)
 );
@@ -241,6 +249,12 @@ ALTER TABLE {table}
     ADD COLUMN IF NOT EXISTS trend_duration_seconds INTEGER;
 """
 
+# V1.3 迁移: 为 cm_swing_points 增加 strength
+SWING_TABLE_ALTER_SQL = """
+ALTER TABLE {table}
+    ADD COLUMN IF NOT EXISTS strength INTEGER DEFAULT 1;
+"""
+
 # V1.2: 结构事件表
 EVENT_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS {table} (
@@ -248,11 +262,14 @@ CREATE TABLE IF NOT EXISTS {table} (
     symbol          TEXT            NOT NULL,
     timeframe       TEXT            NOT NULL,
     event_time      TIMESTAMPTZ     NOT NULL,
-    event_type      TEXT            NOT NULL,   -- 'BOS' / 'CHoCH'
+    event_type      TEXT            NOT NULL,   -- 'BOS' / 'CHoCH' / 'CHoCH_CONFIRM'
     direction       TEXT            NOT NULL,   -- 'UP' / 'DOWN'
     price           NUMERIC(18,6)   NOT NULL,
     reference_price NUMERIC(18,6),
     reference_swing_time TIMESTAMPTZ,
+    reference_swing_id BIGINT,              -- V1.2.1: 关联 cm_swing_points.id
+    break_size      NUMERIC(18,6),          -- V1.3: 突破距离 (绝对值)
+    break_percent   NUMERIC(8,4),           -- V1.3: 突破百分比
     previous_trend  TEXT,
     current_trend   TEXT,
     confidence      NUMERIC(5,2),
@@ -266,13 +283,37 @@ CREATE INDEX IF NOT EXISTS idx_{name}_type_time
     ON {table} (event_type, direction, event_time DESC);
 """
 
+# V1.2.1 + V1.3 迁移
+EVENT_TABLE_ALTER_SQL = """
+ALTER TABLE {table}
+    ADD COLUMN IF NOT EXISTS reference_swing_id BIGINT,
+    ADD COLUMN IF NOT EXISTS break_size NUMERIC(18,6),
+    ADD COLUMN IF NOT EXISTS break_percent NUMERIC(8,4);
+"""
+
+# V1.2.1: 结构快照表 (多周期结构状态汇总)
+SNAPSHOT_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS {table} (
+    id              BIGSERIAL       PRIMARY KEY,
+    symbol          TEXT            NOT NULL,
+    snapshot_time   TIMESTAMPTZ     NOT NULL,
+    timeframes      JSONB           NOT NULL,
+    latest_event    JSONB,
+    created_at      TIMESTAMPTZ     NOT NULL DEFAULT NOW(),
+    UNIQUE (symbol, snapshot_time)
+);
+CREATE INDEX IF NOT EXISTS idx_{name}_symbol_time
+    ON {table} (symbol, snapshot_time DESC);
+"""
+
 
 def ensure_tables(conn):
-    """创建 swing_points / structure_states / structure_events 表，并执行迁移"""
+    """创建 swing_points / structure_states / structure_events / structure_snapshots 表，并执行迁移"""
     for table, sql_template in [
         (args.swing_table, SWING_TABLE_SQL),
         (args.state_table, STATE_TABLE_SQL),
         (args.event_table, EVENT_TABLE_SQL),
+        (args.snapshot_table, SNAPSHOT_TABLE_SQL),
     ]:
         schema_name = table.split('.')[0] if '.' in table else 'public'
         tbl_name = table.split('.')[1] if '.' in table else table
@@ -291,10 +332,25 @@ def ensure_tables(conn):
         alter_sql = STATE_TABLE_ALTER_SQL.format(table=args.state_table)
         with conn.cursor() as cur:
             cur.execute(alter_sql)
-        logger.info("V1.1 迁移完成: %s (confidence, structure_sequence, trend_started_at, previous_trend, trend_duration_seconds)",
-                    args.state_table)
+        logger.info("V1.1 迁移完成: %s", args.state_table)
     except Exception as e:
         logger.warning("V1.1 迁移 ALTER 警告 (可忽略): %s", e)
+
+    # V1.2.1 + V1.3 迁移: 为 structure_events 增加新列
+    try:
+        alter_sql = EVENT_TABLE_ALTER_SQL.format(table=args.event_table)
+        with conn.cursor() as cur:
+            cur.execute(alter_sql)
+    except Exception as e:
+        logger.warning("V1.2.1/V1.3 迁移 ALTER 警告 (可忽略): %s", e)
+
+    # V1.3 迁移: 为 swing_points 增加 strength
+    try:
+        alter_sql = SWING_TABLE_ALTER_SQL.format(table=args.swing_table)
+        with conn.cursor() as cur:
+            cur.execute(alter_sql)
+    except Exception as e:
+        logger.warning("V1.3 swing ALTER 警告 (可忽略): %s", e)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -370,10 +426,15 @@ def aggregate_bars(bars_1m: List[dict], tf_minutes: int) -> List[dict]:
 # ══════════════════════════════════════════════════════════════════
 
 def detect_swings(bars: List[dict], n: int) -> List[dict]:
-    """检测 Swing High 和 Swing Low 点。
+    """检测 Swing High 和 Swing Low 点，并计算 strength。
 
     Swing High: bars[i].high > max(bars[i-n..i-1].high) 且 > max(bars[i+1..i+n].high)
     Swing Low:  bars[i].low  < min(bars[i-n..i-1].low)  且 < min(bars[i+1..i+n].low)
+
+    V1.3 strength 计算:
+        Swing High: strength = 突出度 = current_high - max(左右邻居最高价)
+        Swing Low:  strength = 突出度 = min(左右邻居最低价) - current_low
+        归一化为 1(普通) / 2(明显) / 3(重要)
 
     只检测有足够左右确认的点(从 index n 到 len-n-1)。
     返回按时间升序的 swing 点列表。
@@ -382,6 +443,9 @@ def detect_swings(bars: List[dict], n: int) -> List[dict]:
     if len(bars) < 2 * n + 1:
         return swings
 
+    # 收集所有 swing 的突出度，用于归一化
+    raw_swings = []
+
     for i in range(n, len(bars) - n):
         current_high = bars[i]['high']
         current_low = bars[i]['low']
@@ -389,22 +453,50 @@ def detect_swings(bars: List[dict], n: int) -> List[dict]:
         # 检查 Swing High
         left_highs = [bars[j]['high'] for j in range(i - n, i)]
         right_highs = [bars[j]['high'] for j in range(i + 1, i + n + 1)]
-        if current_high > max(left_highs) and current_high > max(right_highs):
-            swings.append({
+        max_neighbor_high = max(max(left_highs), max(right_highs))
+        if current_high > max_neighbor_high:
+            prominence = current_high - max_neighbor_high
+            raw_swings.append({
                 'bar_time': bars[i]['bar_time'],
                 'type': 'HIGH',
                 'price': current_high,
+                'prominence': prominence,
             })
 
         # 检查 Swing Low
         left_lows = [bars[j]['low'] for j in range(i - n, i)]
         right_lows = [bars[j]['low'] for j in range(i + 1, i + n + 1)]
-        if current_low < min(left_lows) and current_low < min(right_lows):
-            swings.append({
+        min_neighbor_low = min(min(left_lows), min(right_lows))
+        if current_low < min_neighbor_low:
+            prominence = min_neighbor_low - current_low
+            raw_swings.append({
                 'bar_time': bars[i]['bar_time'],
                 'type': 'LOW',
                 'price': current_low,
+                'prominence': prominence,
             })
+
+    if not raw_swings:
+        return swings
+
+    # 归一化 strength: 按 prominence 分位
+    prominences = sorted(s['prominence'] for s in raw_swings)
+    p33 = prominences[len(prominences) // 3] if len(prominences) >= 3 else prominences[0]
+    p66 = prominences[2 * len(prominences) // 3] if len(prominences) >= 3 else prominences[-1]
+
+    for s in raw_swings:
+        if s['prominence'] >= p66:
+            strength = 3  # 重要
+        elif s['prominence'] >= p33:
+            strength = 2  # 明显
+        else:
+            strength = 1  # 普通
+        swings.append({
+            'bar_time': s['bar_time'],
+            'type': s['type'],
+            'price': s['price'],
+            'strength': strength,
+        })
 
     # 按时间排序(同一根K线可能同时是 High 和 Low，罕见但理论可能)
     swings.sort(key=lambda s: s['bar_time'])
@@ -499,6 +591,8 @@ def determine_trend_from_sequence(labeled_swings: List[dict]) -> dict:
         'trend_started_at': None,
         'last_hh': None, 'last_hl': None,
         'last_lh': None, 'last_ll': None,
+        'last_hh_time': None, 'last_hl_time': None,
+        'last_lh_time': None, 'last_ll_time': None,
         'swing_count': len(labeled_swings),
         'determined_at': labeled_swings[-1]['bar_time'] if labeled_swings else None,
     }
@@ -518,16 +612,20 @@ def determine_trend_from_sequence(labeled_swings: List[dict]) -> dict:
     labels_only = [s['label'] for s in valid_labels]
     result['structure_sequence'] = labels_only[-10:]  # 保留最近 10 个
 
-    # 记录最后出现的各类 swing price
+    # 记录最后出现的各类 swing price 和 bar_time
     for s in reversed(labeled_swings):
         if s.get('label') == 'HH' and result['last_hh'] is None:
             result['last_hh'] = s['price']
+            result['last_hh_time'] = s['bar_time']
         elif s.get('label') == 'HL' and result['last_hl'] is None:
             result['last_hl'] = s['price']
+            result['last_hl_time'] = s['bar_time']
         elif s.get('label') == 'LH' and result['last_lh'] is None:
             result['last_lh'] = s['price']
+            result['last_lh_time'] = s['bar_time']
         elif s.get('label') == 'LL' and result['last_ll'] is None:
             result['last_ll'] = s['price']
+            result['last_ll_time'] = s['bar_time']
 
     # ─── 趋势确认：扫描最近的标签序列 ───
     # 从最近标签向前扫描，寻找连续的趋势结构
@@ -677,16 +775,18 @@ def classify_trend_v1(swings: List[dict]) -> dict:
 # ══════════════════════════════════════════════════════════════════
 
 def write_swings(conn, symbol: str, timeframe: str, swings: List[dict]) -> int:
-    """批量写入 Swing 点(ON CONFLICT 幂等)"""
+    """批量写入 Swing 点(ON CONFLICT 幂等), V1.3 含 strength"""
     if not swings:
         return 0
     sql = f"""
         INSERT INTO {args.swing_table}
-            (symbol, timeframe, bar_time, type, price)
-        VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (symbol, timeframe, bar_time, type) DO NOTHING
+            (symbol, timeframe, bar_time, type, price, strength)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON CONFLICT (symbol, timeframe, bar_time, type) DO UPDATE SET
+            strength = EXCLUDED.strength
     """
-    rows = [(symbol, timeframe, s['bar_time'], s['type'], s['price']) for s in swings]
+    rows = [(symbol, timeframe, s['bar_time'], s['type'], s['price'],
+             s.get('strength', 1)) for s in swings]
     try:
         with conn.cursor() as cur:
             psycopg2.extras.execute_batch(cur, sql, rows)
@@ -757,8 +857,12 @@ def detect_structure_event(
     last_hl: Optional[float],
     last_lh: Optional[float],
     last_ll: Optional[float],
-    structure_sequence: list,
-    confidence: float,
+    last_hh_time=None,
+    last_hl_time=None,
+    last_lh_time=None,
+    last_ll_time=None,
+    structure_sequence: list = None,
+    confidence: float = 50.0,
 ) -> Optional[dict]:
     """根据当前结构状态判断是否产生 BOS / CHoCH 事件。
 
@@ -773,79 +877,53 @@ def detect_structure_event(
 
     返回: event dict 或 None
     """
+    if structure_sequence is None:
+        structure_sequence = []
+
     # RANGE 不产生事件
     if previous_trend == 'RANGE' and current_trend == 'RANGE':
         return None
 
+    def _make_event(event_type, direction, ref_price, ref_time):
+        """构建事件 dict，自动计算 break_size / break_percent"""
+        brk_size = abs(close_price - ref_price) if ref_price else None
+        brk_pct = None
+        if ref_price and ref_price != 0:
+            brk_pct = round((brk_size / ref_price) * 100, 4)
+        return {
+            'symbol': symbol,
+            'timeframe': timeframe,
+            'event_time': bar_time,
+            'event_type': event_type,
+            'direction': direction,
+            'price': close_price,
+            'reference_price': ref_price,
+            'reference_swing_time': ref_time,
+            'break_size': round(brk_size, 6) if brk_size is not None else None,
+            'break_percent': brk_pct,
+            'previous_trend': previous_trend,
+            'current_trend': current_trend,
+            'confidence': confidence,
+            'structure_sequence': structure_sequence,
+        }
+
     # ─── CHoCH 检测 (优先) ───
     if previous_trend == 'UP' and last_hl is not None:
         if close_price < last_hl:
-            return {
-                'symbol': symbol,
-                'timeframe': timeframe,
-                'event_time': bar_time,
-                'event_type': 'CHoCH',
-                'direction': 'DOWN',
-                'price': close_price,
-                'reference_price': last_hl,
-                'reference_swing_time': None,  # V1.2 MVP 暂不追踪 swing 时间
-                'previous_trend': previous_trend,
-                'current_trend': current_trend,
-                'confidence': confidence,
-                'structure_sequence': structure_sequence,
-            }
+            return _make_event('CHoCH', 'DOWN', last_hl, last_hl_time)
 
     if previous_trend == 'DOWN' and last_lh is not None:
         if close_price > last_lh:
-            return {
-                'symbol': symbol,
-                'timeframe': timeframe,
-                'event_time': bar_time,
-                'event_type': 'CHoCH',
-                'direction': 'UP',
-                'price': close_price,
-                'reference_price': last_lh,
-                'reference_swing_time': None,
-                'previous_trend': previous_trend,
-                'current_trend': current_trend,
-                'confidence': confidence,
-                'structure_sequence': structure_sequence,
-            }
+            return _make_event('CHoCH', 'UP', last_lh, last_lh_time)
 
     # ─── BOS 检测 ───
     if current_trend == 'UP' and last_hh is not None:
         if close_price > last_hh:
-            return {
-                'symbol': symbol,
-                'timeframe': timeframe,
-                'event_time': bar_time,
-                'event_type': 'BOS',
-                'direction': 'UP',
-                'price': close_price,
-                'reference_price': last_hh,
-                'reference_swing_time': None,
-                'previous_trend': previous_trend,
-                'current_trend': current_trend,
-                'confidence': confidence,
-                'structure_sequence': structure_sequence,
-            }
+            return _make_event('BOS', 'UP', last_hh, last_hh_time)
 
     if current_trend == 'DOWN' and last_ll is not None:
         if close_price < last_ll:
-            return {
-                'symbol': symbol,
-                'timeframe': timeframe,
-                'event_time': bar_time,
-                'event_type': 'BOS',
-                'direction': 'DOWN',
-                'price': close_price,
-                'reference_price': last_ll,
-                'reference_swing_time': None,
-                'previous_trend': previous_trend,
-                'current_trend': current_trend,
-                'confidence': confidence,
-                'structure_sequence': structure_sequence,
-            }
+            return _make_event('BOS', 'DOWN', last_ll, last_ll_time)
 
     return None
 
@@ -857,12 +935,23 @@ def write_structure_event(conn, event: Optional[dict]) -> bool:
 
     seq_json = json.dumps(event.get('structure_sequence', []))
 
+    # V1.2.1: 尝试解析 reference_swing_id
+    ref_swing_id = None
+    ref_swing_time = event.get('reference_swing_time')
+    if ref_swing_time is not None:
+        ref_swing_id = _resolve_swing_id(
+            conn,
+            event['symbol'], event['timeframe'],
+            ref_swing_time, event.get('reference_price')
+        )
+
     sql = f"""
         INSERT INTO {args.event_table}
             (symbol, timeframe, event_time, event_type, direction,
-             price, reference_price, reference_swing_time,
+             price, reference_price, reference_swing_time, reference_swing_id,
+             break_size, break_percent,
              previous_trend, current_trend, confidence, structure_sequence)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
         ON CONFLICT (symbol, timeframe, event_time, event_type, direction)
         DO NOTHING
     """
@@ -872,13 +961,78 @@ def write_structure_event(conn, event: Optional[dict]) -> bool:
                 event['symbol'], event['timeframe'],
                 event['event_time'], event['event_type'], event['direction'],
                 event['price'], event.get('reference_price'),
-                event.get('reference_swing_time'),
+                ref_swing_time, ref_swing_id,
+                event.get('break_size'), event.get('break_percent'),
                 event.get('previous_trend'), event.get('current_trend'),
                 event.get('confidence'), seq_json,
             ))
             return cur.rowcount == 1
     except Exception as e:
         logger.error("[%s/%s] 写入结构事件失败: %s", event['symbol'], event['timeframe'], e)
+        return False
+
+
+def _resolve_swing_id(conn, symbol: str, timeframe: str,
+                      bar_time, price: Optional[float]) -> Optional[int]:
+    """根据 symbol/timeframe/bar_time/price 查找 cm_swing_points.id。
+
+    返回匹配的 swing 点 ID，找不到则返回 None。
+    """
+    sql = f"""
+        SELECT id FROM {args.swing_table}
+        WHERE symbol = %s AND timeframe = %s AND bar_time = %s
+    """
+    params = [symbol, timeframe, bar_time]
+    if price is not None:
+        sql += " AND price = %s"
+        params.append(price)
+    sql += " LIMIT 1"
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            row = cur.fetchone()
+            return row[0] if row else None
+    except Exception:
+        return None
+
+
+# ══════════════════════════════════════════════════════════════════
+# 9c. 结构快照写入 (V1.2.1)
+# ══════════════════════════════════════════════════════════════════
+
+def write_structure_snapshot(conn, symbol: str, snapshot_time,
+                             timeframe_states: dict,
+                             latest_event: Optional[dict] = None) -> bool:
+    """写入多周期结构快照(ON CONFLICT 幂等)。
+
+    timeframe_states 格式:
+        {"1m": {"trend": "UP", "confidence": 60, ...}, "5m": {...}, ...}
+
+    latest_event 格式 (可选):
+        {"event_type": "CHoCH", "direction": "UP", "timeframe": "1m", ...}
+    """
+    if not timeframe_states:
+        return False
+
+    tf_json = json.dumps(timeframe_states)
+    ev_json = json.dumps(latest_event) if latest_event else None
+
+    sql = f"""
+        INSERT INTO {args.snapshot_table}
+            (symbol, snapshot_time, timeframes, latest_event)
+        VALUES (%s, %s, %s::jsonb, %s::jsonb)
+        ON CONFLICT (symbol, snapshot_time)
+        DO UPDATE SET
+            timeframes = EXCLUDED.timeframes,
+            latest_event = EXCLUDED.latest_event
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, (symbol, snapshot_time, tf_json, ev_json))
+        return True
+    except Exception as e:
+        logger.error("[%s] 写入结构快照失败: %s", symbol, e)
         return False
 
 
@@ -890,11 +1044,14 @@ def write_structure_event(conn, event: Optional[dict]) -> bool:
 _last_swing_time: dict = {}  # (symbol, timeframe) -> bar_time
 _last_trend: dict = {}       # (symbol, timeframe) -> trend string
 _trend_started_at_cache: dict = {}  # (symbol, timeframe) -> datetime (趋势开始时间缓存)
+_last_event: dict = {}       # (symbol, timeframe) -> latest event dict (for snapshot)
+_pending_choch: dict = {}    # V1.3: (symbol, timeframe) -> pending CHoCH event awaiting confirmation
 
 _stats = {
     'swings_written': 0,
     'states_written': 0,
     'events_written': 0,
+    'snapshots_written': 0,
     'rounds': 0,
 }
 
@@ -996,6 +1153,10 @@ def process_symbol_timeframe(conn, symbol: str, timeframe: str, bars_1m: List[di
             last_hl=state['last_hl'],
             last_lh=state['last_lh'],
             last_ll=state['last_ll'],
+            last_hh_time=state.get('last_hh_time'),
+            last_hl_time=state.get('last_hl_time'),
+            last_lh_time=state.get('last_lh_time'),
+            last_ll_time=state.get('last_ll_time'),
             structure_sequence=state.get('structure_sequence', []),
             confidence=state.get('confidence', 50.0),
         )
@@ -1003,17 +1164,62 @@ def process_symbol_timeframe(conn, symbol: str, timeframe: str, bars_1m: List[di
             written = write_structure_event(conn, event)
             if written:
                 _stats['events_written'] += 1
+                _last_event[key] = event
                 logger.info(
-                    "[%s/%s] 结构事件: %s_%s price=%.2f ref=%.2f confidence=%.0f",
+                    "[%s/%s] 结构事件: %s_%s price=%.2f ref=%.2f brk=%.2f(%.4f%%) confidence=%.0f",
                     symbol, timeframe,
                     event['event_type'], event['direction'],
                     event['price'],
                     event.get('reference_price', 0),
+                    event.get('break_size', 0) or 0,
+                    event.get('break_percent', 0) or 0,
                     event.get('confidence', 0))
+
+            # V1.3: CHoCH → 记录 pending，等待下一轮确认
+            if event['event_type'] == 'CHoCH':
+                _pending_choch[key] = event
+
+        # V1.3: CHoCH_CONFIRM 检测
+        # 如果有 pending CHoCH，检查趋势是否已经转向确认
+        pending = _pending_choch.get(key)
+        if pending is not None:
+            confirmed = False
+            if pending['direction'] == 'DOWN' and state['trend'] == 'DOWN':
+                confirmed = True
+            elif pending['direction'] == 'UP' and state['trend'] == 'UP':
+                confirmed = True
+
+            if confirmed:
+                # 生成 CHoCH_CONFIRM 事件
+                confirm_event = {
+                    'symbol': symbol,
+                    'timeframe': timeframe,
+                    'event_time': latest_bar['bar_time'],
+                    'event_type': 'CHoCH_CONFIRM',
+                    'direction': pending['direction'],
+                    'price': latest_bar['close'],
+                    'reference_price': pending.get('reference_price'),
+                    'reference_swing_time': pending.get('reference_swing_time'),
+                    'break_size': pending.get('break_size'),
+                    'break_percent': pending.get('break_percent'),
+                    'previous_trend': pending.get('previous_trend'),
+                    'current_trend': state['trend'],
+                    'confidence': state.get('confidence', 50.0),
+                    'structure_sequence': state.get('structure_sequence', []),
+                }
+                written = write_structure_event(conn, confirm_event)
+                if written:
+                    _stats['events_written'] += 1
+                    _last_event[key] = confirm_event
+                    logger.info(
+                        "[%s/%s] 结构事件: CHoCH_CONFIRM_%s (趋势确认反转)",
+                        symbol, timeframe, pending['direction'])
+                # 清除 pending
+                del _pending_choch[key]
 
 
 def run_once(conn, symbols: list):
-    """一轮处理所有合约所有 timeframe"""
+    """一轮处理所有合约所有 timeframe，并写入结构快照"""
     for symbol in symbols:
         bars_1m = fetch_bars(conn, symbol, args.lookback_bars)
         if not bars_1m:
@@ -1023,6 +1229,44 @@ def run_once(conn, symbols: list):
                 logger.warning("不支持的 timeframe: %s，跳过", tf)
                 continue
             process_symbol_timeframe(conn, symbol, tf, bars_1m)
+
+        # V1.2.1: 写入结构快照 (汇总该 symbol 所有 timeframe 的趋势状态)
+        tf_states = {}
+        for tf in TIMEFRAMES:
+            key = (symbol, tf)
+            trend = _last_trend.get(key)
+            if trend is not None:
+                started = _trend_started_at_cache.get(key)
+                tf_states[tf] = {
+                    'trend': trend,
+                    'confidence': None,  # 精确值在 state 里，这里取缓存概要
+                }
+                if started:
+                    tf_states[tf]['trend_started_at'] = str(started)
+
+        if tf_states:
+            # 找最近一次事件 (跨所有 timeframe)
+            latest_ev = None
+            for tf in TIMEFRAMES:
+                ev = _last_event.get((symbol, tf))
+                if ev is not None:
+                    if latest_ev is None or ev['event_time'] > latest_ev['event_time']:
+                        latest_ev = ev
+            ev_summary = None
+            if latest_ev:
+                ev_summary = {
+                    'event_type': latest_ev['event_type'],
+                    'direction': latest_ev['direction'],
+                    'timeframe': latest_ev['timeframe'],
+                    'event_time': str(latest_ev['event_time']),
+                    'price': float(latest_ev['price']),
+                }
+
+            snapshot_time = bars_1m[-1]['bar_time'] if bars_1m else datetime.now()
+            ok = write_structure_snapshot(conn, symbol, snapshot_time, tf_states, ev_summary)
+            if ok:
+                _stats['snapshots_written'] += 1
+
     _stats['rounds'] += 1
 
 
@@ -1054,9 +1298,10 @@ def _status_loop():
                 trend_parts.append(f"{s}/{tf}={t}")
 
         logger.info(
-            "[状态 %s] 轮次=%d  Swing写入=%d  趋势写入=%d  事件写入=%d  当前趋势: %s",
+            "[状态 %s] 轮次=%d  Swing写入=%d  趋势写入=%d  事件写入=%d  快照=%d  当前趋势: %s",
             now_str, _stats['rounds'], _stats['swings_written'],
             _stats['states_written'], _stats['events_written'],
+            _stats['snapshots_written'],
             '  '.join(trend_parts) or '(无)'
         )
 
@@ -1074,6 +1319,7 @@ def main():
     logger.info("  Swing 表:   %s", args.swing_table)
     logger.info("  趋势表:     %s", args.state_table)
     logger.info("  事件表:     %s", args.event_table)
+    logger.info("  快照表:     %s", args.snapshot_table)
     logger.info("  Timeframes: %s", ', '.join(TIMEFRAMES))
     logger.info("  Swing N:    %d (左右各%d根确认)", args.swing_n, args.swing_n)
     logger.info("  K线回溯:    %d 根", args.lookback_bars)
@@ -1125,9 +1371,10 @@ def main():
             _stop.wait(max(0.0, args.poll_interval - elapsed))
     finally:
         _stop.set()
-        logger.info("已退出。累计: Swing=%d  趋势=%d  事件=%d  轮次=%d",
+        logger.info("已退出。累计: Swing=%d  趋势=%d  事件=%d  快照=%d  轮次=%d",
                     _stats['swings_written'], _stats['states_written'],
-                    _stats['events_written'], _stats['rounds'])
+                    _stats['events_written'], _stats['snapshots_written'],
+                    _stats['rounds'])
 
 
 if __name__ == '__main__':

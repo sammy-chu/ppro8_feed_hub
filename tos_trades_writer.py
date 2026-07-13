@@ -56,7 +56,7 @@ active_trading_detector.py 一样的模式：纯读 Redis，不碰 PPro8。
     重启会重新消费当前 Stream 里还留着的部分。
 
 用法:
-    python tos_trades_writer.py --file BL.txt
+    tos_trades_bl 表
     python tos_trades_writer.py --file BL.txt --interval 1
 
 依赖:

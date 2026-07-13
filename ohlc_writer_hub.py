@@ -12,7 +12,7 @@ PPro8 OHLC 定时写入程序 (Redis 消费版)
 每轮定时 UPSERT 到 market_data.ohlc_snapshot 表（每只股票保留最新一行）。
 同时打印终端摘要。
 
-用法:
+用法:python ohlc_writer_hub.py --file BL.txt --interval 10
     python ohlc_writer_hub.py --file BL.txt
     python ohlc_writer.py --file BL.txt --interval 30
     python ohlc_writer.py --file bluefull.csv --interval 60

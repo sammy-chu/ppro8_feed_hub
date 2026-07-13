@@ -65,6 +65,11 @@ def clean_float(v):
         return None
     return float(v)
 
+def get_last_n(dq, n):
+    start = len(dq) - n
+    if start < 0: start = 0
+    return list(islice(dq, start, None))
+
 class IndicatorState:
     def __init__(self, symbol):
         self.symbol = symbol
@@ -74,11 +79,66 @@ class IndicatorState:
         self.log_returns = deque(maxlen=10)
         self.hv10_values = deque(maxlen=15)
         self.last_processed_bar_time = None
+        self.current_trade_date = None
+
+    def reset_for_trade_date(self, trade_date):
+        """
+        切换到新的交易日。
+        分钟级指标全部清空。
+        ATR_DAY5 不在这里保存，因此不会受到影响。
+        """
+        self.bars.clear()
+        self.tr_values.clear()
+        self.atr10_values.clear()
+        self.log_returns.clear()
+        self.hv10_values.clear()
+        self.last_processed_bar_time = None
+        self.current_trade_date = trade_date
+
+    def prepare_trade_date(self, trade_date):
+        """
+        返回值：
+        True  -> 可以处理该交易日数据
+        False -> 消息属于旧交易日，应忽略
+        """
+        if self.current_trade_date is None:
+            self.current_trade_date = trade_date
+            return True
+
+        if trade_date == self.current_trade_date:
+            return True
+
+        if trade_date > self.current_trade_date:
+            logger.info(
+                "Resetting intraday state: symbol=%s old_date=%s new_date=%s",
+                self.symbol,
+                self.current_trade_date,
+                trade_date,
+            )
+            self.reset_for_trade_date(trade_date)
+            return True
+
+        logger.warning(
+            "Ignoring stale bar: symbol=%s bar_date=%s state_date=%s",
+            self.symbol,
+            trade_date,
+            self.current_trade_date,
+        )
+        return False
 
     def calculate_indicators(self, bar, atr_day5_map):
         """
         仅计算指标并返回状态更新负载，绝不修改当前滑动窗口（纯函数性质）。
         """
+        trade_date = bar["trade_date"]
+        if self.current_trade_date != trade_date:
+            raise RuntimeError(
+                f"IndicatorState date mismatch: "
+                f"symbol={self.symbol}, "
+                f"state_date={self.current_trade_date}, "
+                f"bar_date={trade_date}"
+            )
+            
         prev_close = self.bars[-1]['close'] if len(self.bars) > 0 else None
         
         h = bar['high']
@@ -112,7 +172,7 @@ class IndicatorState:
         # 3. SLOPE10
         slope10 = None
         if len(self.bars) >= 9:
-            closes = [b['close'] for b in list(self.bars)[-9:]] + [c]
+            closes = [b['close'] for b in get_last_n(self.bars, 9)] + [c]
             sum_y = sum(closes)
             sum_xy = sum((i+1)*closes[i] for i in range(10))
             slope10 = (10 * sum_xy - 55 * sum_y) / 825.0
@@ -148,18 +208,19 @@ class IndicatorState:
         vol10 = None
         vol60 = None
         if len(self.bars) >= 9:
-            vols = [b['volume'] for b in list(self.bars)[-9:]] + [v]
+            vols = [b['volume'] for b in get_last_n(self.bars, 9)] + [v]
             vol10 = sum(vols) / 10.0
         if len(self.bars) >= 59:
-            vols = [b['volume'] for b in list(self.bars)[-59:]] + [v]
+            vols = [b['volume'] for b in get_last_n(self.bars, 59)] + [v]
             vol60 = sum(vols) / 60.0
             
         # 7. 10分钟区间
         hh10 = ll10 = range10 = upper10 = lower10 = count_upper10 = count_lower10 = None
         if len(self.bars) >= 9:
-            highs = [b['high'] for b in list(self.bars)[-9:]] + [h]
-            lows = [b['low'] for b in list(self.bars)[-9:]] + [l]
-            closes = [b['close'] for b in list(self.bars)[-9:]] + [c]
+            recent9 = get_last_n(self.bars, 9)
+            highs = [b['high'] for b in recent9] + [h]
+            lows = [b['low'] for b in recent9] + [l]
+            closes = [b['close'] for b in recent9] + [c]
             
             hh10 = max(highs)
             ll10 = min(lows)
@@ -173,9 +234,10 @@ class IndicatorState:
         # 8. 20分钟区间
         hh20 = ll20 = mid20 = up_count20 = dn_count20 = None
         if len(self.bars) >= 19:
-            highs = [b['high'] for b in list(self.bars)[-19:]] + [h]
-            lows = [b['low'] for b in list(self.bars)[-19:]] + [l]
-            closes = [b['close'] for b in list(self.bars)[-19:]] + [c]
+            recent19 = get_last_n(self.bars, 19)
+            highs = [b['high'] for b in recent19] + [h]
+            lows = [b['low'] for b in recent19] + [l]
+            closes = [b['close'] for b in recent19] + [c]
             
             hh20 = max(highs)
             ll20 = min(lows)
@@ -251,9 +313,47 @@ class IndicatorState:
 
 import json
 import threading
+import signal
+from itertools import islice
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import copy
+
+def get_active_trade_date(conn):
+    with conn.cursor() as cursor:
+        cursor.execute("""
+            SELECT MAX(trade_date)
+            FROM market_data.minute_bars
+        """)
+        row = cursor.fetchone()
+
+    if not row or row[0] is None:
+        return datetime.now().date() # fallback
+    return row[0]
+
+def parse_trade_date(fields, bar_time):
+    raw_trade_date = fields.get("trade_date")
+    if raw_trade_date:
+        raw_trade_date = str(raw_trade_date).strip()
+        for fmt in ("%Y-%m-%d", "%Y%m%d", "%y%m%d"):
+            try:
+                return datetime.strptime(raw_trade_date, fmt).date()
+            except ValueError:
+                continue
+        logger.warning(f"Unsupported trade_date format: {raw_trade_date}, falling back to bar_time")
+
+    return bar_time.date()
 
 def run_calculator_redis(args):
     _stop_event = threading.Event()
+
+    def _handle_signal(sig, frame):
+        logger.info("Received stop signal. Exiting gracefully...")
+        _stop_event.set()
+        sys.exit(1)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
     symbols = []
     if os.path.exists(args.file):
         with open(args.file, 'r') as f:
@@ -271,6 +371,9 @@ def run_calculator_redis(args):
         user=args.db_user, password=args.db_pass
     )
     conn.autocommit = False
+    with conn.cursor() as cur:
+        cur.execute("SET statement_timeout = '120s';")
+    conn.commit()
     
     import redis
     r_client = redis.Redis(
@@ -283,52 +386,46 @@ def run_calculator_redis(args):
     atr_day5_map = {}
     with conn.cursor() as cursor:
         cursor.execute("""
-            WITH daily_data AS (
-                SELECT symbol, trade_date, high_price, low_price, close_price
+            WITH recent_days AS (
+                SELECT symbol, trade_date, high_price, low_price, close_price,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
                 FROM market_data.daily_summary
                 WHERE symbol = ANY(%s)
-                  AND high_price IS NOT NULL 
-                  AND low_price IS NOT NULL 
+                  AND high_price IS NOT NULL
+                  AND low_price IS NOT NULL
                   AND close_price IS NOT NULL
             ),
+            last6 AS (
+                SELECT * FROM recent_days WHERE rn <= 6
+            ),
             calc_prev_close AS (
-                SELECT symbol, trade_date, high_price, low_price, close_price,
+                SELECT symbol, trade_date, high_price, low_price, close_price, rn,
                        LAG(close_price) OVER (PARTITION BY symbol ORDER BY trade_date) AS prev_close
-                FROM daily_data
+                FROM last6
             ),
             calc_tr AS (
-                SELECT symbol, trade_date, close_price,
-                       CASE 
-                           WHEN prev_close IS NULL THEN high_price - low_price 
+                SELECT symbol, trade_date, rn,
+                       CASE
+                           WHEN prev_close IS NULL THEN high_price - low_price
                            ELSE GREATEST(
-                               high_price - low_price, 
-                               ABS(high_price - prev_close), 
+                               high_price - low_price,
+                               ABS(high_price - prev_close),
                                ABS(low_price - prev_close)
-                           ) 
+                           )
                        END AS tr
                 FROM calc_prev_close
             ),
             calc_atr AS (
-                SELECT symbol, trade_date, close_price, tr,
-                       AVG(tr) OVER (
-                           PARTITION BY symbol ORDER BY trade_date 
-                           ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
-                       ) AS atr_day5,
-                       COUNT(tr) OVER (
-                           PARTITION BY symbol ORDER BY trade_date 
-                           ROWS BETWEEN 4 PRECEDING AND CURRENT ROW
-                       ) AS days_counted
+                SELECT symbol,
+                       AVG(tr) AS atr_day5,
+                       COUNT(tr) AS days_counted
                 FROM calc_tr
-            ),
-            latest_trade_date AS (
-                SELECT symbol, MAX(trade_date) as max_date
-                FROM calc_atr
+                WHERE rn <= 5
                 GROUP BY symbol
             )
-            SELECT a.symbol, a.atr_day5
-            FROM calc_atr a
-            JOIN latest_trade_date ltd ON a.symbol = ltd.symbol AND a.trade_date = ltd.max_date
-            WHERE a.days_counted = 5;
+            SELECT symbol, atr_day5
+            FROM calc_atr
+            WHERE days_counted = 5;
         """, (symbols,))
         
         for row in cursor.fetchall():
@@ -345,39 +442,63 @@ def run_calculator_redis(args):
             raise
             
     states = {sym: IndicatorState(sym) for sym in symbols}
+    active_trade_date = get_active_trade_date(conn)
+    logger.info(f"Active intraday trade date: {active_trade_date}")
+    for state in states.values():
+        state.reset_for_trade_date(active_trade_date)
     
     # Warmup
-    logger.info("Starting Warmup from minute_bars...")
-    with conn.cursor() as cursor:
-        chunk_size = 500
-        for i in range(0, len(symbols), chunk_size):
-            chunk_symbols = symbols[i:i + chunk_size]
-            logger.info(f"Warming up batch {i // chunk_size + 1} ({len(chunk_symbols)} symbols)...")
-            
-            cursor.execute("""
-                WITH RankedBars AS (
-                    SELECT symbol, trade_date, bar_time, open, high, low, close, volume, synthetic,
-                           ROW_NUMBER() OVER(PARTITION BY symbol ORDER BY bar_time DESC) as rn
-                    FROM market_data.minute_bars
-                    WHERE symbol = ANY(%s)
-                )
-                SELECT symbol, trade_date, bar_time, open, high, low, close, volume, synthetic
-                FROM RankedBars
-                WHERE rn <= 160
-                ORDER BY symbol, bar_time;
-            """, (chunk_symbols,))
-            rows = cursor.fetchall()
-            
-            for r in rows:
-                sym = r[0]
-                bar = {
-                    'trade_date': r[1], 'bar_time': r[2], 'open': float(r[3]),
-                    'high': float(r[4]), 'low': float(r[5]), 'close': float(r[6]),
-                    'volume': float(r[7]), 'synthetic': r[8]
-                }
-                _, state_upd = states[sym].calculate_indicators(bar, atr_day5_map)
-                states[sym].apply_state(state_upd)
+    logger.info(f"Starting Warmup from minute_bars (Parallel fetching with LIMIT 80) for trade_date={active_trade_date}...")
+    
+    def warmup_worker(chunk_symbols, batch_id):
+        logger.info(f"FETCH START batch={batch_id} symbols={len(chunk_symbols)}")
+        worker_conn = psycopg2.connect(
+            host=args.db_host, port=args.db_port, dbname=args.db_name,
+            user=args.db_user, password=args.db_pass
+        )
+        try:
+            with worker_conn.cursor() as cursor:
+                cursor.execute("""
+                    SELECT b.symbol, b.trade_date, b.bar_time, b.open, b.high, b.low, b.close, b.volume, b.synthetic
+                    FROM unnest(%s::text[]) AS s(sym)
+                    CROSS JOIN LATERAL (
+                        SELECT mb.symbol, mb.trade_date, mb.bar_time, mb.open, mb.high, mb.low, mb.close, mb.volume, mb.synthetic
+                        FROM market_data.minute_bars mb
+                        WHERE mb.symbol = s.sym AND mb.trade_date = %s
+                        ORDER BY mb.bar_time DESC
+                        LIMIT 80
+                    ) b
+                    ORDER BY b.symbol, b.bar_time ASC;
+                """, (chunk_symbols, active_trade_date))
+                rows = cursor.fetchall()
+                logger.info(f"FETCH END batch={batch_id} rows={len(rows)}")
                 
+                for r in rows:
+                    sym = r[0]
+                    bar = {
+                        'trade_date': r[1], 'bar_time': r[2], 'open': float(r[3]),
+                        'high': float(r[4]), 'low': float(r[5]), 'close': float(r[6]),
+                        'volume': float(r[7]), 'synthetic': r[8]
+                    }
+                    if not states[sym].prepare_trade_date(bar['trade_date']):
+                        continue
+                    _, state_upd = states[sym].calculate_indicators(bar, atr_day5_map)
+                    states[sym].apply_state(state_upd)
+                logger.info(f"CALC END batch={batch_id}")
+        finally:
+            worker_conn.close()
+
+    chunk_size = 500
+    chunks = [symbols[i:i + chunk_size] for i in range(0, len(symbols), chunk_size)]
+    
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(warmup_worker, chunk, i+1) for i, chunk in enumerate(chunks)]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                logger.error(f"Warmup batch generated an exception: {exc}")
+
     logger.info("Warmup completed. Starting Redis consumer loop...")
     
     def _publish_to_redis_loop():
@@ -406,6 +527,7 @@ def run_calculator_redis(args):
                                hh20, ll20, mid20, up_count20, dn_count20
                         FROM market_data.minute_indicators
                         WHERE publish_status = 'PENDING'
+                          AND trade_date >= CURRENT_DATE - 1
                         ORDER BY bar_time ASC, symbol ASC LIMIT 5000
                         FOR UPDATE SKIP LOCKED
                     """)
@@ -479,25 +601,45 @@ def run_calculator_redis(args):
     def process_messages(messages):
         nonlocal processed_bars_count, written_indicators_count, last_bar_time
         to_insert = []
-        pending_state_updates = defaultdict(list)
-        msg_ids = []
-        ignored_msg_ids = []
+        shadow_states = {}
+        msg_ids_to_ack = []
         
+        parsed_messages = []
         for msg_id, fields in messages:
             sym = fields.get('symbol')
             if not sym or sym not in states:
-                # 记录被忽略的消息 ID（例如不在白名单的股票）
-                ignored_msg_ids.append(msg_id)
+                msg_ids_to_ack.append(msg_id)
                 continue
                 
-            msg_ids.append(msg_id)
             try:
                 bt_str = fields['bar_time']
                 if bt_str.endswith('Z'):
                     bt_str = bt_str[:-1] + '+00:00'
                 bt = datetime.fromisoformat(bt_str)
-                td = bt.date()
+                td = parse_trade_date(fields, bt)
                 
+                parsed_messages.append((sym, bt, td, msg_id, fields))
+            except Exception as e:
+                logger.error(f"Error parsing message {msg_id} for {sym}: {e}")
+                msg_ids_to_ack.append(msg_id)
+                
+        parsed_messages.sort(key=lambda item: (item[0], item[1]))
+        
+        for sym, bt, td, msg_id, fields in parsed_messages:
+            try:
+                state = shadow_states.get(sym)
+                if state is None:
+                    state = copy.deepcopy(states[sym])
+                    shadow_states[sym] = state
+                    
+                if not state.prepare_trade_date(td):
+                    msg_ids_to_ack.append(msg_id)
+                    continue
+                    
+                if state.last_processed_bar_time is not None and bt <= state.last_processed_bar_time:
+                    msg_ids_to_ack.append(msg_id)
+                    continue
+                    
                 bar = {
                     'trade_date': td, 'bar_time': bt,
                     'open': float(fields['open']), 'high': float(fields['high']),
@@ -506,60 +648,52 @@ def run_calculator_redis(args):
                     'synthetic': str(fields.get('synthetic', 'false')).lower() == 'true'
                 }
                 
-                # Check if already processed
-                st_last = states[sym].last_processed_bar_time
-                if st_last is not None and bar['bar_time'] <= st_last:
-                    continue
-                    
-                indicator_row, state_upd = states[sym].calculate_indicators(bar, atr_day5_map)
-                if indicator_row:
-                    to_insert.append((
-                        indicator_row['symbol'], indicator_row['trade_date'], indicator_row['bar_time'],
-                        indicator_row['close'], indicator_row['volume'], indicator_row['synthetic'],
-                        indicator_row['tr'], indicator_row['atr10'], indicator_row['atr30'],
-                        indicator_row['ma_atr15'], indicator_row['atr_day5'], indicator_row['atr_day5_pct'], indicator_row['slope10'],
-                        indicator_row['log_return'], indicator_row['hv10'], indicator_row['ma_hv15'],
-                        indicator_row['vol10'], indicator_row['vol60'],
-                        indicator_row['hh10'], indicator_row['ll10'], indicator_row['range10'],
-                        indicator_row['upper10'], indicator_row['lower10'],
-                        indicator_row['count_upper10'], indicator_row['count_lower10'],
-                        indicator_row['hh20'], indicator_row['ll20'], indicator_row['mid20'],
-                        indicator_row['up_count20'], indicator_row['dn_count20'], 'PENDING'
-                    ))
-                    pending_state_updates[sym].append(state_upd)
-                    processed_bars_count += 1
-                    last_bar_time = bt
+                indicator_row, state_upd = state.calculate_indicators(bar, atr_day5_map)
+                state.apply_state(state_upd)
+                
+                to_insert.append((
+                    indicator_row['symbol'], indicator_row['trade_date'], indicator_row['bar_time'],
+                    indicator_row['close'], indicator_row['volume'], indicator_row['synthetic'],
+                    indicator_row['tr'], indicator_row['atr10'], indicator_row['atr30'],
+                    indicator_row['ma_atr15'], indicator_row['atr_day5'], indicator_row['atr_day5_pct'], indicator_row['slope10'],
+                    indicator_row['log_return'], indicator_row['hv10'], indicator_row['ma_hv15'],
+                    indicator_row['vol10'], indicator_row['vol60'],
+                    indicator_row['hh10'], indicator_row['ll10'], indicator_row['range10'],
+                    indicator_row['upper10'], indicator_row['lower10'],
+                    indicator_row['count_upper10'], indicator_row['count_lower10'],
+                    indicator_row['hh20'], indicator_row['ll20'], indicator_row['mid20'],
+                    indicator_row['up_count20'], indicator_row['dn_count20'], 'PENDING'
+                ))
+                msg_ids_to_ack.append(msg_id)
+                processed_bars_count += 1
+                last_bar_time = bt
             except Exception as e:
-                logger.error(f"Error parsing message {msg_id} for {sym}: {e}")
+                logger.error(f"Error processing message {msg_id} for {sym}: {e}")
                 
-        if to_insert:
-            try:
-                with conn.cursor() as cursor:
-                    execute_values(cursor, UPSERT_SQL, to_insert, page_size=1000)
-                conn.commit()
-                written_indicators_count += len(to_insert)
+        if not to_insert:
+            if msg_ids_to_ack:
+                r_client.xack(stream_key, args.redis_group, *msg_ids_to_ack)
+            return
+            
+        try:
+            with conn.cursor() as cursor:
+                execute_values(cursor, UPSERT_SQL, to_insert, page_size=1000)
+            conn.commit()
+            
+            for sym, shadow_state in shadow_states.items():
+                states[sym] = shadow_state
                 
-                for sym, updates in pending_state_updates.items():
-                    for upd in updates:
-                        states[sym].apply_state(upd)
-                        
-                if msg_ids:
-                    r_client.xack(stream_key, args.redis_group, *msg_ids)
-                if ignored_msg_ids:
-                    r_client.xack(stream_key, args.redis_group, *ignored_msg_ids)
-            except psycopg2.Error as e:
-                conn.rollback()
-                logger.error(f"DB Error during UPSERT, rolling back and skipping ACK: {e}")
-                raise
-        else:
-            if msg_ids:
-                r_client.xack(stream_key, args.redis_group, *msg_ids)
-            if ignored_msg_ids:
-                r_client.xack(stream_key, args.redis_group, *ignored_msg_ids)
+            written_indicators_count += len(to_insert)
+            if msg_ids_to_ack:
+                r_client.xack(stream_key, args.redis_group, *msg_ids_to_ack)
+        except psycopg2.Error as e:
+            conn.rollback()
+            logger.error(f"DB Error during UPSERT, rolling back and skipping ACK: {e}")
+            raise
 
     # Pending Message Recovery
     logger.info("Processing pending messages...")
-    while True:
+    while not _stop_event.is_set():
         try:
             res = r_client.xreadgroup(args.redis_group, args.redis_consumer, {stream_key: '0'}, count=args.batch_size)
             if not res or not res[0][1]:
@@ -574,7 +708,7 @@ def run_calculator_redis(args):
 
     # Claim others' pending messages > 5 mins
     logger.info("Claiming idle pending messages...")
-    while True:
+    while not _stop_event.is_set():
         try:
             pending_info = r_client.xpending_range(stream_key, args.redis_group, min='-', max='+', count=100, idle=300000)
             if not pending_info:
@@ -594,7 +728,7 @@ def run_calculator_redis(args):
             break
 
     logger.info("Entering main loop...")
-    while True:
+    while not _stop_event.is_set():
         try:
             res = r_client.xreadgroup(args.redis_group, args.redis_consumer, {stream_key: '>'}, count=args.batch_size, block=5000)
             if res and res[0][1]:
@@ -617,7 +751,7 @@ def run_calculator_redis(args):
         except redis.exceptions.ConnectionError as e:
             logger.error(f"Redis ConnectionError: {e}")
             # 原地无限重试 Redis 连接，不抛出异常以免导致 DB 断开和重新 Warmup
-            while True:
+            while not _stop_event.is_set():
                 time.sleep(5)
                 try:
                     logger.info("Attempting to reconnect to Redis...")
@@ -632,7 +766,9 @@ def run_calculator_redis(args):
             raise
         except KeyboardInterrupt:
             _stop_event.set()
-            raise
+            break
+            
+    logger.info("Main loop exited.")
 
 
 def main():
@@ -657,15 +793,13 @@ def main():
     
     args = parser.parse_args()
     
-    while True:
-        try:
-            run_calculator_redis(args)
-        except KeyboardInterrupt:
-            logger.info("Process interrupted by user.")
-            break
-        except Exception as e:
-            logger.error(f"Critical error, reconnecting in 5 seconds... {e}")
-            time.sleep(5)
+    # Check if run_calculator_redis returned naturally or was interrupted
+    try:
+        run_calculator_redis(args)
+    except KeyboardInterrupt:
+        logger.info("Process interrupted by user.")
+    except Exception as e:
+        logger.error(f"Critical error: {e}")
 
 if __name__ == "__main__":
     main()

@@ -104,6 +104,8 @@ parser.add_argument('--table-raw',  type=str, default='market_data.l2_raw_quotes
                     help='L2原始数据目标表名(含schema)')
 parser.add_argument('--table-book', type=str, default='market_data.l2_order_book_bl',
                     help='订单簿聚合数据目标表名(含schema)')
+parser.add_argument('--market-open-hour', type=int, default=8,
+                    help='开盘时间(本机时间,24小时制小时数,默认8)，早于此时间不写库')
 # Redis 连接(读取 ppro8_feed_hub.py 写入的行情快照)
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1'))
 parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_PORT', '6379')))
@@ -150,6 +152,10 @@ def _handle_signal(signum, _frame):
 
 signal.signal(signal.SIGINT, _handle_signal)
 signal.signal(signal.SIGTERM, _handle_signal)
+
+def is_market_open() -> bool:
+    """本机时间是否已到开盘时间(--market-open-hour，默认8点)。"""
+    return datetime.now().hour >= args.market_open_hour
 
 # ══════════════════════════════════════════════════════════════════
 # 3. 白名单加载
@@ -885,18 +891,19 @@ def _raw_snapshot_loop():
     logger.info("L2原始数据采样线程启动，间隔 %.1fs", args.raw_interval)
     while not _stop.is_set():
         t0 = time.monotonic()
-        snap_dt = datetime.now(timezone.utc)
-        with _books_lock:
-            syms = list(_books.keys())
-        rows = []
-        for sym in syms:
-            b = _books.get(sym)
-            if not b:
-                continue
-            for side, price, mmid, volume, seq in b.raw_dump():
-                rows.append((sym, side, price, mmid, volume, seq, snap_dt))
-        if rows:
-            write_raw_rows(rows)
+        if is_market_open():
+            snap_dt = datetime.now(timezone.utc)
+            with _books_lock:
+                syms = list(_books.keys())
+            rows = []
+            for sym in syms:
+                b = _books.get(sym)
+                if not b:
+                    continue
+                for side, price, mmid, volume, seq in b.raw_dump():
+                    rows.append((sym, side, price, mmid, volume, seq, snap_dt))
+            if rows:
+                write_raw_rows(rows)
         elapsed = time.monotonic() - t0
         _stop.wait(max(0.0, args.raw_interval - elapsed))
 
@@ -905,24 +912,25 @@ def _book_snapshot_loop():
                 args.book_interval, args.max_levels)
     while not _stop.is_set():
         t0 = time.monotonic()
-        snap_dt = datetime.now(timezone.utc)
-        with _books_lock:
-            syms = list(_books.keys())
-        rows = []
-        for sym in syms:
-            b = _books.get(sym)
-            if not b:
-                continue
-            bids, asks = b.snapshot()
-            l1_bid, l1_ask = b.l1_bid, b.l1_ask
-            for level, lv in enumerate(bids, 1):
-                price, volume, mm = lv
-                rows.append((sym, 'bid', level, price, volume, len(mm), l1_bid, l1_ask, snap_dt))
-            for level, lv in enumerate(asks, 1):
-                price, volume, mm = lv
-                rows.append((sym, 'ask', level, price, volume, len(mm), l1_bid, l1_ask, snap_dt))
-        if rows:
-            write_book_rows(rows)
+        if is_market_open():
+            snap_dt = datetime.now(timezone.utc)
+            with _books_lock:
+                syms = list(_books.keys())
+            rows = []
+            for sym in syms:
+                b = _books.get(sym)
+                if not b:
+                    continue
+                bids, asks = b.snapshot()
+                l1_bid, l1_ask = b.l1_bid, b.l1_ask
+                for level, lv in enumerate(bids, 1):
+                    price, volume, mm = lv
+                    rows.append((sym, 'bid', level, price, volume, len(mm), l1_bid, l1_ask, snap_dt))
+                for level, lv in enumerate(asks, 1):
+                    price, volume, mm = lv
+                    rows.append((sym, 'ask', level, price, volume, len(mm), l1_bid, l1_ask, snap_dt))
+            if rows:
+                write_book_rows(rows)
         elapsed = time.monotonic() - t0
         _stop.wait(max(0.0, args.book_interval - elapsed))
 
@@ -948,6 +956,7 @@ def main():
     logger.info("表:    原始=%s  订单簿=%s", args.table_raw, args.table_book)
     logger.info("间隔:  同步=%.1fs  原始采样=%.1fs  订单簿采样=%.1fs  每侧%d档",
                 args.sync_interval, args.raw_interval, args.book_interval, args.max_levels)
+    logger.info("规则:  开盘时间>=%d点才写入数据库", args.market_open_hour)
     logger.info("分区:  提前%d天  保留策略=%s", args.partition_ahead_days,
                 f"{args.retain_days}天" if args.retain_days > 0 else "不自动清理")
     logger.info("=" * 60)

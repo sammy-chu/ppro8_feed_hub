@@ -467,3 +467,255 @@ requests.exceptions.ConnectTimeout: HTTPSConnectionPool(host='scanner.tradingvie
 [2026-07-08 07:39:57] Read 144 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-07.csv
 [2026-07-08 07:39:57] Collected 688 unique symbols from today's outputs.
 [2026-07-08 07:39:57] Appended 55 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-09 07:46:33] Running us_daily_topN.py
+[2026-07-09 07:46:36] 北京时间：2026-07-09 07:46:34
+美东时间：2026-07-08 19:46:34
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3298，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3298，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                        公司名   收盘价     日涨跌幅%  日涨跌额      成交量           市值
+  1 NVVE        Nuvve Holding Corp.  8.49 63.583815  3.30 37815309 4.454296e+06
+  2 TVRD  Tvardi Therapeutics, Inc.  5.00 61.290323  1.90 39075779 4.690672e+07
+  3 IOTR            iOThree Limited  3.54 40.476190  1.02 25660914 1.721811e+07
+  4 SKYQ            Sky Quarry Inc.  3.82 27.333333  0.82 59328465 1.831555e+07
+  5 PENG    Penguin Solutions, Inc. 78.47 25.131558 15.76 13775124 3.982157e+09
+  6 ELTX  Elicio Therapeutics, Inc.  3.49 24.642857  0.69  4180551 8.189771e+07
+  7 SILO          Silo Pharma, Inc.  6.78 19.787986  1.12   266078 7.651976e+06
+  8 SPTX Seaport Therapeutics, Inc. 21.26 16.620954  3.03   223384 1.138060e+09
+  9 PRME       Prime Medicine, Inc.  4.62 15.789474  0.63 11416966 8.344526e+08
+ 10  RTB          RTB Digital, Inc. 19.28 14.557338  2.45   294077 2.625935e+08
+
+=== 日跌幅榜 Top 10 ===
+ 排名    代码                          公司名   收盘价      日涨跌幅%    日涨跌额     成交量           市值
+  1  SDOT             Sadot Group Inc. 20.31 -49.225000 -19.690 3821860 2.977728e+07
+  2  JLHL       Julong Holding Limited  3.06 -29.166667  -1.260  815641 6.563282e+07
+  3  INLF                INLIF LIMITED  3.91 -26.915888  -1.440  489134 4.108553e+06
+  4  CLRO               ClearOne, Inc. 10.16 -26.589595  -3.680 6046104 2.718219e+07
+  5  PLBL           Polibeli Group Ltd  7.47 -25.374625  -2.540  395860 2.736914e+09
+  6  LMED             LataMed AI Corp.  3.02 -21.963824  -0.850  308471 1.695271e+08
+  7 TNEYF Tamarack Valley Energy, Ltd.  7.44 -18.097754  -1.644  125361 3.563613e+09
+  8  VEEE       Twin Vee PowerCats Co.  4.64 -17.584369  -0.990 1823855 2.456091e+06
+  9  ECOR            electroCore, Inc.  6.53 -17.446271  -1.380  323888 5.417096e+07
+ 10   SIF       SIFCO Industries, Inc. 21.23 -17.425126  -4.480  382866 1.327751e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-08.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-08.csv
+[2026-07-09 07:46:36] Running tradingview_afterhours.py
+[2026-07-09 07:46:39] 北京时间：2026-07-09 07:46:37
+美东时间：2026-07-08 19:46:37
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3640，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3640，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名    代码                                                        公司名    收盘价      盘后价    盘后涨跌幅%   盘后成交量           市值
+  1  SDOT                                           Sadot Group Inc.  20.31  24.1804 19.056622  392933 2.977728e+07
+  2  JLHL                                     Julong Holding Limited   3.06   3.6200 18.300654  141190 6.563282e+07
+  3    AP                               Ampco-Pittsburgh Corporation   7.17   8.1500 13.668061   67540 1.457402e+08
+  4  IOTR                                            iOThree Limited   3.54   3.9700 12.146893 1150462 1.721811e+07
+  5  HCAI Huachen AI Parking Management Technology Holding Co., Ltd.   8.04   9.0000 11.940299    7365 9.352731e+06
+  6   AZZ                                                   AZZ Inc. 143.60 155.9753  8.617897  100735 4.310386e+09
+  7 FNMAL                                                 Fannie Mae  13.37  14.5000  8.451758   18224 7.145401e+09
+  8  TLSI                               TriSalus Life Sciences, Inc.   3.68   3.9400  7.065217  143712 2.260129e+08
+  9    TK                                    Teekay Corporation Ltd.  11.02  11.7943  7.026316   89021 9.588702e+08
+ 10  NTHI                          NeOnc Technologies Holdings, Inc.   4.49   4.7900  6.681514    8282 1.164341e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  AFJK   Aimei Health Technology Co., Ltd 26.69 18.9000 -29.186961    1148 8.450940e+07
+  2  INTJ          Intelligent Group Limited  3.54  3.0000 -15.254237    6605 5.442743e+06
+  3 FNMAG                         Fannie Mae 15.50 13.3000 -14.193548   19869 7.145401e+09
+  4   FGI                FGI Industries Ltd.  3.89  3.4000 -12.596401    4192 7.512644e+06
+  5  GLOO                Gloo Holdings, Inc.  3.98  3.5700 -10.301508   74799 3.585637e+08
+  6  TVRD          Tvardi Therapeutics, Inc.  5.00  4.5039  -9.922000 2080659 4.690672e+07
+  7  APVO           Aptevo Therapeutics Inc.  4.50  4.0800  -9.333333  782047 5.607473e+06
+  8  VEEE             Twin Vee PowerCats Co.  4.64  4.2300  -8.836207   54646 2.456091e+06
+  9  EDHL Everbright Digital Holding Limited  4.76  4.3500  -8.613445    2715 7.931469e+06
+ 10  NVCR                   NovoCure Limited 17.37 16.0200  -7.772021  629063 2.011810e+09
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-08.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 141 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 158 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Collected 699 unique symbols from today's outputs.
+[2026-07-09 07:46:39] Appended 67 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-10 07:50:57] Running us_daily_topN.py
+[2026-07-10 07:51:01] 北京时间：2026-07-10 07:50:59
+美东时间：2026-07-09 19:50:59
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3289，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3289，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价      日涨跌幅%  日涨跌额      成交量           市值
+  1  JLHL             Julong Holding Limited 12.79 317.973856  9.73 80597257 6.563281e+07
+  2  VRAX        Virax Biolabs Group Limited  6.36 100.000000  3.18 71920042 2.534422e+06
+  3  FBRX            Forte Biosciences, Inc. 36.70  78.328474 16.12  4864023 7.515726e+08
+  4  TRAX First Tracks Biotherapeutics, Inc. 32.40  55.994222 11.63  4511752 1.130513e+09
+  5  RYOJ                 rYojbaba Co., Ltd.  3.88  31.525424  0.93   689532 4.481400e+07
+  6  SDOT                   Sadot Group Inc. 26.71  31.511571  6.40  6581534 1.988378e+07
+  7  LMED                   LataMed AI Corp.  3.95  30.794702  0.93   196751 2.217324e+08
+  8  FXHO                      UTime Limited 18.70  28.787879  4.18   171078 3.691152e+06
+  9  LASR                       nLIGHT, Inc. 74.71  27.317655 16.03  4038994 4.214295e+09
+ 10 TNEYF       Tamarack Valley Energy, Ltd.  9.01  21.102151  1.57   143708 4.315612e+09
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                              公司名   收盘价      日涨跌幅%   日涨跌额      成交量           市值
+  1 AFJK Aimei Health Technology Co., Ltd 12.89 -51.704758 -13.80   222765 8.297373e+07
+  2 BYRN         Byrna Technologies, Inc.  3.94 -33.670034  -2.00  5329577 8.938148e+07
+  3  RXT       Rackspace Technology, Inc.  4.37 -33.586626  -2.21 59541813 1.089102e+09
+  4 TVRD        Tvardi Therapeutics, Inc.  3.80 -24.000000  -1.20  7478193 3.564911e+07
+  5 IONS      Ionis Pharmaceuticals, Inc. 64.27 -23.904807 -20.19 20447104 1.062142e+10
+  6 GLOO              Gloo Holdings, Inc.  3.04 -23.618090  -0.94  2522112 2.738778e+08
+  7 AIIO                     Robo.ai Inc.  3.40 -14.141414  -0.56  1419630 6.665709e+07
+  8 PLBL               Polibeli Group Ltd  6.42 -14.056225  -1.05   862353 2.352207e+09
+  9 CABO                  Cable One, Inc. 35.27 -13.701982  -5.60   570833 2.000815e+08
+ 10 FBYD     Falcon's Beyond Global, Inc. 15.34 -13.382270  -2.37   124350 1.859855e+09
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-09.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-09.csv
+[2026-07-10 07:51:01] Running tradingview_afterhours.py
+[2026-07-10 07:51:03] 北京时间：2026-07-10 07:51:01
+美东时间：2026-07-09 19:51:01
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3579，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3579，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                     公司名     收盘价      盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 JLHL                  Julong Holding Limited  12.790  21.6500 69.272869 5700789 6.563281e+07
+  2  WNW        Meiwu Technology Company Limited   3.320   3.8200 15.060241  499912 8.741716e+07
+  3 WDFC                           WD-40 Company 239.420 273.7294 14.330215   76780 3.221492e+09
+  4  CCC CCC Intelligent Solutions Holdings Inc.   5.380   6.0486 12.427509 1713493 3.157740e+09
+  5 LSTA               Lisata Therapeutics, Inc.   3.235   3.5900 10.973725    2196 2.945917e+07
+  6 EQPT                  EquipmentShare.com Inc  16.000  17.5092  9.432500  363309 4.044898e+09
+  7 HGTY                           Hagerty, Inc.  12.280  13.2400  7.817590   21549 4.216392e+09
+  8 PLPC         Preformed Line Products Company 344.550 368.0600  6.823393    9186 1.684165e+09
+  9 TVRD               Tvardi Therapeutics, Inc.   3.800   4.0500  6.578947  123240 3.564911e+07
+ 10 MGTX                   MeiraGTx Holdings plc  13.940  14.8500  6.527977  124013 1.290977e+09
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  FRMI                         Fermi Inc.  7.32  6.1431 -16.077869 4124896 4.667044e+09
+  2 MCDIF        MCDERMOTT INTERNATIONAL LTD 28.40 24.5000 -13.732394  259840 8.103920e+08
+  3  VRAX        Virax Biolabs Group Limited  6.36  5.5550 -12.657233  874123 2.534422e+06
+  4  IOTR                    iOThree Limited  3.77  3.3100 -12.201592   65233 2.008944e+07
+  5  BMGL            Basel Medical Group Ltd  6.62  5.8800 -11.178248    3526 1.036348e+07
+  6  FXHO                      UTime Limited 18.70 17.2100  -7.967914    3582 3.691152e+06
+  7  EDHL Everbright Digital Holding Limited  4.69  4.3301  -7.673774    7025 7.814830e+06
+  8  SPRC                      SciSparc Ltd.  5.45  5.0400  -7.522936   13248 3.124174e+06
+  9  SDOT                   Sadot Group Inc. 26.71 24.7500  -7.338076 1301771 1.988378e+07
+ 10  FLNT                       Fluent, Inc.  3.66  3.4000  -7.103825    2674 1.091255e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-09.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 147 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-09.csv
+[2026-07-10 07:51:04] Read 158 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-09.csv
+[2026-07-10 07:51:04] Collected 705 unique symbols from today's outputs.
+[2026-07-10 07:51:04] Appended 58 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-13 07:19:31] Running us_daily_topN.py
+[2026-07-13 07:19:36] 北京时间：2026-07-13 07:19:34
+美东时间：2026-07-12 19:19:34
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3161，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3161，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                              公司名   收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1   GMM           Global Mofy AI Limited  4.57 147.027027 2.7200 138562383 8.911500e+06
+  2  NVVE              Nuvve Holding Corp. 13.67  55.694761 4.8900  18154576 7.171993e+06
+  3  AARD      Aardvark Therapeutics, Inc.  7.60  52.000000 2.6000   4090613 1.663196e+08
+  4  SUNE            SUNation Energy, Inc.  3.83  49.609375 1.2700  75989131 1.579174e+07
+  5  SNAL                      Snail, Inc.  4.94  26.666667 1.0400   5724136 4.368686e+07
+  6  PLBL               Polibeli Group Ltd  8.12  26.479751 1.7000   1495937 2.975066e+09
+  7   RXT       Rackspace Technology, Inc.  5.34  22.196796 0.9700  41401710 1.330848e+09
+  8 UURAF          Ucore Rare Metals, Inc.  3.65  20.856925 0.6299    716777 4.249980e+08
+  9  FBRX          Forte Biosciences, Inc. 43.92  19.673025 7.2200   3191559 8.994296e+08
+ 10   WNW Meiwu Technology Company Limited  3.89  17.168675 0.5700    697863 1.024255e+08
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                   公司名    收盘价      日涨跌幅%   日涨跌额     成交量          市值
+  1 VRAX           Virax Biolabs Group Limited  4.080 -35.849057 -2.280 1748504   3251711.0
+  2 SILO                     Silo Pharma, Inc.  5.700 -26.261320 -2.030  379628   6433077.0
+  3 LHSW Lianhe Sowell International Group Ltd  3.450 -18.052257 -0.760  232770  11859489.0
+  4 TVRD             Tvardi Therapeutics, Inc.  3.280 -13.684211 -0.520 2765243  30770808.0
+  5 KYTX            Kyverna Therapeutics, Inc.  8.485 -13.506626 -1.325 1991237 515847351.0
+  6 CLRO                        ClearOne, Inc.  8.390 -13.056995 -1.260  673326  22446709.0
+  7 IOTR                       iOThree Limited  3.300 -12.466844 -0.470  139327  16050784.0
+  8 SDOT                      Sadot Group Inc. 23.470 -12.130288 -3.240  768701  17471819.0
+  9 ARMP          Armata Pharmaceuticals, Inc.  4.260 -11.801242 -0.570  244751 156388050.0
+ 10 SHMD                     SCHMID Group N.V.  4.450 -11.354582 -0.570 1326027 308644996.0
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-12.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-12.csv
+[2026-07-13 07:19:36] Running tradingview_afterhours.py
+[2026-07-13 07:19:38] 北京时间：2026-07-13 07:19:36
+美东时间：2026-07-12 19:19:36
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3542，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3542，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                 公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 QTTB                        Q32 Bio Inc. 11.21 14.5498 29.793042 1773618  265468648.0
+  2 CLRO                      ClearOne, Inc.  8.39  9.2400 10.131108   24752   22446709.0
+  3 BGDE            Big Digital Energy, Inc.  7.43  8.0000  7.671602    4590   41022903.0
+  4 VERX                        Vertex, Inc. 12.38 13.3100  7.512116  148968 2003298012.0
+  5 SVAC Spring Valley Acquisition Corp. III  9.12  9.7800  7.236842    4669  279680000.0
+  6 STAK                           STAK Inc.  3.37  3.5700  5.934718    2980   33734873.0
+  7  DFH           Dream Finders Homes, Inc. 15.83 16.6721  5.319646   79280 1449005843.0
+  8 RSKD                      Riskified Ltd.  5.13  5.4000  5.263158   31249  686413882.0
+  9 CAAP     Corporacion America Airports SA 24.72 26.0146  5.237055   20624 4033768192.0
+ 10 ICCM                IceCure Medical Ltd.  3.65  3.8293  4.912329    4222   10244459.0
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                     公司名     收盘价     盘后价     盘后涨跌幅%   盘后成交量          市值
+  1  JLHL                  Julong Holding Limited 11.7300  9.1200 -22.250639  527106 251592446.0
+  2   GMM                  Global Mofy AI Limited  4.5700  3.8040 -16.761488 2749206   8911500.0
+  3  SUNE                   SUNation Energy, Inc.  3.8300  3.2950 -13.968668 2957099  15791744.0
+  4   WNW        Meiwu Technology Company Limited  3.8900  3.5400  -8.997429   33460 102425535.0
+  5   BVC                     BitVentures Limited 10.0700  9.3300  -7.348560    1472  84587994.0
+  6 KELYA                    Kelly Services, Inc. 13.5500 12.6116  -6.925461   60346 504046346.0
+  7  AVIR              Atea Pharmaceuticals, Inc.  4.9900  4.6503  -6.807615   29556 399335209.0
+  8  KXIN                         Kaixin Holdings  5.1981  4.8500  -6.696678    2936   8596424.0
+  9  SNAL                             Snail, Inc.  4.9400  4.6500  -5.870445  105704  43686862.0
+ 10   GVH Globavend Holdings Limited - Ord Shares  4.3200  4.0700  -5.787037    1494   9144840.0
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-12.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 199 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 153 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 153 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Collected 705 unique symbols from today's outputs.
+[2026-07-13 07:19:38] Appended 48 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv

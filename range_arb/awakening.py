@@ -13,7 +13,7 @@ def detect_awakenings(
     scan_end: str = '16:00',
     lookback: int = 30,
     confirm_bars: int = 3,
-    dedup_window: int = 10,
+    dedup_window: int = 15,
 ) -> List[AwakenEvent]:
     """检测觉醒事件。
     
@@ -61,8 +61,8 @@ def detect_awakenings(
         # 有成交 - 检查之前是否沉睡
         dormant = calculate_dormant_state(bars, t, lookback=lookback)
 
-        # 宽松条件: quiet_minutes >= 5 (之前至少5分钟无成交)
-        if dormant.quiet_minutes < 5:
+        # 宽松条件: quiet_minutes >= 2 (之前至少2分钟无成交)
+        if dormant.quiet_minutes < 2:
             t += timedelta(minutes=1)
             continue
 
@@ -86,6 +86,11 @@ def detect_awakenings(
             first_active_volume=first_active_volume,
             lookback=lookback,
         )
+
+        if event.activation_ratio is not None and event.activation_ratio < 1.0:
+            t += timedelta(minutes=1)
+            continue
+
         events.append(event)
 
         # 跳过当前事件的active_sequence范围，避免重复检测
@@ -105,7 +110,7 @@ def _find_confirmed(bars: pd.DataFrame, start: datetime, confirm_bars: int) -> d
     否则在start后10分钟内搜索。
     """
     search_end = start + timedelta(minutes=10)
-    window = bars[(bars['bar_time'] >= start) & (bars['bar_time'] < search_end)]
+    window = bars[(bars['bar_time'] >= start) & (bars['bar_time'] <= search_end)]
     window = window.sort_values('bar_time')
 
     consecutive = 0

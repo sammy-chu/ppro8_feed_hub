@@ -24,8 +24,8 @@ L1 —— 这些只有 ppro8_feed_hub.py 一个进程会做(原因见该文件�
 只有 Redis 里存在 bid 和 ask 都不为空的股票才会写入一行；缺失任一方的
 股票本轮跳过(常见于该股票还没收到过 hub 的 L1 推送，是正常现象，不是错误)。
 
-用法:
-    python l1_quote_writer.py --file BL.txt
+用法:python l1_quote_writer.py --file BL.txt
+    
     python l1_quote_writer.py --file BL.txt --interval 10
     python l1_quote_writer.py --file BL.txt --redis-host 192.168.1.10
 
