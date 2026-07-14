@@ -88,6 +88,10 @@ def assess_quality(
     elif trade_count_avg >= 1.0:
         score += 10
     
+    # 新增: Rotation Count 和 Edge Touch
+    rotation_count = _calc_rotation_count(active, va_low, va_high)
+    edge_touch_high, edge_touch_low = _calc_edge_touches(active, va_low, va_high)
+    
     return QualityScore(
         mean_reversion_count=mean_reversion_count,
         volume_balance=round(volume_balance, 3),
@@ -96,6 +100,9 @@ def assess_quality(
         trade_count_avg=round(trade_count_avg, 2),
         total_volume=int(total_vol),
         score=score,
+        rotation_count=rotation_count,
+        edge_touch_high=edge_touch_high,
+        edge_touch_low=edge_touch_low,
     )
 
 
@@ -167,3 +174,88 @@ def _calc_vwap_drift(active: pd.DataFrame, width: float) -> float:
     
     drift = abs(last_vwap - first_vwap) / width if width > 0 else 0.0
     return float(drift)
+
+
+def _calc_rotation_count(active: pd.DataFrame, va_low: float, va_high: float) -> int:
+    """计算价格穿越POC的完整旋转次数。
+    
+    旋转: 价格从上半区(>POC)进入下半区(<POC)或反之 = 1次穿越。
+    2次穿越 = 1次完整旋转(一个来回)。
+    """
+    if 'vwap' not in active.columns:
+        return 0
+    
+    vwaps = active['vwap'].dropna().values
+    if len(vwaps) < 3:
+        return 0
+    
+    poc = (va_low + va_high) / 2
+    
+    # 标记每个点在上半区(1)还是下半区(-1), 忽略恰好在POC上的
+    zones = []
+    for v in vwaps:
+        if v > poc:
+            zones.append(1)
+        elif v < poc:
+            zones.append(-1)
+        # v == poc 不记录
+    
+    if len(zones) < 2:
+        return 0
+    
+    # 统计穿越POC的次数
+    crossings = 0
+    for i in range(1, len(zones)):
+        if zones[i] != zones[i-1]:
+            crossings += 1
+    
+    # 2次穿越 = 1次完整旋转
+    return crossings // 2
+
+
+def _calc_edge_touches(
+    active: pd.DataFrame,
+    va_low: float,
+    va_high: float,
+    touch_pct: float = 0.15,
+) -> tuple:
+    """统计价格触及VA上下沿的次数(去重连续触及)。
+    
+    触及: VWAP进入VA边界 touch_pct*width 范围内。
+    去重: 连续多根在同一边界区不重复计数。
+    
+    Returns:
+        (high_touches, low_touches)
+    """
+    if 'vwap' not in active.columns:
+        return 0, 0
+    
+    vwaps = active['vwap'].dropna().values
+    width = va_high - va_low
+    if width <= 0 or len(vwaps) < 2:
+        return 0, 0
+    
+    touch_band = width * touch_pct
+    high_zone = va_high - touch_band   # 价格 >= 此值 = 在上沿区
+    low_zone = va_low + touch_band     # 价格 <= 此值 = 在下沿区
+    
+    high_touches = 0
+    low_touches = 0
+    was_at_high = False
+    was_at_low = False
+    
+    for v in vwaps:
+        at_high = v >= high_zone
+        at_low = v <= low_zone
+        
+        # 进入上沿区(之前不在) = 一次新触及
+        if at_high and not was_at_high:
+            high_touches += 1
+        # 进入下沿区(之前不在) = 一次新触及
+        if at_low and not was_at_low:
+            low_touches += 1
+        
+        was_at_high = at_high
+        was_at_low = at_low
+    
+    return high_touches, low_touches
