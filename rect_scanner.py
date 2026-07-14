@@ -29,6 +29,9 @@ parser.add_argument('--min-inlier-pct', type=float, default=0.80, help='矩形�
 parser.add_argument('--max-breach',     type=int, default=2, help='允许最大明显突破数(默认2)') 
 parser.add_argument('--init-window',    type=int, default=5, help='初始窗口大小(默认5根)') 
 parser.add_argument('--min-range',      type=float, default=0.10, help='最小区间宽度(默认0.10)') 
+parser.add_argument('--min-active-bars',type=int, default=20, help='矩形内最少实际成交K线数(默认20)')
+parser.add_argument('--min-touches',    type=int, default=2, help='单边最少独立触碰次数(默认2)')
+parser.add_argument('--min-alternations',type=int, default=2, help='上下交替最少次数(默认2)')
 parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
 parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
@@ -115,6 +118,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
     sym_df = sym_df.sort_values('bar_time').reset_index(drop=True) 
     highs = sym_df['high'].values.astype(np.float64) 
     lows = sym_df['low'].values.astype(np.float64) 
+    volumes = sym_df['volume'].values.astype(np.float64)
     times = sym_df['bar_time'].values 
     n = len(sym_df) 
  
@@ -172,21 +176,85 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
         breach_count = int(major_cumsum[end_rel]) 
  
         if total_bars >= args.min_duration and inlier_pct >= args.min_inlier_pct: 
+            cand_highs = segment_highs[:end_rel + 1]
+            cand_lows = segment_lows[:end_rel + 1]
+            cand_vols = volumes[i:end_idx + 1]
+            
+            active_mask = cand_vols > 0
+            active_bar_count = int(np.sum(active_mask))
+            
+            if active_bar_count < args.min_active_bars:
+                i += 1
+                continue
+                
+            act_highs = cand_highs[active_mask]
+            act_lows = cand_lows[active_mask]
+            
+            touch_band = max(tol, range_width * 0.15)
+            high_zone = upper - touch_band
+            low_zone = lower + touch_band
+            
+            high_touches = 0
+            low_touches = 0
+            alternations = 0
+            was_at_high = False
+            was_at_low = False
+            last_touch_side = 0
+            
+            for h, l in zip(act_highs, act_lows):
+                at_high = (h >= high_zone)
+                at_low = (l <= low_zone)
+                
+                if at_high and not was_at_high:
+                    high_touches += 1
+                    if last_touch_side == -1:
+                        alternations += 1
+                    last_touch_side = 1
+                
+                if at_low and not was_at_low:
+                    low_touches += 1
+                    if last_touch_side == 1:
+                        alternations += 1
+                    last_touch_side = -1
+                
+                was_at_high = at_high
+                was_at_low = at_low
+                
+            if high_touches < args.min_touches or low_touches < args.min_touches or alternations < args.min_alternations:
+                i += 1
+                continue
+            
+            # 计算持续时间
+            start_ts = pd.Timestamp(times[i])
+            end_ts = pd.Timestamp(times[end_idx])
+            clock_duration_minutes = int((end_ts - start_ts).total_seconds() / 60) + 1
+            
+            active_indices = np.where(active_mask)[0]
+            first_active_ts = pd.Timestamp(times[i + active_indices[0]])
+            last_active_ts = pd.Timestamp(times[i + active_indices[-1]])
+            active_duration_minutes = int((last_active_ts - first_active_ts).total_seconds() / 60) + 1
+
             rectangles.append({ 
-                'start_time': pd.Timestamp(times[i]), 
-                'end_time': pd.Timestamp(times[end_idx]), 
-                'duration_min': total_bars, 
+                'start_time': start_ts, 
+                'end_time': end_ts, 
+                'duration_min': clock_duration_minutes, 
+                'clock_duration_minutes': clock_duration_minutes,
+                'active_bar_count': active_bar_count,
+                'active_duration_minutes': active_duration_minutes,
                 'upper': round(upper, 4), 
                 'lower': round(lower, 4), 
                 'range_width': round(range_width, 4), 
                 'tolerance': round(tol, 4), 
                 'inlier_pct': round(inlier_pct, 4), 
                 'breach_count': breach_count, 
+                'high_touches': high_touches,
+                'low_touches': low_touches,
+                'alternations': alternations,
                 'total_bars': total_bars, 
             }) 
-            i = end_idx + 1 
-        else: 
-            i += 1 
+            i = end_idx + 1
+        else:
+            i += 1
  
     return rectangles 
 
@@ -230,7 +298,7 @@ def plot_top_rectangles(results: list, full_df: pd.DataFrame, output_dir: str):
         vlines = dict(vlines=vlines_list, colors=['green', 'red'], 
                       linewidths=[2, 2], linestyle='-') if vlines_list else {}
                       
-        title = f"{sym} | {date_str} | Dur={r['duration_min']}m | Range=${r['lower']:.2f}-${r['upper']:.2f}"
+        title = f"{sym} | {date_str} | ClkDur={r['clock_duration_minutes']}m ActBar={r['active_bar_count']} | Range=${r['lower']:.2f}-${r['upper']:.2f}"
         out_path = os.path.join(output_dir, f"{rank:02d}_{sym.replace('.', '_')}_{date_str}.png")
         
         kwargs = dict(
@@ -292,25 +360,32 @@ def main():
     all_results.sort(key=lambda x: x['duration_min'] * x['inlier_pct'], reverse=True) 
  
     # 表格输出 
-    print(f"\n{'#':<4}{'Symbol':<12}{'Time':<16}{'Range($)':<20}{'Duration':<10}{'Inlier%':<9}{'Breach':<8}{'Tol'}") 
-    print("-" * 90) 
+    print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'Breach':<8}{'Tol'}") 
+    print("-" * 110) 
     for rank, r in enumerate(all_results[:50], 1): 
-        print(f"{rank:<4}{r['symbol']:<12}" 
-              f"{r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M'):<9} " 
-              f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
-              f"{r['duration_min']}min     " 
-              f"{r['inlier_pct']:.0%}      {r['breach_count']:<8}" 
+        tch_str = f"{r['high_touches']}/{r['low_touches']}/{r['alternations']}"
+        print(f"{rank:<4}{r['symbol']:<10}" 
+              f"{r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M'):<13} " 
+              f"${r['lower']:.2f}-${r['upper']:.2f}({r['range_width']:.2f})".ljust(20) +
+              f"{r['clock_duration_minutes']:<8}" 
+              f"{r['active_duration_minutes']:<8}" 
+              f"{r['active_bar_count']:<8}" 
+              f"{r['inlier_pct']:<8.0%}" 
+              f"{tch_str:<10}" 
+              f"{r['breach_count']:<8}" 
               f"${r['tolerance']:.3f}") 
- 
+
     # 保存文件 
     out_file = f"rect_scan_results.txt" 
     with open(out_file, 'w', encoding='utf-8') as f: 
         f.write(f"稳定矩形区间扫描结果\n") 
-        f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n\n") 
+        f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n") 
+        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}\n\n")
         for rank, r in enumerate(all_results[:50], 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
-                    f"{r['duration_min']}min  inlier={r['inlier_pct']:.0%}  breach={r['breach_count']}\n") 
+                    f"ClkDur={r['clock_duration_minutes']}m  ActDur={r['active_duration_minutes']}m  ActBar={r['active_bar_count']}  "
+                    f"inlier={r['inlier_pct']:.0%}  Tch(H/L/A)={r['high_touches']}/{r['low_touches']}/{r['alternations']}  breach={r['breach_count']}\n") 
     print(f"\n结果已保存: {out_file}") 
 
     if args.plot:
