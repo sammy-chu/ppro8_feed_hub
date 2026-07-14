@@ -124,28 +124,40 @@ def plot_one(df: pd.DataFrame, symbol: str, trade_date: str,
  
 def main(): 
     top = load_top_opportunities(args.events_csv, args.top_n) 
-    print(f"Top {len(top)} 机会:") 
-    print(f"{'#':<4}{'Symbol':<12}{'Date':<14}{'Time':<8}{'VA':<20}{'Score'}") 
-    print("-" * 60) 
-    for i, row in top.iterrows(): 
-        print(f"{i+1:<4}{row['symbol']:<12}{row['trade_date']:<14}" 
-              f"{row['confirmed_time']:<8}" 
-              f"${row['va_low']:.2f}-${row['va_high']:.2f}" 
-              f"({row['range_width']:.2f})  " 
-              f"{row['opportunity_score']:.1f}") 
+    print(f"Top {len(top)} 机会，开始绘制 K 线图...") 
+    print(f"输出目录: {args.output_dir}\n") 
  
-    # 测试: 绘制第一条 
-    first = top.iloc[0] 
-    print(f"\n测试绘图: {first['symbol']} {first['trade_date']}") 
-    kdf = fetch_kline(first['symbol'], first['trade_date'], 
-                      args.start_time, args.end_time) 
     os.makedirs(args.output_dir, exist_ok=True) 
-    out_path = os.path.join(args.output_dir, f"01_{first['symbol']}_{first['trade_date']}.png") 
-    ok = plot_one(kdf, first['symbol'], first['trade_date'], 
-                  first['va_low'], first['va_high'], 
-                  first['confirmed_time'], first['opportunity_score'], out_path) 
-    if ok: 
-        print(f"  已保存: {out_path}") 
+ 
+    success = 0 
+    failed = 0 
+ 
+    for i, row in top.iterrows(): 
+        rank = i + 1 
+        sym = row['symbol'] 
+        date = row['trade_date'] 
+        print(f"  [{rank}/{len(top)}] {sym} {date} (score={row['opportunity_score']:.0f})...", end=' ') 
+ 
+        try: 
+            kdf = fetch_kline(sym, date, args.start_time, args.end_time) 
+            out_path = os.path.join(args.output_dir, 
+                                    f"{rank:02d}_{sym.replace('.', '_')}_{date}.png") 
+            ok = plot_one(kdf, sym, date, 
+                          row['va_low'], row['va_high'], 
+                          str(row['confirmed_time']), 
+                          row['opportunity_score'], out_path) 
+            if ok: 
+                print("OK") 
+                success += 1 
+            else: 
+                print("SKIP (no data)") 
+                failed += 1 
+        except Exception as e: 
+            print(f"FAIL: {e}") 
+            failed += 1 
+ 
+    print(f"\n完成! 成功: {success}, 失败: {failed}") 
+    print(f"图表保存在: {os.path.abspath(args.output_dir)}") 
  
  
 if __name__ == '__main__': 
