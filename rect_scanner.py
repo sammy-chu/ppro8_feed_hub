@@ -186,10 +186,30 @@ def main():
             all_results.append(r) 
  
     print(f"\n检测到 {len(all_results)} 个矩形区间:") 
-    for r in all_results: 
-        print(f"  {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
-              f"${r['lower']:.2f}-${r['upper']:.2f}(宽${r['range_width']:.2f})  " 
-              f"持续{r['duration_min']}min  inlier={r['inlier_pct']:.0%}  breach={r['breach_count']}")
+    # 排序: 持续时间 × inlier比例 
+    all_results.sort(key=lambda x: x['duration_min'] * x['inlier_pct'], reverse=True) 
+ 
+    # 表格输出 
+    print(f"\n{'#':<4}{'Symbol':<12}{'Time':<16}{'Range($)':<20}{'Duration':<10}{'Inlier%':<9}{'Breach':<8}{'Tol'}") 
+    print("-" * 90) 
+    for rank, r in enumerate(all_results[:50], 1): 
+        print(f"{rank:<4}{r['symbol']:<12}" 
+              f"{r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M'):<9} " 
+              f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
+              f"{r['duration_min']}min     " 
+              f"{r['inlier_pct']:.0%}      {r['breach_count']:<8}" 
+              f"${r['tolerance']:.3f}") 
+ 
+    # 保存文件 
+    out_file = f"rect_scan_results.txt" 
+    with open(out_file, 'w', encoding='utf-8') as f: 
+        f.write(f"稳定矩形区间扫描结果\n") 
+        f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}\n\n") 
+        for rank, r in enumerate(all_results[:50], 1): 
+            f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
+                    f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
+                    f"{r['duration_min']}min  inlier={r['inlier_pct']:.0%}  breach={r['breach_count']}\n") 
+    print(f"\n结果已保存: {out_file}") 
  
  
 if __name__ == '__main__': 
