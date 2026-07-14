@@ -16,6 +16,7 @@ import sys
 import argparse 
 import glob 
 import pandas as pd 
+import numpy as np
  
 parser = argparse.ArgumentParser(description='稳定矩形区间扫描器') 
 parser.add_argument('--csv-dir',        type=str, required=True, help='CSV文件或目录') 
@@ -65,6 +66,102 @@ def load_csv(csv_path: str, symbols: list = None) -> pd.DataFrame:
     return df 
  
  
+def calc_tolerance(price, range_width): 
+    """自适应容差：根据股价和区间宽度动态调整。""" 
+    return max(0.05, range_width * 0.10, price * 0.001) 
+ 
+ 
+def detect_rectangles(sym_df: pd.DataFrame, args) -> list: 
+    """ 
+    检测单只股票的稳定矩形区间。 
+ 
+    算法： 
+    1. 从每个位置开始，取 init_window 根K线确定上下沿候选 
+    2. 向后扩展，逐根判断 inlier/轻微突破/明显突破 
+    3. 明显突破累计 > max_breach 则停止 
+    4. 验证 duration 和 inlier_pct 
+    """ 
+    sym_df = sym_df.sort_values('bar_time').reset_index(drop=True) 
+ 
+    # 只看有真实交易的K线来确定边界，但所有K线参与持续时间计算 
+    highs = sym_df['high'].values 
+    lows = sym_df['low'].values 
+    times = sym_df['bar_time'].values 
+    n = len(sym_df) 
+ 
+    rectangles = [] 
+    i = 0 
+ 
+    while i <= n - args.min_duration: 
+        # 初始窗口 
+        init_end = min(i + args.init_window, n) 
+        init_highs = highs[i:init_end] 
+        init_lows = lows[i:init_end] 
+ 
+        # 上下沿候选 = 中位数 
+        upper = float(np.median(init_highs)) 
+        lower = float(np.median(init_lows)) 
+        range_width = upper - lower 
+        mid_price = (upper + lower) / 2 
+ 
+        # 跳过区间太窄(价格完全不动)或太宽的情况 
+        if range_width < 0 or mid_price <= 0: 
+            i += 1 
+            continue 
+ 
+        tol = calc_tolerance(mid_price, range_width) 
+ 
+        # 向后扩展 
+        breach_count = 0 
+        end_idx = i 
+        inlier_count = 0 
+ 
+        for j in range(i, n): 
+            h, l = highs[j], lows[j] 
+            # 判断是否在矩形内(含容差) 
+            high_excess = h - (upper + tol) 
+            low_excess = (lower - tol) - l 
+ 
+            if high_excess <= 0 and low_excess <= 0: 
+                # inlier 
+                inlier_count += 1 
+                end_idx = j 
+            elif high_excess <= tol or low_excess <= tol: 
+                # 轻微突破 
+                end_idx = j 
+            else: 
+                # 明显突破 
+                breach_count += 1 
+                if breach_count > args.max_breach: 
+                    break 
+                end_idx = j 
+ 
+        # 验证 
+        duration = end_idx - i + 1  # 分钟数(1min K线) 
+        total_bars = end_idx - i + 1 
+        inlier_pct = inlier_count / total_bars if total_bars > 0 else 0 
+ 
+        if duration >= args.min_duration and inlier_pct >= args.min_inlier_pct: 
+            rect = { 
+                'start_time': pd.Timestamp(times[i]), 
+                'end_time': pd.Timestamp(times[end_idx]), 
+                'duration_min': duration, 
+                'upper': round(upper, 4), 
+                'lower': round(lower, 4), 
+                'range_width': round(range_width, 4), 
+                'tolerance': round(tol, 4), 
+                'inlier_pct': round(inlier_pct, 4), 
+                'breach_count': breach_count, 
+                'total_bars': total_bars, 
+            } 
+            rectangles.append(rect) 
+            # 跳到矩形结束后继续 
+            i = end_idx + 1 
+        else: 
+            i += 1 
+ 
+    return rectangles 
+
 def main(): 
     print(f"{'='*60}") 
     print(f"  稳定矩形区间扫描器") 
@@ -80,7 +177,19 @@ def main():
  
     print(f"  加载: {len(df)} 条K线, {df['symbol'].nunique()} 只股票") 
     print(f"  时段: {args.start_time} ~ {args.end_time}") 
-    # TODO: Step 2 — 矩形检测 
+    all_results = [] 
+    for sym in df['symbol'].unique(): 
+        sym_df = df[df['symbol'] == sym] 
+        rects = detect_rectangles(sym_df, args) 
+        for r in rects: 
+            r['symbol'] = sym 
+            all_results.append(r) 
+ 
+    print(f"\n检测到 {len(all_results)} 个矩形区间:") 
+    for r in all_results: 
+        print(f"  {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
+              f"${r['lower']:.2f}-${r['upper']:.2f}(宽${r['range_width']:.2f})  " 
+              f"持续{r['duration_min']}min  inlier={r['inlier_pct']:.0%}  breach={r['breach_count']}")
  
  
 if __name__ == '__main__': 
