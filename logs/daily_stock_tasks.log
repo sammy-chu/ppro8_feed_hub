@@ -719,3 +719,87 @@ requests.exceptions.ConnectTimeout: HTTPSConnectionPool(host='scanner.tradingvie
 [2026-07-13 07:19:38] Read 153 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-12.csv
 [2026-07-13 07:19:38] Collected 705 unique symbols from today's outputs.
 [2026-07-13 07:19:38] Appended 48 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-14 07:26:51] Running us_daily_topN.py
+[2026-07-14 07:26:55] 北京时间：2026-07-14 07:26:53
+美东时间：2026-07-13 19:26:53
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3271，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3271，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                       公司名   收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1 VEEE    Twin Vee PowerCats Co. 24.86 415.767635 20.040  75399324 2.551371e+06
+  2 QTTB              Q32 Bio Inc. 21.38  90.722569 10.170  27843324 2.654686e+08
+  3 AGEN               Agenus Inc.  6.12  82.686567  2.770 174091100 2.548517e+08
+  4 SLMT        Brera Holdings PLC  6.63  35.582822  1.740    556050 7.084419e+07
+  5 SKYQ           Sky Quarry Inc.  3.99  25.471698  0.810  19061737 1.913064e+07
+  6 UBXG      U-BX Technology Ltd.  6.30  20.000000  1.050    442363 1.260021e+07
+  7 AIIO              Robo.ai Inc.  4.00  19.940030  0.665   1984010 7.842010e+07
+  8 TRNR Interactive Strength Inc.  3.01  16.666667  0.430    517127 1.548344e+06
+  9 BRAI            Braiin Limited  6.43  16.591115  0.915   8822114 1.325147e+09
+ 10 SEAT          Vivid Seats Inc.  8.02  14.899713  1.040    128065 8.811904e+07
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                         公司名   收盘价      日涨跌幅%  日涨跌额     成交量           市值
+  1 DWSN  Dawson Geophysical Company  4.42 -41.611625 -3.15 1378528 1.372536e+08
+  2  FAC       Factorial Energy Inc.  6.00 -35.622318 -3.32 4138508 6.421394e+08
+  3 JLHL      Julong Holding Limited  8.29 -29.326513 -3.44 2853634 1.778092e+08
+  4 APLM             Apollomics Inc. 14.21 -25.013193 -4.74  141611 3.120590e+07
+  5  GMM      Global Mofy AI Limited  3.45 -24.507659 -1.12 2770305 6.727500e+06
+  6 SDOT            Sadot Group Inc. 18.02 -23.221133 -5.45  518205 1.341466e+07
+  7 AARD Aardvark Therapeutics, Inc.  5.96 -21.578947 -1.64  655297 1.304296e+08
+  8 CLRO              ClearOne, Inc.  6.60 -21.334923 -1.79  437483 1.765772e+07
+  9 PSQH          PSQ Holdings, Inc.  4.82 -21.241830 -1.30  100296 1.604941e+07
+ 10 STRS     Stratus Properties Inc. 20.93 -19.654511 -5.12  153110 1.670784e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-13.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-13.csv
+[2026-07-14 07:26:55] Running tradingview_afterhours.py
+[2026-07-14 07:26:59] 北京时间：2026-07-14 07:26:56
+美东时间：2026-07-13 19:26:56
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                                        公司名   收盘价     盘后价    盘后涨跌幅%  盘后成交量           市值
+  1 LVLU                       Lulu's Fashion Lounge Holdings, Inc.  8.32 10.5200 26.442308 299861 2.383432e+07
+  2 GFUZ                        Spring Valley Acquisition Corp. III 11.00 12.9700 17.909091 112600 2.530000e+08
+  3  WXM                                   WF International Limited  3.02  3.2500  7.615894  34124 3.403162e+06
+  4 KTCC                                     Key Tronic Corporation  3.94  4.2000  6.598985   3005 4.278552e+07
+  5 SNWV                                      SANUWAVE Health, Inc. 11.26 12.0000  6.571936   3891 9.682446e+07
+  6 COAG                          Hemab Therapeutics Holdings, Inc. 39.51 42.1000  6.555302  20372 1.845331e+09
+  7 HCAI Huachen AI Parking Management Technology Holding Co., Ltd.  7.75  8.2500  6.451613   4214 9.015382e+06
+  8 CPIX                            Cumberland Pharmaceuticals Inc.  6.54  6.9300  5.963303   7448 9.798952e+07
+  9 SANA                                   Sana Biotechnology, Inc.  3.64  3.8394  5.478022 251939 1.012981e+09
+ 10 PANL                           Pangaea Logistics Solutions Ltd.  7.07  7.4500  5.374823  69930 4.624835e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                          公司名   收盘价     盘后价     盘后涨跌幅%  盘后成交量           市值
+  1 LFVN      Lifevantage Corporation  6.19  5.4663 -11.691438  17359 7.809193e+07
+  2 NVVE          Nuvve Holding Corp. 15.66 14.3000  -8.684547  15489 8.216051e+06
+  3  FAC        Factorial Energy Inc.  6.00  5.5100  -8.166667  74207 6.421394e+08
+  4 QTTB                 Q32 Bio Inc. 21.38 19.7500  -7.623948 456346 2.654686e+08
+  5 GENI        Genius Sports Limited  6.61  6.1500  -6.959153 544915 1.768427e+09
+  6  MBX        MBX Biosciences, Inc. 60.04 56.0000  -6.728847  61603 2.857756e+09
+  7  UPC Universe Pharmaceuticals Inc  4.45  4.1580  -6.561798   2364 2.811337e+06
+  8 PENG      Penguin Solutions, Inc. 77.21 72.2000  -6.488797 402614 3.956449e+09
+  9 SLMT           Brera Holdings PLC  6.63  6.2000  -6.485671 386335 7.084419e+07
+ 10 IOTR              iOThree Limited  3.20  3.0000  -6.250000   2741 1.556440e+07
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-13.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 155 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 150 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Collected 705 unique symbols from today's outputs.
+[2026-07-14 07:26:59] Appended 38 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv

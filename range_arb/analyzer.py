@@ -112,6 +112,15 @@ def print_ranking(df: pd.DataFrame, top_n: int = 30):
         print("No results to rank.")
         return
     
+    df = df.copy()
+    df = df.fillna({
+        'q_score': 0, 
+        'v_round_trips': 0, 
+        'v_hold_rate': 0, 
+        'v_pnl': 0, 
+        'v_validated': False
+    })
+    
     ranked = df.sort_values('opportunity_score', ascending=False).head(top_n)
     
     print(f"\n{'=' * 70}")

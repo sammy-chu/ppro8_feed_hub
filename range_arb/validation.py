@@ -43,7 +43,7 @@ def validate_range(
     va_low = range_event.value_area_low
     va_high = range_event.value_area_high
     width = range_event.range_width
-    tolerance = width * tolerance_pct
+    tolerance = max(width * tolerance_pct, 0.10)  # 最少$0.10
     break_distance = width * break_threshold_pct
 
     # 基础指标

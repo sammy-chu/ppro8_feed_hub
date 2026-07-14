@@ -92,6 +92,9 @@ def calculate_volume_profile(
     va_low = bin_edges[va_low_idx]
     va_high = bin_edges[va_high_idx + 1]
     
+    if va_high - va_low < 0.50:
+        return None
+    
     vol_in_va = sum(hist[i] for i in va_indices)
     vol_in_va_pct = vol_in_va / total_vol
     
