@@ -19,7 +19,8 @@ import pandas as pd
 import numpy as np
  
 parser = argparse.ArgumentParser(description='稳定矩形区间扫描器') 
-parser.add_argument('--csv-dir',        type=str, required=True, help='CSV文件或目录') 
+parser.add_argument('--csv-dir',        type=str, default=None, help='CSV文件或目录') 
+parser.add_argument('--date',           type=str, default=None, help='DB模式加载的日期 YYYY-MM-DD') 
 parser.add_argument('--symbols',        type=str, default=None, help='指定股票(逗号分隔)') 
 parser.add_argument('--start-time',     type=str, default='08:00', help='开始时间 HH:MM') 
 parser.add_argument('--end-time',       type=str, default='16:00', help='结束时间 HH:MM') 
@@ -30,6 +31,41 @@ parser.add_argument('--init-window',    type=int, default=5, help='初始窗口�
 args = parser.parse_args() 
  
  
+def load_from_db(trade_date: str, start_time: str, end_time: str, 
+                 symbols: list = None) -> pd.DataFrame: 
+    """从PostgreSQL加载K线数据。""" 
+    try: 
+        import psycopg2 
+    except ImportError: 
+        print("错误: psycopg2 未安装") 
+        sys.exit(1) 
+ 
+    DB_CONFIG = { 
+        'host':     os.getenv('DB_HOST', 'localhost'), 
+        'port':     int(os.getenv('DB_PORT', '5432')), 
+        'dbname':   os.getenv('DB_NAME', 'ppro8_market_data'), 
+        'user':     os.getenv('DB_USER', 'postgres'), 
+        'password': os.getenv('DB_PASSWORD', 'postgres'), 
+    } 
+ 
+    conn = psycopg2.connect(**DB_CONFIG) 
+    sql = """ 
+        SELECT symbol, bar_time, open, high, low, close, volume, synthetic 
+        FROM market_data.minute_bars 
+        WHERE trade_date = %s 
+          AND bar_time::time >= %s::time 
+          AND bar_time::time <= %s::time 
+    """ 
+    params = [trade_date, start_time + ':00', end_time + ':00'] 
+    if symbols: 
+        sql += " AND symbol = ANY(%s)" 
+        params.append(symbols) 
+    sql += " ORDER BY symbol, bar_time" 
+ 
+    df = pd.read_sql(sql, conn, params=params) 
+    conn.close() 
+    return df 
+
 def load_csv(csv_path: str, symbols: list = None) -> pd.DataFrame: 
     """加载CSV K线数据。""" 
     if os.path.isfile(csv_path): 
@@ -169,7 +205,16 @@ def main():
     print(f"{'='*60}") 
  
     symbols = [s.strip().upper() for s in args.symbols.split(',')] if args.symbols else None 
-    df = load_csv(args.csv_dir, symbols) 
+    
+    if args.csv_dir:
+        print(f"  模式: CSV加载 ({args.csv_dir})")
+        df = load_csv(args.csv_dir, symbols) 
+    elif args.date:
+        print(f"  模式: DB加载 ({args.date})")
+        df = load_from_db(args.date, args.start_time, args.end_time, symbols)
+    else:
+        print("错误: 必须指定 --csv-dir 或 --date")
+        sys.exit(1)
  
     if df.empty: 
         print("无数据") 
