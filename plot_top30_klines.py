@@ -71,6 +71,55 @@ def fetch_kline(symbol: str, trade_date: str, start_time: str, end_time: str) ->
                             'close': 'Close', 'volume': 'Volume'}) 
     df = df.astype(float) 
     return df 
+
+import mplfinance as mpf 
+import matplotlib.pyplot as plt 
+from datetime import datetime 
+ 
+ 
+def plot_one(df: pd.DataFrame, symbol: str, trade_date: str, 
+             va_low: float, va_high: float, confirmed_time: str, 
+             score: float, output_path: str): 
+    """绘制带区间标注的 K 线图并保存。""" 
+    if df.empty: 
+        print(f"  [SKIP] {symbol} {trade_date}: 无数据") 
+        return False 
+ 
+    # 区间水平线 
+    hlines = dict(hlines=[va_low, va_high], 
+                  colors=['blue', 'red'], 
+                  linewidths=[1.5, 1.5], 
+                  linestyle='--') 
+ 
+    # confirmed_time 垂直线 
+    vlines_list = [] 
+    try: 
+        ct = pd.Timestamp(f"{trade_date} {confirmed_time}:00") 
+        if ct in df.index or (df.index[0] <= ct <= df.index[-1]): 
+            vlines_list.append(ct) 
+    except Exception: 
+        pass 
+ 
+    vlines = dict(vlines=vlines_list, colors=['green'], 
+                  linewidths=[2], linestyle='-') if vlines_list else {} 
+ 
+    title = f"{symbol} | {trade_date} | Score={score:.0f} | VA=${va_low:.2f}-${va_high:.2f}" 
+ 
+    kwargs = dict( 
+        type='candle', 
+        volume=True, 
+        title=title, 
+        style='charles', 
+        figsize=(20, 8), 
+        hlines=hlines, 
+        savefig=output_path, 
+    ) 
+    if vlines: 
+        kwargs['vlines'] = vlines 
+ 
+    mpf.plot(df, **kwargs) 
+    plt.close('all') 
+    return True 
  
  
 def main(): 
@@ -85,12 +134,18 @@ def main():
               f"({row['range_width']:.2f})  " 
               f"{row['opportunity_score']:.1f}") 
  
-    # 测试: 获取第一条记录的K线 
+    # 测试: 绘制第一条 
     first = top.iloc[0] 
-    print(f"\n测试获取 K线: {first['symbol']} {first['trade_date']}") 
+    print(f"\n测试绘图: {first['symbol']} {first['trade_date']}") 
     kdf = fetch_kline(first['symbol'], first['trade_date'], 
                       args.start_time, args.end_time) 
-    print(f"  获取 {len(kdf)} 条K线, 时间: {kdf.index[0]} ~ {kdf.index[-1]}") 
+    os.makedirs(args.output_dir, exist_ok=True) 
+    out_path = os.path.join(args.output_dir, f"01_{first['symbol']}_{first['trade_date']}.png") 
+    ok = plot_one(kdf, first['symbol'], first['trade_date'], 
+                  first['va_low'], first['va_high'], 
+                  first['confirmed_time'], first['opportunity_score'], out_path) 
+    if ok: 
+        print(f"  已保存: {out_path}") 
  
  
 if __name__ == '__main__': 
