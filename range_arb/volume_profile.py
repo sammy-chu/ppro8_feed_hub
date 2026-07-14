@@ -93,9 +93,9 @@ def calculate_volume_profile(
     va_high = bin_edges[va_high_idx + 1]
     
     va_width = va_high - va_low
-    # 用区间中点价格计算相对宽度阈值: 0.3%
+    # 用区间中点价格计算相对宽度阈值: 0.15%
     mid_price = (va_high + va_low) / 2
-    min_width = mid_price * 0.003  # 0.3%
+    min_width = mid_price * 0.0015  # 0.15%
     if va_width < min_width:
         return None
     
