@@ -29,6 +29,8 @@ parser.add_argument('--min-inlier-pct', type=float, default=0.80, help='矩形�
 parser.add_argument('--max-breach',     type=int, default=2, help='允许最大明显突破数(默认2)') 
 parser.add_argument('--init-window',    type=int, default=5, help='初始窗口大小(默认5根)') 
 parser.add_argument('--min-range',      type=float, default=0.10, help='最小区间宽度(默认0.10)') 
+parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
+parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
  
  
@@ -188,6 +190,71 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
  
     return rectangles 
 
+def plot_top_rectangles(results: list, full_df: pd.DataFrame, output_dir: str):
+    """绘制Top N结果的K线图。"""
+    try:
+        import mplfinance as mpf
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("错误: 绘制K线图需要安装 mplfinance 和 matplotlib")
+        return
+
+    os.makedirs(output_dir, exist_ok=True)
+    print(f"\n开始绘制 Top {len(results)} K线图...")
+    
+    success = 0
+    for rank, r in enumerate(results, 1):
+        sym = r['symbol']
+        date_str = r['start_time'].strftime('%Y-%m-%d')
+        
+        # 提取K线
+        kdf = full_df[full_df['symbol'] == sym].copy()
+        if kdf.empty:
+            continue
+            
+        kdf.set_index('bar_time', inplace=True)
+        kdf = kdf.rename(columns={'open': 'Open', 'high': 'High', 'low': 'Low', 
+                                  'close': 'Close', 'volume': 'Volume'})
+        
+        hlines = dict(hlines=[r['lower'], r['upper']], 
+                      colors=['blue', 'red'], 
+                      linewidths=[1.5, 1.5], 
+                      linestyle='--')
+                      
+        vlines_list = []
+        if r['start_time'] in kdf.index:
+            vlines_list.append(r['start_time'])
+        if r['end_time'] in kdf.index:
+            vlines_list.append(r['end_time'])
+            
+        vlines = dict(vlines=vlines_list, colors=['green', 'red'], 
+                      linewidths=[2, 2], linestyle='-') if vlines_list else {}
+                      
+        title = f"{sym} | {date_str} | Dur={r['duration_min']}m | Range=${r['lower']:.2f}-${r['upper']:.2f}"
+        out_path = os.path.join(output_dir, f"{rank:02d}_{sym.replace('.', '_')}_{date_str}.png")
+        
+        kwargs = dict(
+            type='candle',
+            volume=True,
+            title=title,
+            style='charles',
+            figsize=(20, 8),
+            hlines=hlines,
+            savefig=out_path,
+        )
+        if vlines:
+            kwargs['vlines'] = vlines
+            
+        try:
+            mpf.plot(kdf, **kwargs)
+            plt.close('all')
+            success += 1
+            print(f"  [{rank}/{len(results)}] 保存 -> {out_path}")
+        except Exception as e:
+            print(f"  [{rank}/{len(results)}] 绘制失败 {sym}: {e}")
+            
+    print(f"绘图完成，成功: {success}")
+
 def main(): 
     print(f"{'='*60}") 
     print(f"  稳定矩形区间扫描器") 
@@ -245,7 +312,9 @@ def main():
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
                     f"{r['duration_min']}min  inlier={r['inlier_pct']:.0%}  breach={r['breach_count']}\n") 
     print(f"\n结果已保存: {out_file}") 
- 
- 
+
+    if args.plot:
+        plot_top_rectangles(all_results[:50], df, args.output_dir)
+
 if __name__ == '__main__': 
     main() 
