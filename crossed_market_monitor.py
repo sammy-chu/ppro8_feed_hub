@@ -19,10 +19,19 @@ except ImportError:
     print("错误: pip install redis") 
     sys.exit(1) 
 
+try: 
+    import psycopg2 
+    import psycopg2.extras 
+    HAS_PSYCOPG2 = True 
+except ImportError: 
+    HAS_PSYCOPG2 = False 
+    print("警告: pip install psycopg2-binary (DB写入不可用)") 
+
 # ── 参数 ── 
 parser = argparse.ArgumentParser(description='Crossed Market Monitor (bid > ask)') 
 parser.add_argument('--file',           type=str, required=True, help='股票白名单 txt') 
 parser.add_argument('--interval',       type=float, default=0.2, help='轮询间隔秒(默认0.2)') 
+parser.add_argument('--table',          type=str, default='market_data.crossed_market_alert') 
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1')) 
 parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_PORT', '6379'))) 
 parser.add_argument('--redis-db',       type=int, default=0) 
@@ -76,12 +85,96 @@ def get_redis() -> redis.Redis:
         ) 
     return _redis_client 
 
+# ── PostgreSQL ──
+DB_CONFIG = { 
+    'host':     os.getenv('DB_HOST', 'localhost'), 
+    'port':     int(os.getenv('DB_PORT', '5432')), 
+    'dbname':   os.getenv('DB_NAME', 'ppro8_market_data'), 
+    'user':     os.getenv('DB_USER', 'postgres'), 
+    'password': os.getenv('DB_PASSWORD', 'postgres'), 
+    'connect_timeout': 10, 
+} 
+
+CREATE_TABLE_SQL = """ 
+CREATE SCHEMA IF NOT EXISTS market_data; 
+CREATE TABLE IF NOT EXISTS {table} ( 
+    id            BIGSERIAL PRIMARY KEY, 
+    symbol        VARCHAR(20) NOT NULL, 
+    bid           NUMERIC(20,8) NOT NULL, 
+    ask           NUMERIC(20,8) NOT NULL, 
+    spread        NUMERIC(20,8) NOT NULL, 
+    detected_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(), 
+    recovered_at  TIMESTAMPTZ, 
+    duration_sec  NUMERIC(10,2) 
+); 
+CREATE INDEX IF NOT EXISTS idx_crossed_symbol_detected 
+    ON {table} (symbol, detected_at DESC); 
+""" 
+
+_db_conn = None 
+
+def get_db_conn(): 
+    global _db_conn 
+    if _db_conn is not None: 
+        try: 
+            if not _db_conn.closed: 
+                _db_conn.cursor().execute('SELECT 1') 
+                return _db_conn 
+        except Exception: 
+            try: _db_conn.close() 
+            except: pass 
+            _db_conn = None 
+    if not HAS_PSYCOPG2: 
+        return None 
+    try: 
+        _db_conn = psycopg2.connect(**DB_CONFIG) 
+        _db_conn.autocommit = True 
+        return _db_conn 
+    except Exception as e: 
+        print(f"[{_ts()}] DB 连接失败: {e}") 
+        return None 
+
+def ensure_table(conn): 
+    try: 
+        with conn.cursor() as cur: 
+            cur.execute(CREATE_TABLE_SQL.format(table=args.table)) 
+        print(f"[{_ts()}] 表已就绪: {args.table}") 
+    except Exception as e: 
+        print(f"[{_ts()}] 建表失败: {e}") 
+
+def db_insert_crossed(conn, sym: str, bid: float, ask: float, spread: float) -> Optional[int]: 
+    if conn is None: 
+        return None 
+    try: 
+        with conn.cursor() as cur: 
+            cur.execute( 
+                f"INSERT INTO {args.table} (symbol, bid, ask, spread) " 
+                f"VALUES (%s, %s, %s, %s) RETURNING id", 
+                (sym, bid, ask, spread) 
+            ) 
+            return cur.fetchone()[0] 
+    except Exception as e: 
+        print(f"[{_ts()}] DB INSERT 失败: {e}") 
+        return None 
+
+def db_update_recovered(conn, db_id: int, duration: float): 
+    if conn is None or db_id is None: 
+        return 
+    try: 
+        with conn.cursor() as cur: 
+            cur.execute( 
+                f"UPDATE {args.table} SET recovered_at=NOW(), duration_sec=%s WHERE id=%s", 
+                (round(duration, 2), db_id) 
+            ) 
+    except Exception as e: 
+        print(f"[{_ts()}] DB UPDATE 失败: {e}") 
+
 # ── 检测状态 ── 
 # key: symbol, value: {'since': float, 'bid': float, 'ask': float} 
 _crossed_state = {} 
 
 def fetch_and_check(r: redis.Redis, symbols: list): 
-    """批量读取 L1，检测 bid > ask，状态变化时打印。""" 
+    """批量读取 L1，检测 bid > ask，状态变化时打印并写入DB。""" 
     try: 
         pipe = r.pipeline(transaction=False) 
         for sym in symbols: 
@@ -91,6 +184,7 @@ def fetch_and_check(r: redis.Redis, symbols: list):
         print(f"[{_ts()}] Redis 读取失败: {e}") 
         return 
 
+    conn = get_db_conn()
     now = time.time() 
     currently_crossed = set() 
 
@@ -108,9 +202,10 @@ def fetch_and_check(r: redis.Redis, symbols: list):
         if bid > ask: 
             currently_crossed.add(sym) 
             if sym not in _crossed_state: 
-                # 新出现 crossed 
-                _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask} 
                 spread = bid - ask 
+                # 新出现 crossed 
+                db_id = db_insert_crossed(conn, sym, bid, ask, spread)
+                _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
                 print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
                       f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}") 
 
@@ -119,6 +214,7 @@ def fetch_and_check(r: redis.Redis, symbols: list):
     for sym in recovered: 
         info = _crossed_state.pop(sym) 
         duration = now - info['since'] 
+        db_update_recovered(conn, info.get('db_id'), duration)
         print(f"[{_ts()}] ✓ RECOVERED: {sym:<6}  持续 {duration:.1f}s") 
 
 # ── 主循环 ── 
@@ -131,6 +227,10 @@ def main():
     except Exception as e: 
         print(f"[{_ts()}] Redis 连接失败: {e}") 
         sys.exit(1) 
+
+    conn = get_db_conn()
+    if conn:
+        ensure_table(conn)
 
     print(f"[{_ts()}] 监测 {len(symbols)} 只，间隔 {args.interval}s，Ctrl+C 停止...") 
     while not _stop: 
