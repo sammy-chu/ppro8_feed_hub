@@ -29,6 +29,12 @@ def assess_quality(
     if len(active) < 5:
         return None
     
+    # 排除 spread capture 型（单tick做市商模式） 
+    if 'trade_count' in active.columns: 
+        avg_tc = active['trade_count'].mean() 
+        if avg_tc < 3: 
+            return None 
+    
     va_low = range_event.value_area_low
     va_high = range_event.value_area_high
     width = range_event.range_width
