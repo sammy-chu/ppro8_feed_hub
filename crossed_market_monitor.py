@@ -31,6 +31,7 @@ except ImportError:
 parser = argparse.ArgumentParser(description='Crossed Market Monitor (bid > ask)') 
 parser.add_argument('--file',           type=str, required=True, help='股票白名单 txt') 
 parser.add_argument('--interval',       type=float, default=0.2, help='轮询间隔秒(默认0.2)') 
+parser.add_argument('--summary-interval', type=float, default=30.0, help='汇总打印间隔秒') 
 parser.add_argument('--table',          type=str, default='market_data.crossed_market_alert') 
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1')) 
 parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_PORT', '6379'))) 
@@ -172,9 +173,11 @@ def db_update_recovered(conn, db_id: int, duration: float):
 # ── 检测状态 ── 
 # key: symbol, value: {'since': float, 'bid': float, 'ask': float} 
 _crossed_state = {} 
+_total_crossed_count = 0
 
 def fetch_and_check(r: redis.Redis, symbols: list): 
     """批量读取 L1，检测 bid > ask，状态变化时打印并写入DB。""" 
+    global _total_crossed_count
     try: 
         pipe = r.pipeline(transaction=False) 
         for sym in symbols: 
@@ -204,6 +207,7 @@ def fetch_and_check(r: redis.Redis, symbols: list):
             if sym not in _crossed_state: 
                 spread = bid - ask 
                 # 新出现 crossed 
+                _total_crossed_count += 1
                 db_id = db_insert_crossed(conn, sym, bid, ask, spread)
                 _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
                 print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
@@ -233,9 +237,14 @@ def main():
         ensure_table(conn)
 
     print(f"[{_ts()}] 监测 {len(symbols)} 只，间隔 {args.interval}s，Ctrl+C 停止...") 
+    _last_summary = time.time()
     while not _stop: 
         fetch_and_check(r, symbols) 
         time.sleep(args.interval) 
+        if time.time() - _last_summary >= args.summary_interval: 
+            print(f"[{_ts()}] 📊 汇总: 当前crossed={len(_crossed_state)}  " 
+                  f"累计检测={_total_crossed_count}次") 
+            _last_summary = time.time()
 
     # 退出汇总 
     if _crossed_state: 
@@ -243,6 +252,7 @@ def main():
         for sym, info in _crossed_state.items(): 
             print(f"  {sym}  bid={info['bid']:.4f}  ask={info['ask']:.4f}  " 
                   f"持续 {time.time() - info['since']:.1f}s") 
+    print(f"[{_ts()}] 📊 最终汇总: 累计检测={_total_crossed_count}次")
     print(f"[{_ts()}] 已停止") 
 
 if __name__ == '__main__': 
