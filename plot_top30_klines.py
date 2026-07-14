@@ -85,6 +85,13 @@ def main():
               f"({row['range_width']:.2f})  " 
               f"{row['opportunity_score']:.1f}") 
  
+    # 测试: 获取第一条记录的K线 
+    first = top.iloc[0] 
+    print(f"\n测试获取 K线: {first['symbol']} {first['trade_date']}") 
+    kdf = fetch_kline(first['symbol'], first['trade_date'], 
+                      args.start_time, args.end_time) 
+    print(f"  获取 {len(kdf)} 条K线, 时间: {kdf.index[0]} ~ {kdf.index[-1]}") 
+ 
  
 if __name__ == '__main__': 
     main()
