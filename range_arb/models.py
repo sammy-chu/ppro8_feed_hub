@@ -13,6 +13,9 @@ class QualityScore:
     trade_count_avg: float         # 平均每分钟trade_count
     total_volume: int              # 窗口内总成交量
     score: int                     # 综合分 0-100
+    rotation_count: int = 0         # 新增: 价格穿越POC的完整旋转次数
+    edge_touch_high: int = 0        # 新增: 触及VA上沿的次数
+    edge_touch_low: int = 0         # 新增: 触及VA下沿的次数
 
 
 @dataclass
