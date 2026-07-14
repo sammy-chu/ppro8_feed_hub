@@ -48,6 +48,86 @@ def calculate_opportunity_score(event: AwakenEvent, range_event: RangeEvent) -> 
     return round(score * 100, 1)  # 返回 0-100 分
 
 
+def calculate_candidate_score(event: AwakenEvent, range_event: RangeEvent) -> float:
+    """基于因子分析的 Candidate Score (只用发现时已有信息)。
+    
+    公式:
+        Activation Quality  * 25%  (渐进式觉醒比爆发式好)
+        Active Rate Proxy   * 25%  (trade_count_avg代理)
+        VWAP Stability      * 20%  (低drift = 非趋势)
+        Volume Balance      * 15%  (前后均衡)
+        Range Structure     * 15%  (rotation + edge touches)
+    """
+    q = range_event.quality
+    if q is None:
+        return 0.0
+    
+    # 1. Activation Quality (25%)
+    # ratio 2-10: best, 10-30: good, 30-100: weak, >100: bad
+    ratio = event.activation_ratio or 0
+    if 2 <= ratio <= 10:
+        act_score = 1.0
+    elif 10 < ratio <= 30:
+        act_score = 0.7
+    elif 30 < ratio <= 100:
+        act_score = 0.3
+    elif ratio > 100:
+        act_score = 0.0
+    else:  # ratio < 2 (too gradual or no prior volume)
+        act_score = 0.5
+    
+    # 2. Active Rate Proxy: trade_count_avg (25%)
+    tc = q.trade_count_avg
+    if tc >= 8:
+        active_score = 1.0
+    elif tc >= 5:
+        active_score = 0.7
+    elif tc >= 3:
+        active_score = 0.4
+    else:
+        active_score = 0.0
+    
+    # 3. VWAP Stability (20%)
+    drift = q.vwap_drift
+    if drift < 0.5:
+        drift_score = 1.0
+    elif drift < 1.0:
+        drift_score = 0.7
+    elif drift < 2.0:
+        drift_score = 0.4
+    else:
+        drift_score = 0.0
+    
+    # 4. Volume Balance (15%)
+    bal = q.volume_balance
+    if 0.5 <= bal <= 2.0:
+        bal_score = 1.0
+    elif 0.3 <= bal <= 3.0:
+        bal_score = 0.6
+    else:
+        bal_score = 0.0
+    
+    # 5. Range Structure: rotation + edge touches (15%)
+    rot = q.rotation_count
+    touches_min = min(q.edge_touch_high, q.edge_touch_low)
+    if rot >= 3 and touches_min >= 2:
+        struct_score = 1.0
+    elif rot >= 2 or touches_min >= 2:
+        struct_score = 0.6
+    elif rot >= 1 or touches_min >= 1:
+        struct_score = 0.3
+    else:
+        struct_score = 0.0
+    
+    score = (act_score * 0.25 +
+             active_score * 0.25 +
+             drift_score * 0.20 +
+             bal_score * 0.15 +
+             struct_score * 0.15)
+    
+    return round(score * 100, 1)
+
+
 def build_results_table(events: List[AwakenEvent]) -> pd.DataFrame:
     """将全部事件展平为 DataFrame，每行一个 (event, horizon) 组合。"""
     rows = []
@@ -101,6 +181,14 @@ def build_results_table(events: List[AwakenEvent]) -> pd.DataFrame:
                 })
             
             row['opportunity_score'] = opp_score
+            row['candidate_score'] = calculate_candidate_score(e, r)
+            
+            # 新质量字段
+            if q:
+                row['q_rotation'] = q.rotation_count
+                row['q_edge_high'] = q.edge_touch_high
+                row['q_edge_low'] = q.edge_touch_low
+                
             rows.append(row)
     
     return pd.DataFrame(rows)
@@ -121,14 +209,14 @@ def print_ranking(df: pd.DataFrame, top_n: int = 30):
         'v_validated': False
     })
     
-    ranked = df.sort_values('opportunity_score', ascending=False).head(top_n)
+    ranked = df.sort_values('candidate_score', ascending=False).head(top_n)
     
     print(f"\n{'=' * 70}")
     print(f"  Opportunity Ranking (Top {min(top_n, len(ranked))})")
     print(f"{'=' * 70}\n")
     
     print(f"{'#':<4}{'Symbol':<10}{'Time':<7}{'Hz':<4}{'VA':<18}"
-          f"{'Q':<5}{'RT':<4}{'Hold':<6}{'PnL':<7}{'OppScore':<9}{'Valid'}")
+          f"{'Q':<5}{'RT':<4}{'Hold':<6}{'PnL':<7}{'CandScr':<9}{'OppScr':<8}{'Valid'}")
     print("-" * 70)
     
     for rank, (_, row) in enumerate(ranked.iterrows(), 1):
@@ -137,12 +225,13 @@ def print_ranking(df: pd.DataFrame, top_n: int = 30):
         hold = f"{row.get('v_hold_rate', 0):.0%}"
         pnl = f"${row.get('v_pnl', 0):.1f}"
         q = int(row.get('q_score', 0))
+        cand = row.get('candidate_score', 0)
         
         print(f"{rank:<4}{row['symbol']:<10}{row['confirmed_time']:<7}"
               f"{row['horizon']:<4}"
               f"${row['va_low']:.0f}-${row['va_high']:.0f}({row['range_width']:.1f})  "
               f"{q:<5}{rt:<4}{hold:<6}{pnl:<7}"
-              f"{row['opportunity_score']:<9}{valid}")
+              f"{cand:<9}{row['opportunity_score']:<8}{valid}")
 
 
 def print_feature_comparison(df: pd.DataFrame):
@@ -169,6 +258,10 @@ def print_feature_comparison(df: pd.DataFrame):
         ('q_balance', 'Volume Balance'),
         ('q_drift', 'VWAP Drift'),
         ('q_trade_count', 'Trade Count Avg'),
+        ('q_rotation', 'Rotation Count'),
+        ('q_edge_high', 'Edge Touch High'),
+        ('q_edge_low', 'Edge Touch Low'),
+        ('candidate_score', 'Candidate Score'),
         ('v_hold_rate', 'Hold Rate'),
         ('v_active_rate', 'Active Rate'),
     ]
