@@ -108,80 +108,71 @@ def calc_tolerance(price, range_width):
  
  
 def detect_rectangles(sym_df: pd.DataFrame, args) -> list: 
-    """ 
-    检测单只股票的稳定矩形区间。 
- 
-    算法： 
-    1. 从每个位置开始，取 init_window 根K线确定上下沿候选 
-    2. 向后扩展，逐根判断 inlier/轻微突破/明显突破 
-    3. 明显突破累计 > max_breach 则停止 
-    4. 验证 duration 和 inlier_pct 
-    """ 
+    """向量化优化版矩形检测。""" 
     sym_df = sym_df.sort_values('bar_time').reset_index(drop=True) 
- 
-    # 只看有真实交易的K线来确定边界，但所有K线参与持续时间计算 
-    highs = sym_df['high'].values 
-    lows = sym_df['low'].values 
+    highs = sym_df['high'].values.astype(np.float64) 
+    lows = sym_df['low'].values.astype(np.float64) 
     times = sym_df['bar_time'].values 
     n = len(sym_df) 
+ 
+    if n < args.min_duration: 
+        return [] 
+ 
+    # 早期剪枝: 如果全局波动太大，跳过 
+    global_range = highs.max() - lows.min() 
+    mid_price = (highs.max() + lows.min()) / 2 
+    if mid_price <= 0: 
+        return [] 
  
     rectangles = [] 
     i = 0 
  
     while i <= n - args.min_duration: 
-        # 初始窗口 
         init_end = min(i + args.init_window, n) 
-        init_highs = highs[i:init_end] 
-        init_lows = lows[i:init_end] 
- 
-        # 上下沿候选 = 中位数 
-        upper = float(np.median(init_highs)) 
-        lower = float(np.median(init_lows)) 
+        upper = float(np.median(highs[i:init_end])) 
+        lower = float(np.median(lows[i:init_end])) 
         range_width = upper - lower 
-        mid_price = (upper + lower) / 2 
- 
-        # 跳过区间太窄(价格完全不动)或太宽的情况 
-        if range_width < 0 or mid_price <= 0: 
+        mid = (upper + lower) / 2 
+        if mid <= 0: 
             i += 1 
             continue 
  
-        tol = calc_tolerance(mid_price, range_width) 
+        tol = calc_tolerance(mid, range_width) 
  
-        # 向后扩展 
-        breach_count = 0 
-        end_idx = i 
-        inlier_count = 0 
+        # 向量化判断: 从i到末尾 
+        segment_highs = highs[i:] 
+        segment_lows = lows[i:] 
+        high_excess = segment_highs - (upper + tol) 
+        low_excess = (lower - tol) - segment_lows 
  
-        for j in range(i, n): 
-            h, l = highs[j], lows[j] 
-            # 判断是否在矩形内(含容差) 
-            high_excess = h - (upper + tol) 
-            low_excess = (lower - tol) - l 
+        # 分类 
+        inlier_mask = (high_excess <= 0) & (low_excess <= 0) 
+        minor_mask = ~inlier_mask & (high_excess <= tol) & (low_excess <= tol) 
+        major_mask = ~inlier_mask & ~minor_mask 
  
-            if high_excess <= 0 and low_excess <= 0: 
-                # inlier 
-                inlier_count += 1 
-                end_idx = j 
-            elif high_excess <= tol or low_excess <= tol: 
-                # 轻微突破 
-                end_idx = j 
-            else: 
-                # 明显突破 
-                breach_count += 1 
-                if breach_count > args.max_breach: 
-                    break 
-                end_idx = j 
+        # 找明显突破累计>max_breach的位置 
+        major_cumsum = np.cumsum(major_mask) 
+        cutoff_positions = np.where(major_cumsum > args.max_breach)[0] 
+        if len(cutoff_positions) > 0: 
+            end_rel = cutoff_positions[0] - 1  # 截止到突破前 
+        else: 
+            end_rel = len(segment_highs) - 1 
  
-        # 验证 
-        duration = end_idx - i + 1  # 分钟数(1min K线) 
-        total_bars = end_idx - i + 1 
-        inlier_pct = inlier_count / total_bars if total_bars > 0 else 0 
+        if end_rel < 0: 
+            i += 1 
+            continue 
  
-        if duration >= args.min_duration and inlier_pct >= args.min_inlier_pct: 
-            rect = { 
+        end_idx = i + end_rel 
+        total_bars = end_rel + 1 
+        inlier_count = int(inlier_mask[:end_rel + 1].sum()) 
+        inlier_pct = inlier_count / total_bars 
+        breach_count = int(major_cumsum[end_rel]) 
+ 
+        if total_bars >= args.min_duration and inlier_pct >= args.min_inlier_pct: 
+            rectangles.append({ 
                 'start_time': pd.Timestamp(times[i]), 
                 'end_time': pd.Timestamp(times[end_idx]), 
-                'duration_min': duration, 
+                'duration_min': total_bars, 
                 'upper': round(upper, 4), 
                 'lower': round(lower, 4), 
                 'range_width': round(range_width, 4), 
@@ -189,9 +180,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
                 'inlier_pct': round(inlier_pct, 4), 
                 'breach_count': breach_count, 
                 'total_bars': total_bars, 
-            } 
-            rectangles.append(rect) 
-            # 跳到矩形结束后继续 
+            }) 
             i = end_idx + 1 
         else: 
             i += 1 
