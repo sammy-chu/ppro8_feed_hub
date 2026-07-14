@@ -231,6 +231,10 @@ def print_regulars(df: pd.DataFrame, top_n: int = 20):
 
 def save_results(df: pd.DataFrame, date: str, output_dir: str = '.'):
     """保存排名表(txt)和全量事件(csv)。"""
+    if df.empty:
+        print(f"\n  No results to save for {date}")
+        return
+        
     # 排名表 txt
     txt_path = os.path.join(output_dir, f"range_arb_v2_{date}.txt")
     ranked = df.sort_values('opportunity_score', ascending=False)

@@ -6,7 +6,7 @@ from .models import AwakenEvent, RangeEvent
 from .volume_profile import calculate_volume_profile
 
 
-HORIZONS = [15, 30, 45, 60]  # 检测窗口分钟数
+HORIZONS = [10, 15, 30, 45, 60]  # 检测窗口分钟数
 
 
 def discover_ranges(
