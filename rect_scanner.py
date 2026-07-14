@@ -28,6 +28,7 @@ parser.add_argument('--min-duration',   type=int, default=10, help='最小持续
 parser.add_argument('--min-inlier-pct', type=float, default=0.80, help='矩形内K线最低比例(默认80%)') 
 parser.add_argument('--max-breach',     type=int, default=2, help='允许最大明显突破数(默认2)') 
 parser.add_argument('--init-window',    type=int, default=5, help='初始窗口大小(默认5根)') 
+parser.add_argument('--min-range',      type=float, default=0.10, help='最小区间宽度(默认0.10)') 
 args = parser.parse_args() 
  
  
@@ -133,7 +134,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
         lower = float(np.median(lows[i:init_end])) 
         range_width = upper - lower 
         mid = (upper + lower) / 2 
-        if mid <= 0: 
+        if mid <= 0 or range_width < args.min_range: 
             i += 1 
             continue 
  
@@ -190,7 +191,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
 def main(): 
     print(f"{'='*60}") 
     print(f"  稳定矩形区间扫描器") 
-    print(f"  参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}") 
+    print(f"  参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}") 
     print(f"{'='*60}") 
  
     symbols = [s.strip().upper() for s in args.symbols.split(',')] if args.symbols else None 
@@ -238,7 +239,7 @@ def main():
     out_file = f"rect_scan_results.txt" 
     with open(out_file, 'w', encoding='utf-8') as f: 
         f.write(f"稳定矩形区间扫描结果\n") 
-        f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}\n\n") 
+        f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n\n") 
         for rank, r in enumerate(all_results[:50], 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
