@@ -2,6 +2,7 @@
 import os 
 import sys 
 import time 
+import json
 import signal 
 import argparse 
 import datetime 
@@ -100,6 +101,10 @@ CREATE TABLE IF NOT EXISTS {table} (
     bid           NUMERIC(20,8) NOT NULL, 
     ask           NUMERIC(20,8) NOT NULL, 
     spread        NUMERIC(20,8) NOT NULL, 
+    l2_best_bid   NUMERIC(20,8),
+    l2_best_ask   NUMERIC(20,8),
+    bid_mmids     JSONB,
+    ask_mmids     JSONB,
     detected_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(), 
     recovered_at  TIMESTAMPTZ, 
     duration_sec  NUMERIC(10,2) 
@@ -135,19 +140,34 @@ def ensure_table(conn):
     try: 
         with conn.cursor() as cur: 
             cur.execute(CREATE_TABLE_SQL.format(table=args.table)) 
+            # 自动添加新列（向后兼容旧表）
+            try:
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS l2_best_bid NUMERIC(20,8)")
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS l2_best_ask NUMERIC(20,8)")
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS bid_mmids JSONB")
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS ask_mmids JSONB")
+            except Exception as alt_e:
+                print(f"[{_ts()}] 添加新列失败(可能已存在): {alt_e}")
         print(f"[{_ts()}] 表已就绪: {args.table}") 
     except Exception as e: 
         print(f"[{_ts()}] 建表失败: {e}") 
 
-def db_insert_crossed(conn, sym: str, bid: float, ask: float, spread: float) -> Optional[int]: 
+def db_insert_crossed(conn, sym: str, bid: float, ask: float, spread: float, 
+                      l2_info: Optional[dict] = None) -> Optional[int]: 
     if conn is None: 
         return None 
+
+    l2_best_bid = l2_info.get('best_bid') if l2_info else None 
+    l2_best_ask = l2_info.get('best_ask') if l2_info else None 
+    bid_mmids_str = json.dumps(l2_info['bid_mmids']) if l2_info and 'bid_mmids' in l2_info else None 
+    ask_mmids_str = json.dumps(l2_info['ask_mmids']) if l2_info and 'ask_mmids' in l2_info else None 
+
     try: 
         with conn.cursor() as cur: 
             cur.execute( 
-                f"INSERT INTO {args.table} (symbol, bid, ask, spread) " 
-                f"VALUES (%s, %s, %s, %s) RETURNING id", 
-                (sym, bid, ask, spread) 
+                f"INSERT INTO {args.table} (symbol, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids, ask_mmids) " 
+                f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id", 
+                (sym, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids_str, ask_mmids_str) 
             ) 
             return cur.fetchone()[0] 
     except Exception as e: 
@@ -243,20 +263,24 @@ def fetch_and_check(r: redis.Redis, symbols: list):
                 spread = bid - ask 
                 # 新出现 crossed 
                 _total_crossed_count += 1
-                db_id = db_insert_crossed(conn, sym, bid, ask, spread)
+                
+                # 先获取 L2 做市商信息 
+                l2_info = get_l2_top_mmid_info(r, sym, pfx=PFX)
+                
+                # 写入 DB（含做市商信息） 
+                db_id = db_insert_crossed(conn, sym, bid, ask, spread, l2_info)
                 _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
                 
                 print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
                       f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}")
                 
-                info = get_l2_top_mmid_info(r, sym, pfx=PFX)
-                if info:
-                    if 'bid_mmids' in info:
-                        bid_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in info['bid_mmids'])
-                        print(f"         L2 BID @{info['best_bid']:.4f}: {bid_makers}")
-                    if 'ask_mmids' in info:
-                        ask_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in info['ask_mmids'])
-                        print(f"         L2 ASK @{info['best_ask']:.4f}: {ask_makers}")
+                if l2_info:
+                    if 'bid_mmids' in l2_info:
+                        bid_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in l2_info['bid_mmids'])
+                        print(f"         L2 BID @{l2_info['best_bid']:.4f}: {bid_makers}")
+                    if 'ask_mmids' in l2_info:
+                        ask_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in l2_info['ask_mmids'])
+                        print(f"         L2 ASK @{l2_info['best_ask']:.4f}: {ask_makers}")
                 else:
                     print(f"         (无L2数据)") 
 
