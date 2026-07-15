@@ -79,7 +79,7 @@ def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, chart_dir: str):
     plot_df = df.copy() 
     plot_df['bar_time'] = pd.to_datetime(plot_df['bar_time']) 
     plot_df = plot_df[plot_df['volume'] > 0] 
-    if plot_df.empty: 
+    if plot_df.empty or len(plot_df) < 3: 
         return False 
 
     plot_df.set_index('bar_time', inplace=True) 
@@ -98,10 +98,11 @@ def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, chart_dir: str):
     vlines_list = [] 
     rect_start = pd.Timestamp(f"{trade_date} {r['start_time']}:00") 
     rect_end = pd.Timestamp(f"{trade_date} {r['end_time']}:00") 
-    if rect_start >= plot_df.index[0]: 
-        vlines_list.append(rect_start) 
-    if rect_end <= plot_df.index[-1]: 
-        vlines_list.append(rect_end) 
+    if len(plot_df) >= 2:  # 至少2根K线才画垂直线 
+        if rect_start >= plot_df.index[0] and rect_start <= plot_df.index[-1]: 
+            vlines_list.append(rect_start) 
+        if rect_end >= plot_df.index[0] and rect_end <= plot_df.index[-1]: 
+            vlines_list.append(rect_end) 
     vlines = dict(vlines=vlines_list, colors=['green', 'orange'], 
                   linewidths=[2, 2], linestyle='-') if vlines_list else {} 
 
