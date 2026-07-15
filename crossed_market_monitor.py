@@ -28,7 +28,6 @@ parser = argparse.ArgumentParser(description='Crossed Market Monitor (bid > ask)
 parser.add_argument('--file',           type=str, required=True, help='股票白名单 txt') 
 parser.add_argument('--interval',       type=float, default=0.2, help='轮询间隔秒(默认0.2)') 
 parser.add_argument('--summary-interval', type=float, default=30.0, help='汇总打印间隔秒') 
-parser.add_argument('--min-volume',     type=float, default=10000, help='最小成交量过滤(默认10000)') 
 parser.add_argument('--table',          type=str, default='market_data.crossed_market_alert') 
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1')) 
 parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_PORT', '6379'))) 
@@ -194,17 +193,12 @@ def fetch_and_check(r: redis.Redis, symbols: list):
         try: 
             bid = float(raw['bid']) if raw.get('bid') else None 
             ask = float(raw['ask']) if raw.get('ask') else None 
-            volume = float(raw.get('volume', raw.get('vol', 0)))
             bid_mm = raw.get('bid_mm', raw.get('bid_id', raw.get('BidId', '')))
             ask_mm = raw.get('ask_mm', raw.get('ask_id', raw.get('AskId', '')))
         except (ValueError, TypeError): 
             continue 
         if bid is None or ask is None: 
             continue 
-
-        # 成交量过滤：只处理成交量大于 min_volume 的股票
-        if volume <= args.min_volume:
-            continue
 
         if bid > ask: 
             currently_crossed.add(sym) 
