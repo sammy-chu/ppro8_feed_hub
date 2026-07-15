@@ -33,6 +33,7 @@ parser.add_argument('--min-active-bars',type=int, default=20, help='矩形内最
 parser.add_argument('--min-touches',    type=int, default=2, help='单边最少独立触碰次数(默认2)')
 parser.add_argument('--min-alternations',type=int, default=2, help='上下交替最少次数(默认2)')
 parser.add_argument('--min-bar-coverage', type=float, default=0.30, help='单根K线平均振幅/区间宽度 最低比例(默认0.30)') 
+parser.add_argument('--max-day-volume', type=int, default=100000, help='全天最大成交量(默认100000,0为不限制)')
 parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
 parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
@@ -361,6 +362,13 @@ def main():
     all_results = [] 
     for sym in df['symbol'].unique(): 
         sym_df = df[df['symbol'] == sym] 
+        
+        # 全天成交量过滤
+        if args.max_day_volume > 0:
+            day_volume = int(sym_df[sym_df['volume'] > 0]['volume'].sum())
+            if day_volume > args.max_day_volume:
+                continue
+                
         rects = detect_rectangles(sym_df, args) 
         for r in rects: 
             r['symbol'] = sym 
@@ -392,7 +400,7 @@ def main():
     with open(out_file, 'w', encoding='utf-8') as f: 
         f.write(f"稳定矩形区间扫描结果\n") 
         f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n") 
-        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  bar_coverage≥{args.min_bar_coverage:.2f}\n\n")
+        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  bar_coverage≥{args.min_bar_coverage:.2f}  max_day_volume≤{args.max_day_volume}\n\n")
         for rank, r in enumerate(all_results, 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
