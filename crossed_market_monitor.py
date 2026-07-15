@@ -1,7 +1,3 @@
-""" 
-Crossed Market Monitor — 实时监测 bid > ask 股票 
-数据来源: Redis ppro8:l1:{symbol} Hash (由 ppro8_feed_hub.py 写入) 
-""" 
 
 import os 
 import sys 
@@ -199,6 +195,8 @@ def fetch_and_check(r: redis.Redis, symbols: list):
             bid = float(raw['bid']) if raw.get('bid') else None 
             ask = float(raw['ask']) if raw.get('ask') else None 
             volume = float(raw.get('volume', raw.get('vol', 0)))
+            bid_mm = raw.get('bid_mm', raw.get('bid_id', raw.get('BidId', '')))
+            ask_mm = raw.get('ask_mm', raw.get('ask_id', raw.get('AskId', '')))
         except (ValueError, TypeError): 
             continue 
         if bid is None or ask is None: 
@@ -216,8 +214,13 @@ def fetch_and_check(r: redis.Redis, symbols: list):
                 _total_crossed_count += 1
                 db_id = db_insert_crossed(conn, sym, bid, ask, spread)
                 _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
+                
+                mm_info = ""
+                if bid_mm or ask_mm:
+                    mm_info = f"  [MM: {bid_mm} > {ask_mm}]"
+                
                 print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
-                      f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}") 
+                      f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}{mm_info}") 
 
     # 检查恢复 
     recovered = [s for s in _crossed_state if s not in currently_crossed] 
