@@ -124,10 +124,15 @@ def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, chart_dir: str):
 
     # 2. 分时图 
     time_path = os.path.join(chart_dir, f"{base_name}_time.png") 
+    
+    close_min = plot_df['Close'].min() 
+    close_max = plot_df['Close'].max() 
+    y1_val = close_min - (close_max - close_min) * 0.1 if close_max > close_min else close_min - 0.01 
+    
     kwargs_t = dict(type='line', volume=True, title=title + ' [分时]', 
                     style='charles', figsize=(20, 6), hlines=hlines, 
                     linecolor='blue', 
-                    fill_between=dict(y1=plot_df['Close'].min(), color='lightblue', alpha=0.3), 
+                    fill_between=dict(y1=y1_val, color='lightblue', alpha=0.3), 
                     savefig=time_path) 
     if vlines: 
         kwargs_t['vlines'] = vlines 
