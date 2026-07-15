@@ -74,11 +74,10 @@ def fetch_kline(conn, symbol: str, trade_date: str,
     return pd.read_sql(sql, conn, params=params) 
 
 
-def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, output_path: str): 
-    """绘制带矩形区间标注的K线图。""" 
+def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, chart_dir: str): 
+    """绘制K线图 + 分时图，各一张。""" 
     plot_df = df.copy() 
     plot_df['bar_time'] = pd.to_datetime(plot_df['bar_time']) 
-    # 只保留有成交的K线用于绘图 
     plot_df = plot_df[plot_df['volume'] > 0] 
     if plot_df.empty: 
         return False 
@@ -90,13 +89,12 @@ def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, output_path: str
     }) 
     plot_df[['Open', 'High', 'Low', 'Close', 'Volume']] = plot_df[['Open', 'High', 'Low', 'Close', 'Volume']].astype(float) 
 
-    # 矩形上下沿水平线 
+    # 公共参数 
     hlines = dict(hlines=[r['lower'], r['upper']], 
                   colors=['blue', 'red'], 
                   linewidths=[1.5, 1.5], 
                   linestyle='--') 
 
-    # 矩形起止垂直线 
     vlines_list = [] 
     rect_start = pd.Timestamp(f"{trade_date} {r['start_time']}:00") 
     rect_end = pd.Timestamp(f"{trade_date} {r['end_time']}:00") 
@@ -104,28 +102,37 @@ def plot_rect_kline(df: pd.DataFrame, r: dict, trade_date: str, output_path: str
         vlines_list.append(rect_start) 
     if rect_end <= plot_df.index[-1]: 
         vlines_list.append(rect_end) 
-
     vlines = dict(vlines=vlines_list, colors=['green', 'orange'], 
                   linewidths=[2, 2], linestyle='-') if vlines_list else {} 
 
     title = (f"#{r['rank']} {r['symbol']} | {trade_date} | " 
              f"{r['start_time']}-{r['end_time']} | " 
-             f"Range=${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})") 
+             f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})") 
 
-    kwargs = dict( 
-        type='candle', 
-        volume=True, 
-        title=title, 
-        style='charles', 
-        figsize=(20, 8), 
-        hlines=hlines, 
-        savefig=output_path, 
-    ) 
+    base_name = f"{r['rank']:03d}_{r['symbol'].replace('.', '_')}_{trade_date}" 
+
+    # 1. K线图 
+    kline_path = os.path.join(chart_dir, f"{base_name}_kline.png") 
+    kwargs_k = dict(type='candle', volume=True, title=title + ' [K线]', 
+                    style='charles', figsize=(20, 8), hlines=hlines, 
+                    savefig=kline_path) 
     if vlines: 
-        kwargs['vlines'] = vlines 
-
-    mpf.plot(plot_df, **kwargs) 
+        kwargs_k['vlines'] = vlines 
+    mpf.plot(plot_df, **kwargs_k) 
     plt.close('all') 
+
+    # 2. 分时图 
+    time_path = os.path.join(chart_dir, f"{base_name}_time.png") 
+    kwargs_t = dict(type='line', volume=True, title=title + ' [分时]', 
+                    style='charles', figsize=(20, 6), hlines=hlines, 
+                    linecolor='blue', 
+                    fill_between=dict(y1=plot_df['Close'].min(), color='lightblue', alpha=0.3), 
+                    savefig=time_path) 
+    if vlines: 
+        kwargs_t['vlines'] = vlines 
+    mpf.plot(plot_df, **kwargs_t) 
+    plt.close('all') 
+
     return True 
 
 
@@ -165,12 +172,10 @@ def main():
 
         # 绘图 
         if not args.no_plot: 
-            chart_path = os.path.join(args.chart_dir, 
-                                      f"{r['rank']:03d}_{sym.replace('.', '_')}_{args.date}.png") 
-            ok = plot_rect_kline(df, r, args.date, chart_path) 
+            ok = plot_rect_kline(df, r, args.date, args.chart_dir) 
             if ok: 
                 success_plot += 1 
-                print(f"CSV+图表 OK") 
+                print(f"CSV + K线 + 分时 OK") 
             else: 
                 print(f"CSV OK, 图表跳过") 
         else: 
