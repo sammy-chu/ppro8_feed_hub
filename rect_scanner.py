@@ -362,7 +362,7 @@ def main():
     # 表格输出 
     print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'Breach':<8}{'Tol'}") 
     print("-" * 110) 
-    for rank, r in enumerate(all_results[:50], 1): 
+    for rank, r in enumerate(all_results, 1): 
         tch_str = f"{r['high_touches']}/{r['low_touches']}/{r['alternations']}"
         print(f"{rank:<4}{r['symbol']:<10}" 
               f"{r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M'):<13} " 
@@ -381,7 +381,7 @@ def main():
         f.write(f"稳定矩形区间扫描结果\n") 
         f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n") 
         f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}\n\n")
-        for rank, r in enumerate(all_results[:50], 1): 
+        for rank, r in enumerate(all_results, 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
                     f"ClkDur={r['clock_duration_minutes']}m  ActDur={r['active_duration_minutes']}m  ActBar={r['active_bar_count']}  "
@@ -389,7 +389,7 @@ def main():
     print(f"\n结果已保存: {out_file}") 
 
     if args.plot:
-        plot_top_rectangles(all_results[:50], df, args.output_dir)
+        plot_top_rectangles(all_results, df, args.output_dir)
 
 if __name__ == '__main__': 
     main() 
