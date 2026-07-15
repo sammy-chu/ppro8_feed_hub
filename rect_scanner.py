@@ -32,6 +32,7 @@ parser.add_argument('--min-range',      type=float, default=0.10, help='最小�
 parser.add_argument('--min-active-bars',type=int, default=20, help='矩形内最少实际成交K线数(默认20)')
 parser.add_argument('--min-touches',    type=int, default=2, help='单边最少独立触碰次数(默认2)')
 parser.add_argument('--min-alternations',type=int, default=2, help='上下交替最少次数(默认2)')
+parser.add_argument('--min-bar-coverage', type=float, default=0.30, help='单根K线平均振幅/区间宽度 最低比例(默认0.30)') 
 parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
 parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
@@ -234,6 +235,15 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
             last_active_ts = pd.Timestamp(times[i + active_indices[-1]])
             active_duration_minutes = int((last_active_ts - first_active_ts).total_seconds() / 60) + 1
 
+            # 单根K线覆盖率筛选 
+            act_ranges = act_highs - act_lows 
+            avg_bar_range = float(np.mean(act_ranges)) 
+            bar_coverage = avg_bar_range / range_width if range_width > 0 else 0 
+            
+            if bar_coverage < args.min_bar_coverage: 
+                i += 1 
+                continue 
+
             rectangles.append({ 
                 'start_time': start_ts, 
                 'end_time': end_ts, 
@@ -250,6 +260,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
                 'high_touches': high_touches,
                 'low_touches': low_touches,
                 'alternations': alternations,
+                'bar_coverage': round(bar_coverage, 3), 
                 'total_bars': total_bars, 
             }) 
             i = end_idx + 1
@@ -360,8 +371,8 @@ def main():
     all_results.sort(key=lambda x: x['duration_min'] * x['inlier_pct'], reverse=True) 
  
     # 表格输出 
-    print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'Breach':<8}{'Tol'}") 
-    print("-" * 110) 
+    print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'BrCov':<7}{'Breach':<8}{'Tol'}") 
+    print("-" * 118) 
     for rank, r in enumerate(all_results, 1): 
         tch_str = f"{r['high_touches']}/{r['low_touches']}/{r['alternations']}"
         print(f"{rank:<4}{r['symbol']:<10}" 
@@ -372,6 +383,7 @@ def main():
               f"{r['active_bar_count']:<8}" 
               f"{r['inlier_pct']:<8.0%}" 
               f"{tch_str:<10}" 
+              f"{r['bar_coverage']:<7.2f}" 
               f"{r['breach_count']:<8}" 
               f"${r['tolerance']:.3f}") 
 
@@ -380,12 +392,12 @@ def main():
     with open(out_file, 'w', encoding='utf-8') as f: 
         f.write(f"稳定矩形区间扫描结果\n") 
         f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n") 
-        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}\n\n")
+        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  bar_coverage≥{args.min_bar_coverage:.2f}\n\n")
         for rank, r in enumerate(all_results, 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
                     f"ClkDur={r['clock_duration_minutes']}m  ActDur={r['active_duration_minutes']}m  ActBar={r['active_bar_count']}  "
-                    f"inlier={r['inlier_pct']:.0%}  Tch(H/L/A)={r['high_touches']}/{r['low_touches']}/{r['alternations']}  breach={r['breach_count']}\n") 
+                    f"inlier={r['inlier_pct']:.0%}  Tch(H/L/A)={r['high_touches']}/{r['low_touches']}/{r['alternations']}  BrCov={r['bar_coverage']:.2f}  breach={r['breach_count']}\n") 
     print(f"\n结果已保存: {out_file}") 
 
     if args.plot:
