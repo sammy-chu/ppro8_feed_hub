@@ -171,6 +171,56 @@ def db_update_recovered(conn, db_id: int, duration: float):
 _crossed_state = {} 
 _total_crossed_count = 0
 
+def get_crossed_mmid_info(r, sym, pfx='ppro8'): 
+    """当 bid > ask 时，找出哪些做市商在 best bid 和 best ask 上挂单""" 
+    bids_raw = r.hgetall(f"{pfx}:l2:{sym}:bids")  # "10.05|NSDQ" -> "100,123" 
+    asks_raw = r.hgetall(f"{pfx}:l2:{sym}:asks") 
+
+    if not bids_raw or not asks_raw: 
+        return None 
+
+    # 解析所有 bid 档位 
+    bids = []  # [(price, mmid, volume), ...] 
+    for field, val in bids_raw.items(): 
+        try:
+            price_str, mmid = field.split('|', 1) 
+            volume = int(val.split(',')[0]) 
+            bids.append((float(price_str), mmid, volume)) 
+        except Exception:
+            continue
+
+    # 解析所有 ask 档位 
+    asks = [] 
+    for field, val in asks_raw.items(): 
+        try:
+            price_str, mmid = field.split('|', 1) 
+            volume = int(val.split(',')[0]) 
+            asks.append((float(price_str), mmid, volume)) 
+        except Exception:
+            continue
+
+    if not bids or not asks: 
+        return None 
+
+    best_bid = max(bids, key=lambda x: x[0])[0] 
+    best_ask = min(asks, key=lambda x: x[0])[0] 
+
+    if best_bid <= best_ask: 
+        return None  # 没有 crossed 
+
+    # 收集 best bid 上的所有做市商 
+    bid_mmids = [(mmid, vol) for p, mmid, vol in bids if p == best_bid] 
+    # 收集 best ask 上的所有做市商 
+    ask_mmids = [(mmid, vol) for p, mmid, vol in asks if p == best_ask] 
+
+    return { 
+        'best_bid': best_bid, 
+        'best_ask': best_ask, 
+        'spread': best_bid - best_ask, 
+        'bid_mmids': bid_mmids,  # [(mmid, volume), ...] 
+        'ask_mmids': ask_mmids, 
+    }
+
 def fetch_and_check(r: redis.Redis, symbols: list): 
     """批量读取 L1，检测 bid > ask，状态变化时打印并写入DB。""" 
     global _total_crossed_count
@@ -209,12 +259,21 @@ def fetch_and_check(r: redis.Redis, symbols: list):
                 db_id = db_insert_crossed(conn, sym, bid, ask, spread)
                 _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
                 
-                mm_info = ""
-                if bid_mm or ask_mm:
-                    mm_info = f"  [MM: {bid_mm} > {ask_mm}]"
-                
-                print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
-                      f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}{mm_info}") 
+                info = get_crossed_mmid_info(r, sym, pfx=PFX)
+                if info:
+                    bid_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in info['bid_mmids'])
+                    ask_makers = ', '.join(f"{mmid}({vol})" for mmid, vol in info['ask_mmids'])
+                    print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
+                          f"bid={info['best_bid']:.4f}  ask={info['best_ask']:.4f}  " 
+                          f"spread={info['spread']:+.4f}")
+                    print(f"         BID方: {bid_makers}")
+                    print(f"         ASK方: {ask_makers}")
+                else:
+                    mm_info = ""
+                    if bid_mm or ask_mm:
+                        mm_info = f"  [MM: {bid_mm} > {ask_mm}]"
+                    print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
+                          f"bid={bid:.4f}  ask={ask:.4f}  spread={spread:+.4f}{mm_info}") 
 
     # 检查恢复 
     recovered = [s for s in _crossed_state if s not in currently_crossed] 
