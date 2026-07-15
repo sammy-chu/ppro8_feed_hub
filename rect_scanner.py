@@ -33,7 +33,7 @@ parser.add_argument('--min-active-bars',type=int, default=20, help='矩形内最
 parser.add_argument('--min-touches',    type=int, default=2, help='单边最少独立触碰次数(默认2)')
 parser.add_argument('--min-alternations',type=int, default=2, help='上下交替最少次数(默认2)')
 parser.add_argument('--min-bar-coverage', type=float, default=0.30, help='单根K线平均振幅/区间宽度 最低比例(默认0.30)') 
-parser.add_argument('--max-day-volume', type=int, default=100000, help='全天最大成交量(默认100000,0为不限制)')
+parser.add_argument('--max-day-volume', type=int, default=0, help='全天最大成交量(默认0为不限制)')
 parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
 parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
