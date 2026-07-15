@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS {table} (
     l2_best_ask   NUMERIC(20,8),
     bid_mmids     JSONB,
     ask_mmids     JSONB,
+    volume        BIGINT,
     detected_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(), 
     recovered_at  TIMESTAMPTZ, 
     duration_sec  NUMERIC(10,2) 
@@ -146,6 +147,7 @@ def ensure_table(conn):
                 cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS l2_best_ask NUMERIC(20,8)")
                 cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS bid_mmids JSONB")
                 cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS ask_mmids JSONB")
+                cur.execute(f"ALTER TABLE {args.table} ADD COLUMN IF NOT EXISTS volume BIGINT")
             except Exception as alt_e:
                 print(f"[{_ts()}] 添加新列失败(可能已存在): {alt_e}")
         print(f"[{_ts()}] 表已就绪: {args.table}") 
@@ -153,7 +155,7 @@ def ensure_table(conn):
         print(f"[{_ts()}] 建表失败: {e}") 
 
 def db_insert_crossed(conn, sym: str, bid: float, ask: float, spread: float, 
-                      l2_info: Optional[dict] = None) -> Optional[int]: 
+                      l2_info: Optional[dict] = None, volume: Optional[int] = None) -> Optional[int]: 
     if conn is None: 
         return None 
 
@@ -165,9 +167,9 @@ def db_insert_crossed(conn, sym: str, bid: float, ask: float, spread: float,
     try: 
         with conn.cursor() as cur: 
             cur.execute( 
-                f"INSERT INTO {args.table} (symbol, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids, ask_mmids) " 
-                f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id", 
-                (sym, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids_str, ask_mmids_str) 
+                f"INSERT INTO {args.table} (symbol, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids, ask_mmids, volume) " 
+                f"VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id", 
+                (sym, bid, ask, spread, l2_best_bid, l2_best_ask, bid_mmids_str, ask_mmids_str, volume) 
             ) 
             return cur.fetchone()[0] 
     except Exception as e: 
@@ -264,11 +266,20 @@ def fetch_and_check(r: redis.Redis, symbols: list):
                 # 新出现 crossed 
                 _total_crossed_count += 1
                 
+                # 从 lv1 读取 volume
+                lv1_raw = r.hgetall(f"{PFX}:lv1:{sym}") 
+                volume = None 
+                if lv1_raw: 
+                    try: 
+                        volume = int(float(lv1_raw.get('volume', 0) or 0)) or None 
+                    except (ValueError, TypeError): 
+                        volume = None
+                
                 # 先获取 L2 做市商信息 
                 l2_info = get_l2_top_mmid_info(r, sym, pfx=PFX)
                 
                 # 写入 DB（含做市商信息） 
-                db_id = db_insert_crossed(conn, sym, bid, ask, spread, l2_info)
+                db_id = db_insert_crossed(conn, sym, bid, ask, spread, l2_info, volume)
                 _crossed_state[sym] = {'since': now, 'bid': bid, 'ask': ask, 'db_id': db_id} 
                 
                 print(f"[{_ts()}] ⚠ CROSSED: {sym:<6}  " 
