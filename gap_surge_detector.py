@@ -321,7 +321,7 @@ class S5_DualFilter:
         self.state = AlertState('S5-双重过滤')
 
     def feed(self, ts, price, size, side, active):
-        # 先把当前 price 加入历史高点 buf 之前，记录 prior_high
+        # 记录 prior_high（当前 tick 入 buf 之前的最高价）
         cutoff_high = ts - datetime.timedelta(minutes=args.s5_lookback)
         while self.high_buf and self.high_buf[0][0] < cutoff_high:
             self.high_buf.popleft()
@@ -359,7 +359,7 @@ class S5_DualFilter:
         self.state.trigger(ts, price,
             f"突破={prior_high:.2f}+{args.s5_margin}={prior_high+args.s5_margin:.2f} "
             f"窗口{args.s5_vol_window}s量={win_vol}(≥{args.s5_min_abs_vol}) "
-            f"{args.s5_multiplier}x") 
+            f"≥{args.s5_multiplier}x") 
 
 
 # ══════════════════════════════════════════════════════════════ 
