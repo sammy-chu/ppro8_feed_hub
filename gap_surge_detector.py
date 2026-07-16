@@ -524,6 +524,8 @@ def print_report(states: dict, tos_df: pd.DataFrame):
     print(f"  S2 成交量爆发: 窗口={args.s2_window}s  倍数={args.s2_multiplier}x  基准={args.s2_baseline_mins}min") 
     print(f"  S3 买方扫单:  窗口={args.s3_window}s  最小移动=${args.s3_min_move}  买/卖≥{args.s3_buy_ratio}x  笔={args.s3_min_trades}") 
     print(f"  S4 VWAP突破:  偏离≥{args.s4_vwap_dev}%  成交量≥{args.s4_vol_multiplier}x  窗口={args.s4_window}s") 
+    print(f"  S5 双重过滤:  突破高点+${args.s5_margin}(回望{args.s5_lookback}min)  " 
+          f"量窗口={args.s5_vol_window}s  ≥{args.s5_multiplier}x且≥{args.s5_min_abs_vol}手  基准={args.s5_baseline_mins}min") 
     print(f"  预热: {args.warmup_mins}min\n") 
     print(SEP) 
 
