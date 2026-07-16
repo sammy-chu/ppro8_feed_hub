@@ -372,6 +372,7 @@ def run_backtest(tos_df: pd.DataFrame) -> dict:
         S2_VolumeSurge(), 
         S3_BuySweep(), 
         S4_VwapBreakout(), 
+        S5_DualFilter(), 
     ] 
 
     first_ts  = tos_df['ts'].iloc[0] 
