@@ -128,19 +128,28 @@ def load_db(
     """
     print(f"  Step 2: Loading data for {len(candidates)} symbols...")
     cur.execute(data_sql, [trade_date, candidates, load_start_ts, load_end_ts])
+    print("  [DEBUG] executed query")
     columns = [desc[0] for desc in cur.description]
     data = cur.fetchall()
+    print("  [DEBUG] fetched all")
     conn.close()
 
+    print("  [DEBUG] creating df")
     df = pd.DataFrame(data, columns=columns)
+    print("  [DEBUG] created df")
     
     if not df.empty:
+        print("  [DEBUG] converting time")
         df['bar_time'] = pd.to_datetime(df['bar_time'])
+        print("  [DEBUG] converted time")
         for col in ['open', 'high', 'low', 'close', 'volume', 'trade_count']:
             if col in df.columns:
+                print(f"  [DEBUG] converting {col}")
                 df[col] = pd.to_numeric(df[col], errors='coerce')
+        print("  [DEBUG] converting volume fillna")
         df['volume'] = df['volume'].fillna(0).astype(int)
         if 'vwap' in df.columns:
+            print("  [DEBUG] converting vwap")
             df['vwap'] = pd.to_numeric(df['vwap'], errors='coerce')
 
     print(f"  Loaded {len(df)} bars, {df['symbol'].nunique() if not df.empty else 0} symbols", flush=True)
