@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stock K-Line · Realtime</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #131722;
+            color: #d1d4dc;
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* ── 顶部工具栏 ── */
+        .toolbar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 6px 14px;
+            background: #1e222d;
+            border-bottom: 1px solid #2a2e39;
+            height: 44px;
+            flex-shrink: 0;
+        }
+        .toolbar .title {
+            font-size: 14px; font-weight: 700; color: #2962ff;
+            margin-right: 8px; white-space: nowrap;
+        }
+        .toolbar label { font-size: 11px; color: #787b86; margin-right: 2px; }
+        .toolbar select, .toolbar input {
+            background: #2a2e39; border: 1px solid #363a45; color: #d1d4dc;
+            padding: 4px 7px; border-radius: 4px; font-size: 12px;
+        }
+        .toolbar select:focus, .toolbar input:focus { outline: none; border-color: #2962ff; }
+
+        /* timeframe 分段按钮 */
+        .tf-group { display: flex; gap: 2px; }
+        .tf-group .tf-btn {
+            background: #2a2e39; border: 1px solid #363a45; color: #b2b5be;
+            padding: 4px 9px; font-size: 12px; cursor: pointer; border-radius: 4px;
+        }
+        .tf-group .tf-btn.active { background: #2962ff; border-color: #2962ff; color: #fff; }
+
+        .toolbar .btn {
+            background: #2962ff; color: #fff; border: none;
+            padding: 5px 12px; border-radius: 4px; font-size: 12px; font-weight: 600; cursor: pointer;
+        }
+        .toolbar .btn:hover { background: #1e53e5; }
+
+        .toolbar .toggle { font-size: 11px; color: #b2b5be; cursor: pointer; user-select: none; }
+        .toolbar .toggle input { margin: 0 3px; vertical-align: middle; }
+
+        .toolbar .spacer { flex: 1; }
+
+        /* 实时连接指示灯 */
+        .live-ind { display: flex; align-items: center; gap: 5px; font-size: 11px; color: #787b86; }
+        .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #787b86; }
+        .live-dot.on  { background: #26a69a; box-shadow: 0 0 6px #26a69a; animation: pulse 1.6s infinite; }
+        .live-dot.off { background: #787b86; }
+        .live-dot.err { background: #ef5350; }
+        @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+
+        .toolbar .status { font-size: 10px; color: #5d606b; min-width: 120px; text-align: right; }
+
+        /* ── OHLCV 信息栏 ── */
+        .info-bar {
+            display: flex; align-items: center; gap: 14px;
+            padding: 4px 14px; background: #171b26;
+            border-bottom: 1px solid #2a2e3955; height: 26px; flex-shrink: 0; font-size: 11px;
+            white-space: nowrap; overflow: hidden;
+        }
+        .info-bar .info-symbol { color: #2962ff; font-weight: 700; font-size: 12px; }
+        .info-bar .info-tf { color: #787b86; }
+        .info-bar .info-time { color: #b2b5be; }
+        .info-bar .lbl { color: #5d606b; margin-left: 4px; }
+        .info-bar .val-up { color: #26a69a; }
+        .info-bar .val-down { color: #ef5350; }
+        .info-bar .val-neutral { color: #d1d4dc; }
+        .info-bar .info-change { font-weight: 600; }
+        .info-bar .info-vol { color: #787b86; }
+        .info-bar .info-vwap { color: #f0b90b; }
+        .info-bar .last-price { margin-left: auto; font-weight: 700; font-size: 13px; }
+
+        /* ── K线图 ── */
+        .chart-wrap { position: relative; width: 100%; flex: 1; min-height: 0; }
+        #chart-container { width: 100%; height: 100%; }
+        .no-data {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            font-size: 15px; color: #5d606b; display: none;
+        }
+
+        /* ── 底部状态栏 ── */
+        .bottom-bar {
+            height: 26px; min-height: 26px; background: #171b26;
+            border-top: 1px solid #2a2e39; padding: 0 14px;
+            display: flex; align-items: center; font-size: 10px; color: #5d606b; gap: 18px; flex-shrink: 0;
+        }
+        .bottom-bar .stat span { color: #b2b5be; font-weight: 600; }
+        .bottom-bar .gaps { overflow-x: auto; white-space: nowrap; }
+        .bottom-bar .gaps .gap-item { margin-right: 12px; }
+        .bottom-bar .gaps .gap-item span { color: #f0b90b; }
+    </style>
+</head>
+<body>
+    <!-- 工具栏 -->
+    <div class="toolbar">
+        <span class="title">Stock K-Line</span>
+        <label>Symbol</label>
+        <input type="text" id="inp-symbol" list="symbol-list" placeholder="AAPL" style="width:110px" autocomplete="off">
+        <datalist id="symbol-list"></datalist>
+
+        <div class="tf-group" id="tf-group">
+            <button class="tf-btn active" data-tf="1m">1m</button>
+            <button class="tf-btn" data-tf="5m">5m</button>
+            <button class="tf-btn" data-tf="15m">15m</button>
+            <button class="tf-btn" data-tf="30m">30m</button>
+            <button class="tf-btn" data-tf="1h">1h</button>
+        </div>
+
+        <label>Bars</label>
+        <input type="number" id="inp-limit" value="500" min="50" max="5000" step="50" style="width:62px">
+
+        <label class="toggle"><input type="checkbox" id="chk-volume" checked>Vol</label>
+        <label class="toggle"><input type="checkbox" id="chk-vwap">VWAP</label>
+        <label class="toggle"><input type="checkbox" id="chk-live" checked>Live</label>
+
+        <button class="btn" id="btn-refresh">Refresh</button>
+
+        <span class="spacer"></span>
+        <div class="live-ind">
+            <span class="live-dot off" id="live-dot"></span>
+            <span id="live-text">offline</span>
+        </div>
+        <span class="status" id="status-text">Ready</span>
+    </div>
+
+    <!-- OHLCV 信息栏 -->
+    <div class="info-bar">
+        <span class="info-symbol" id="info-symbol">-</span>
+        <span class="info-tf" id="info-tf">-</span>
+        <span class="info-time" id="info-time">-</span>
+        <span>
+            <span class="lbl">O</span><span class="val-neutral" id="info-o">-</span>
+            <span class="lbl">H</span><span class="val-neutral" id="info-h">-</span>
+            <span class="lbl">L</span><span class="val-neutral" id="info-l">-</span>
+            <span class="lbl">C</span><span class="val-neutral" id="info-c">-</span>
+        </span>
+        <span class="info-change" id="info-change"></span>
+        <span class="info-vol" id="info-vol"></span>
+        <span class="info-vwap" id="info-vwap"></span>
+        <span class="last-price" id="last-price"></span>
+    </div>
+
+    <!-- K线图 -->
+    <div class="chart-wrap">
+        <div id="chart-container"></div>
+        <div class="no-data" id="no-data">No K-line data</div>
+    </div>
+
+    <!-- 底部状态栏 -->
+    <div class="bottom-bar">
+        <span class="stat">Bars: <span id="stat-bars">-</span></span>
+        <span class="stat">Gaps: <span id="stat-gaps">-</span></span>
+        <span class="stat">Last: <span id="stat-last">-</span></span>
+        <span class="stat">Updated: <span id="stat-updated">-</span></span>
+        <span class="gaps" id="gap-detail"></span>
+    </div>
+
+    <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+    <script src="/public/js/stock-kline.js"></script>
+</body>
+</html>
