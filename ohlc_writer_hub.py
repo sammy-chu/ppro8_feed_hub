@@ -284,8 +284,8 @@ def get_db_conn():
     if _db_conn is not None:
         try:
             if not _db_conn.closed:
-                _db_conn.execute('SELECT 1') if hasattr(_db_conn, 'execute') else None
-                _db_conn.cursor().execute('SELECT 1')
+                with _db_conn.cursor() as cur:
+                    cur.execute('SELECT 1')
                 return _db_conn
         except Exception:
             try: _db_conn.close()
@@ -299,6 +299,10 @@ def get_db_conn():
     try:
         _db_conn = psycopg2.connect(**DB_CONFIG)
         _db_conn.autocommit = False
+        # 每条 SQL 最多等 15s，防止被其他进程的锁卡住整个主循环
+        with _db_conn.cursor() as cur:
+            cur.execute("SET statement_timeout = '15s'")
+        _db_conn.commit()
         print(f"{C.GREY}[{_ts()}] DB 连接成功: {DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['dbname']}{C.RESET}")
         return _db_conn
     except Exception as e:
@@ -350,12 +354,13 @@ def ensure_table(conn):
 
 def truncate_table(conn):
     """每次程序启动时清空 ohlc_snapshot 表，避免残留上次运行/已下线代码的过期行。
+    使用 DELETE FROM 而非 TRUNCATE，避免被其他 SELECT 查询（如 Dashboard）的读锁阻塞导致启动卡死。
     用 --no-truncate-on-start 可关闭此行为。"""
     if not conn:
         return
     try:
         with conn.cursor() as cur:
-            cur.execute(f"TRUNCATE TABLE {args.table}")
+            cur.execute(f"DELETE FROM {args.table}")
         conn.commit()
         print(f"{C.YELLOW}[{_ts()}] 已清空表: {args.table}{C.RESET}")
     except Exception as e:
@@ -604,6 +609,7 @@ def update_daily_summary(conn, results: list[dict]) -> tuple[int, float]:
     t0 = time.monotonic()
     try:
         with conn.cursor() as cur:
+            cur.execute("SET LOCAL statement_timeout = '30s'")   # 给写入单独放宽超时
             cur.execute(UPDATE_DAILY_SUMMARY_SQL, (
                 symbols, open_prices, high_prices, low_prices, close_prices, volumes, trade_dates
             ))
@@ -612,8 +618,11 @@ def update_daily_summary(conn, results: list[dict]) -> tuple[int, float]:
         elapsed = time.monotonic() - t0
         return updated, elapsed
     except Exception as e:
-        conn.rollback()
-        print(f"{C.RED}[{_ts()}] daily_summary 更新失败: {e}{C.RESET}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"{C.GREY}[{_ts()}] daily_summary 更新跳过(锁冲突或超时，下轮重试): {e}{C.RESET}")
         return 0, 0.0
 
 
@@ -706,7 +715,7 @@ def run_once(symbols: list[str], conn, round_num: int):
     if market_open and conn and results:
         db_written, db_elapsed = write_to_db(conn, results)
 
-    # 3. 同步更新 daily_summary open/high/low/total_volume
+    # 3. 同步更新 daily_summary open/high/low/total_volume（每轮与 ohlc_snapshot 同步写入）
     ds_updated, ds_elapsed = 0, 0.0
     if market_open and conn and results:
         ds_updated, ds_elapsed = update_daily_summary(conn, results)

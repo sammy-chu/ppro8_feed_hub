@@ -25,15 +25,14 @@ parser.add_argument('--symbols',        type=str, default=None, help='指定股�
 parser.add_argument('--start-time',     type=str, default='08:00', help='开始时间 HH:MM') 
 parser.add_argument('--end-time',       type=str, default='16:00', help='结束时间 HH:MM') 
 parser.add_argument('--min-duration',   type=int, default=10, help='最小持续分钟数(默认10)') 
-parser.add_argument('--min-inlier-pct', type=float, default=0.80, help='矩形内K线最低比例(默认80%)') 
+parser.add_argument('--min-inlier-pct', type=float, default=0.80, help='矩形内K线最低比例(默认80%%)') 
 parser.add_argument('--max-breach',     type=int, default=2, help='允许最大明显突破数(默认2)') 
 parser.add_argument('--init-window',    type=int, default=5, help='初始窗口大小(默认5根)') 
 parser.add_argument('--min-range',      type=float, default=0.10, help='最小区间宽度(默认0.10)') 
 parser.add_argument('--min-active-bars',type=int, default=20, help='矩形内最少实际成交K线数(默认20)')
 parser.add_argument('--min-touches',    type=int, default=2, help='单边最少独立触碰次数(默认2)')
 parser.add_argument('--min-alternations',type=int, default=2, help='上下交替最少次数(默认2)')
-parser.add_argument('--min-bar-coverage', type=float, default=0.30, help='单根K线平均振幅/区间宽度 最低比例(默认0.30)') 
-parser.add_argument('--max-day-volume', type=int, default=0, help='全天最大成交量(默认0为不限制)')
+parser.add_argument('--max-day-volume', type=int, default=0, help='全天最大成交量(0=不限)')
 parser.add_argument('--plot',           action='store_true', help='是否绘制Top50的K线图')
 parser.add_argument('--output-dir',     type=str, default='./rect_charts/', help='图表输出目录')
 args = parser.parse_args() 
@@ -120,6 +119,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
     sym_df = sym_df.sort_values('bar_time').reset_index(drop=True) 
     highs = sym_df['high'].values.astype(np.float64) 
     lows = sym_df['low'].values.astype(np.float64) 
+    closes = sym_df['close'].values.astype(np.float64)
     volumes = sym_df['volume'].values.astype(np.float64)
     times = sym_df['bar_time'].values 
     n = len(sym_df) 
@@ -229,6 +229,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
             # 计算持续时间
             start_ts = pd.Timestamp(times[i])
             end_ts = pd.Timestamp(times[end_idx])
+            
             clock_duration_minutes = int((end_ts - start_ts).total_seconds() / 60) + 1
             
             active_indices = np.where(active_mask)[0]
@@ -236,14 +237,17 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
             last_active_ts = pd.Timestamp(times[i + active_indices[-1]])
             active_duration_minutes = int((last_active_ts - first_active_ts).total_seconds() / 60) + 1
 
+            act_closes = closes[i:end_idx+1][active_mask]
+            at_upper = (act_closes >= upper - touch_band).sum()
+            at_lower = (act_closes <= lower + touch_band).sum()
+            close_at_edge_pct = (at_upper + at_lower) / len(act_closes) if len(act_closes) > 0 else 0
+
             # 单根K线覆盖率筛选 
             act_ranges = act_highs - act_lows 
             avg_bar_range = float(np.mean(act_ranges)) 
             bar_coverage = avg_bar_range / range_width if range_width > 0 else 0 
-            
-            if bar_coverage < args.min_bar_coverage: 
-                i += 1 
-                continue 
+
+            total_volume = int(np.sum(cand_vols[active_mask]))
 
             rectangles.append({ 
                 'start_time': start_ts, 
@@ -252,6 +256,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
                 'clock_duration_minutes': clock_duration_minutes,
                 'active_bar_count': active_bar_count,
                 'active_duration_minutes': active_duration_minutes,
+                'total_volume': total_volume,
                 'upper': round(upper, 4), 
                 'lower': round(lower, 4), 
                 'range_width': round(range_width, 4), 
@@ -262,6 +267,7 @@ def detect_rectangles(sym_df: pd.DataFrame, args) -> list:
                 'low_touches': low_touches,
                 'alternations': alternations,
                 'bar_coverage': round(bar_coverage, 3), 
+                'close_at_edge_pct': round(close_at_edge_pct, 3),
                 'total_bars': total_bars, 
             }) 
             i = end_idx + 1
@@ -339,6 +345,7 @@ def main():
     print(f"{'='*60}") 
     print(f"  稳定矩形区间扫描器") 
     print(f"  参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}") 
+    print(f"        active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  max_day_volume≤{args.max_day_volume}")
     print(f"{'='*60}") 
  
     symbols = [s.strip().upper() for s in args.symbols.split(',')] if args.symbols else None 
@@ -364,14 +371,21 @@ def main():
         sym_df = df[df['symbol'] == sym] 
         
         # 全天成交量过滤
-        if args.max_day_volume > 0:
-            day_volume = int(sym_df[sym_df['volume'] > 0]['volume'].sum())
-            if day_volume > args.max_day_volume:
-                continue
+        day_active_mask = sym_df['volume'] > 0
+        day_volume = int(sym_df[day_active_mask]['volume'].sum())
+        day_active_bars = int(day_active_mask.sum())
+        
+        if args.max_day_volume > 0 and day_volume > args.max_day_volume:
+            continue
                 
         rects = detect_rectangles(sym_df, args) 
         for r in rects: 
+            rect_vol_density = r['total_volume'] / r['active_bar_count'] if r['active_bar_count'] > 0 else 0
+            day_vol_density = day_volume / day_active_bars if day_active_bars > 0 else 0
+            vol_surge = rect_vol_density / day_vol_density if day_vol_density > 0 else 0
+            
             r['symbol'] = sym 
+            r['vol_surge'] = round(vol_surge, 2)
             all_results.append(r) 
  
     print(f"\n检测到 {len(all_results)} 个矩形区间:") 
@@ -379,8 +393,8 @@ def main():
     all_results.sort(key=lambda x: x['duration_min'] * x['inlier_pct'], reverse=True) 
  
     # 表格输出 
-    print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'BrCov':<7}{'Breach':<8}{'Tol'}") 
-    print("-" * 118) 
+    print(f"\n{'#':<4}{'Symbol':<10}{'Time':<14}{'Range($)':<20}{'ClkDur':<8}{'ActDur':<8}{'ActBar':<8}{'Inlier%':<8}{'TchH/L/A':<10}{'BrCov':<7}{'Edge%':<7}{'VolSrg':<8}{'Breach':<8}{'Tol'}") 
+    print("-" * 130) 
     for rank, r in enumerate(all_results, 1): 
         tch_str = f"{r['high_touches']}/{r['low_touches']}/{r['alternations']}"
         print(f"{rank:<4}{r['symbol']:<10}" 
@@ -392,6 +406,8 @@ def main():
               f"{r['inlier_pct']:<8.0%}" 
               f"{tch_str:<10}" 
               f"{r['bar_coverage']:<7.2f}" 
+              f"{r['close_at_edge_pct']:<7.0%}" 
+              f"{r['vol_surge']:<8.2f}" 
               f"{r['breach_count']:<8}" 
               f"${r['tolerance']:.3f}") 
 
@@ -400,12 +416,13 @@ def main():
     with open(out_file, 'w', encoding='utf-8') as f: 
         f.write(f"稳定矩形区间扫描结果\n") 
         f.write(f"参数: duration≥{args.min_duration}min  inlier≥{args.min_inlier_pct:.0%}  max_breach={args.max_breach}  min_range≥${args.min_range:.2f}\n") 
-        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  bar_coverage≥{args.min_bar_coverage:.2f}  max_day_volume≤{args.max_day_volume}\n\n")
+        f.write(f"      active_bars≥{args.min_active_bars}  touches≥{args.min_touches}  alternations≥{args.min_alternations}  max_day_volume≤{args.max_day_volume}\n\n")
         for rank, r in enumerate(all_results, 1): 
             f.write(f"{rank}. {r['symbol']}  {r['start_time'].strftime('%H:%M')}-{r['end_time'].strftime('%H:%M')}  " 
                     f"${r['lower']:.2f}-${r['upper']:.2f}(${r['range_width']:.2f})  " 
                     f"ClkDur={r['clock_duration_minutes']}m  ActDur={r['active_duration_minutes']}m  ActBar={r['active_bar_count']}  "
-                    f"inlier={r['inlier_pct']:.0%}  Tch(H/L/A)={r['high_touches']}/{r['low_touches']}/{r['alternations']}  BrCov={r['bar_coverage']:.2f}  breach={r['breach_count']}\n") 
+                    f"inlier={r['inlier_pct']:.0%}  Tch(H/L/A)={r['high_touches']}/{r['low_touches']}/{r['alternations']}  BrCov={r['bar_coverage']:.2f}  "
+                    f"Edge%={r['close_at_edge_pct']:.0%}  VolSrg={r['vol_surge']:.2f}  breach={r['breach_count']}\n") 
     print(f"\n结果已保存: {out_file}") 
 
     if args.plot:
