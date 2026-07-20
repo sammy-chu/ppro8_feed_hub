@@ -315,17 +315,30 @@ CREATE TABLE IF NOT EXISTS {iceberg_table} (
 );
 """
 
+CREATE_CROSS_ICEBERG_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS {cross_iceberg_table} (
+    symbol_group        TEXT         NOT NULL,
+    trade_size          INTEGER      NOT NULL,
+    match_count         INTEGER      NOT NULL,
+    matched_times       TEXT[]       NOT NULL,
+    detected_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (symbol_group, trade_size)
+);
+"""
+
 def ensure_table(conn):
     try:
         with conn.cursor() as cur:
             cur.execute(CREATE_TABLE_SQL.format(table=args.table))
             cur.execute(CREATE_ICEBERG_TABLE_SQL.format(iceberg_table=args.iceberg_table))
+            cur.execute(CREATE_CROSS_ICEBERG_TABLE_SQL.format(cross_iceberg_table=args.cross_iceberg_table))
             
             # 由于之前版本在 active_trading_symbols 中添加了 iceberg 字段，
             # 我们可以保留它们不报错，或者什么都不做（如果它们存在也不会影响新逻辑）
             # 新逻辑不再写入这些字段，因此恢复到了原始功能。
         conn.commit()
-        print(f"[{_ts()}] 表已就绪: {args.table} 和 {args.iceberg_table}")
+        print(f"[{_ts()}] 表已就绪: {args.table}、{args.iceberg_table} 和 {args.cross_iceberg_table}")
     except Exception as e:
         print(f"[{_ts()}] 建表失败: {e}")
         conn.rollback()
@@ -335,8 +348,9 @@ def clear_table(conn):
         with conn.cursor() as cur:
             cur.execute(f"TRUNCATE TABLE {args.table};")
             cur.execute(f"TRUNCATE TABLE {args.iceberg_table};")
+            cur.execute(f"TRUNCATE TABLE {args.cross_iceberg_table};")
         conn.commit()
-        print(f"[{_ts()}] 启动初始化: 已清空表 {args.table} 和 {args.iceberg_table}")
+        print(f"[{_ts()}] 启动初始化: 已清空表 {args.table}、{args.iceberg_table} 和 {args.cross_iceberg_table}")
     except Exception as e:
         print(f"[{_ts()}] 清空表失败: {e}")
         conn.rollback()
@@ -517,8 +531,10 @@ def main():
     print(f"  DB:    {DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['dbname']}")
     print(f"  表1(活跃): {args.table}")
     print(f"  表2(冰山): {args.iceberg_table}")
+    print(f"  表3(跨股): {args.cross_iceberg_table}")
     print(f"  规则1(活跃): 过去{args.window_secs:.0f}秒内成交次数 > {args.min_count} 次")
     print(f"  规则2(冰山): 过去{args.iceberg_window:.0f}秒内同一股数连击 > {args.iceberg_count} 次 (置顶3分钟)")
+    print(f"  规则3(跨股): 过去{args.window_secs:.0f}秒内 ≥2只股票在 ≥{args.cross_min_seconds}个不同秒以相同股数成交")
     print(f"  检测间隔: {args.interval}s")
     print("=" * 60)
 
