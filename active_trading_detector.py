@@ -244,6 +244,52 @@ def _prune_and_count(now: float) -> dict:
                 }
     return results
 
+def _detect_cross_iceberg() -> list:
+    """
+    检测过去60秒内，不同股票在 ≥cross_min_seconds 个不同秒以相同股数成交的组合。
+    
+    返回: [{'symbols': sorted_list, 'size': int, 'matched_seconds': sorted_list_of_seconds}]
+    """
+    from collections import defaultdict
+    
+    # 1. 构建索引: (second_int, size) -> set(symbols)
+    sec_size_to_symbols = defaultdict(set)
+    
+    with _trade_times_lock:
+        for sym, records in _trade_times.items():
+            for ts, size in records:
+                sec_int = int(ts)
+                sec_size_to_symbols[(sec_int, size)].add(sym)
+    
+    # 2. 按 size 分组: size -> {symbol -> set(seconds)}
+    size_to_sym_secs = defaultdict(lambda: defaultdict(set))
+    
+    for (sec_int, size), symbols in sec_size_to_symbols.items():
+        if len(symbols) >= 2:  # 该秒该股数至少2只股票
+            for sym in symbols:
+                size_to_sym_secs[size][sym].add(sec_int)
+    
+    # 3. 对每个 size，找出 ≥2只股票共享 ≥cross_min_seconds 个相同秒的组合
+    results = []
+    
+    for size, sym_secs in size_to_sym_secs.items():
+        syms = list(sym_secs.keys())
+        if len(syms) < 2:
+            continue
+        
+        # 两两比较找交集（白名单股票数有限，O(n^2) 可接受）
+        for i in range(len(syms)):
+            for j in range(i + 1, len(syms)):
+                common_secs = sym_secs[syms[i]] & sym_secs[syms[j]]
+                if len(common_secs) >= args.cross_min_seconds:
+                    results.append({
+                        'symbols': sorted([syms[i], syms[j]]),
+                        'size': size,
+                        'matched_seconds': sorted(common_secs),
+                    })
+    
+    return results
+
 def _tos_poll_loop(symbols: list):
     """后台线程：定时批量读取全部白名单股票的新增TOS成交。"""
     r = get_redis()
