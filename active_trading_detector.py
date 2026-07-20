@@ -532,6 +532,60 @@ def sync_iceberg_symbols(conn, iceberg_stats: dict) -> tuple:
     _prev_iceberg = final_iceberg_set
     return len(newly_iceberg), len(still_iceberg), len(no_longer_iceberg)
 
+# -- 跨股票同秒同股数同步 --
+UPSERT_CROSS_ICEBERG_SQL = """
+INSERT INTO {table} (symbol_group, trade_size, match_count, matched_times, detected_at, updated_at)
+VALUES %s
+ON CONFLICT (symbol_group, trade_size) DO UPDATE SET
+    match_count   = EXCLUDED.match_count,
+    matched_times = EXCLUDED.matched_times,
+    updated_at    = EXCLUDED.updated_at
+"""
+
+DELETE_STALE_CROSS_ICEBERG_SQL = """
+DELETE FROM {table} WHERE updated_at < %s
+"""
+
+def sync_cross_iceberg(conn, cross_results: list) -> int:
+    """写入跨股票检测结果，返回写入条数。清理超过60秒未更新的旧记录。"""
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    
+    try:
+        with conn.cursor() as cur:
+            if cross_results:
+                values = []
+                for r in cross_results:
+                    symbol_group = ','.join(r['symbols'])
+                    times_str = [datetime.datetime.fromtimestamp(s).strftime('%H:%M:%S')
+                                 for s in r['matched_seconds']]
+                    values.append((
+                        symbol_group,
+                        r['size'],
+                        len(r['matched_seconds']),
+                        times_str,
+                        now_dt,
+                        now_dt,
+                    ))
+                psycopg2.extras.execute_values(
+                    cur,
+                    UPSERT_CROSS_ICEBERG_SQL.format(table=args.cross_iceberg_table),
+                    values, page_size=500,
+                )
+            
+            # 清理60秒前未更新的记录（已不在窗口内）
+            stale_cutoff = now_dt - datetime.timedelta(seconds=args.window_secs)
+            cur.execute(
+                DELETE_STALE_CROSS_ICEBERG_SQL.format(table=args.cross_iceberg_table),
+                (stale_cutoff,)
+            )
+        conn.commit()
+        return len(cross_results)
+    except Exception as e:
+        print(f"[{_ts()}] 跨股票检测同步失败: {e}")
+        try: conn.rollback()
+        except Exception: pass
+        return 0
+
 # ══════════════════════════════════════════════
 # 7. 主循环
 # ══════════════════════════════════════════════
@@ -556,9 +610,14 @@ def run_once(conn, round_num: int):
     n_new = n_upd = n_del = 0
     i_new = i_upd = i_del = 0
     
+    # 3. 跨股票同秒同股数检测
+    cross_results = _detect_cross_iceberg()
+    cross_count = 0
+
     if conn is not None:
         n_new, n_upd, n_del = sync_active_symbols(conn, active_stats)
         i_new, i_upd, i_del = sync_iceberg_symbols(conn, iceberg_stats)
+        cross_count = sync_cross_iceberg(conn, cross_results)
 
     elapsed = time.monotonic() - t0
     
@@ -567,8 +626,16 @@ def run_once(conn, round_num: int):
                     for s, res in iceberg_stats.items()]
     iceberg_str = f" [触发连击: {', '.join(iceberg_msgs)}]" if iceberg_msgs else ""
     
+    # 控制台打印跨股票信息
+    cross_str = ""
+    if cross_results:
+        cross_msgs = [f"{','.join(r['symbols'])}({r['size']}x{len(r['matched_seconds'])}s)"
+                      for r in cross_results[:5]]  # 最多显示5条
+        cross_str = f" [跨股: {'; '.join(cross_msgs)}]"
+    
     print(f"[{_ts()}] 第{round_num}轮 | 活跃 {len(active_stats):3d} (新{n_new:2d} 删{n_del:2d}) | "
-          f"冰山保鲜 {len(_iceberg_memory):3d} (新{i_new:2d} 删{i_del:2d}) | 耗时 {elapsed:.3f}s{iceberg_str}")
+          f"冰山保鲜 {len(_iceberg_memory):3d} (新{i_new:2d} 删{i_del:2d}) | "
+          f"跨股 {cross_count:2d} | 耗时 {elapsed:.3f}s{iceberg_str}{cross_str}")
 
 def main():
     print("=" * 60)
