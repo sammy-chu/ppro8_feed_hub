@@ -57,6 +57,11 @@ parser.add_argument('--table',       type=str, default='market_data.active_tradi
                     help='活跃股票目标表名(含schema)')
 parser.add_argument('--iceberg-table', type=str, default='market_data.iceberg_symbols',
                     help='冰山连击股票目标表名(含schema)')
+parser.add_argument('--cross-iceberg-table', type=str, 
+                    default='market_data.cross_iceberg_symbols', 
+                    help='跨股票同秒同股数检测目标表名')
+parser.add_argument('--cross-min-seconds', type=int, default=2, 
+                    help='跨股票匹配最少不同秒数(默认2)')
 
 # Redis 连接(读取 ppro8_feed_hub.py 写入的行情快照)
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1'))
