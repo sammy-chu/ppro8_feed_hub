@@ -1,6 +1,7 @@
 """
-L2 实时大单监控 (Redis 消费版) → 写入 l2_alert_history
+L2 实时大单监控 (Redis 消费版) → 写入 l2_alert_history_<market>
 =============================================
+本程序自动建齐三张表、每市场独立。
 不再直接向 PPro8 发送 Register/SetOutput/Deregister，也不再绑定 UDP 端口监听
 L2/L1 —— 这些只有 ppro8_feed_hub.py 一个进程会做(原因见该文件的说明:
 PPro8 的订阅命令只用 symbol+feedtype 定位，没有客户端标识字段，多进程并发
