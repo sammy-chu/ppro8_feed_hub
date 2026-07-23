@@ -93,7 +93,8 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════
 
 parser = argparse.ArgumentParser(description='PPro8 Feed Hub(唯一订阅进程,数据写入Redis)')
-parser.add_argument('--file',          type=str,   required=True, help='股票白名单 txt 文件')
+parser.add_argument('--file',          type=str,   action='append', required=True,
+                    help='股票白名单 txt 文件，可多次传入，例如 --file BL.txt --file TR.txt')
 parser.add_argument('--host',          type=str,   default='127.0.0.1', help='PPro8 host')
 parser.add_argument('--port',          type=int,   default=8080,   help='PPro8 HTTP port')
 parser.add_argument('--udp-port',      type=int,   default=7000,   help='UDP 基础端口(TOS用,L2/L1用+100)')
@@ -181,8 +182,8 @@ def cleanup_redis_data():
 # 4. 白名单加载
 # ══════════════════════════════════════════════════════════════════
 
-def load_symbols() -> list:
-    path = args.file
+def _load_one_file(path: str) -> list:
+    """读取单个白名单文件，返回股票列表。"""
     if not os.path.exists(path):
         logger.error("白名单文件不存在: %s", path)
         sys.exit(1)
@@ -200,6 +201,18 @@ def load_symbols() -> list:
             continue
     logger.error("无法识别白名单文件编码: %s", path)
     sys.exit(1)
+
+
+def load_symbols() -> list:
+    """加载所有白名单文件，合并去重（保留首次出现顺序）。"""
+    all_syms: list = []
+    for path in args.file:
+        all_syms.extend(_load_one_file(path))
+    merged = list(dict.fromkeys(all_syms))   # 保序去重
+    if len(args.file) > 1:
+        logger.info("合并后共 %d 只（去重前 %d 只，重复 %d 只）",
+                    len(merged), len(all_syms), len(all_syms) - len(merged))
+    return merged
 
 # ══════════════════════════════════════════════════════════════════
 # 5. PPro8 客户端
