@@ -56,7 +56,7 @@ active_trading_detector.py 一样的模式：纯读 Redis，不碰 PPro8。
     重启会重新消费当前 Stream 里还留着的部分。
 
 用法:
-    python tos_trades_writer.py --file BL.txt
+    tos_trades_bl 表
     python tos_trades_writer.py --file BL.txt --interval 1
 
 依赖:
@@ -321,8 +321,9 @@ def get_db_conn():
 
 def _copy_escape(val: str) -> str:
     """COPY text 格式的字段内转义：反斜杠/Tab/换行需要转义，否则会被
-    误解析成列分隔符或行结束符，把这一行数据错位到别的列里。"""
-    return val.replace('\\', '\\\\').replace('\t', '\\t').replace('\n', '\\n').replace('\r', '\\r')
+    误解析成列分隔符或行结束符，把这一行数据错位到别的列里。
+    另外 PostgreSQL 的 TEXT 字段不支持 0x00 (空字符)，需要剔除。"""
+    return val.replace('\x00', '').replace('\\', '\\\\').replace('\t', '\\t').replace('\n', '\\n').replace('\r', '\\r')
 
 def _split_table(table: str):
     """'market_data.tos_trades' -> ('market_data', 'tos_trades')；不带schema则用public。"""

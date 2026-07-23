@@ -15,8 +15,8 @@
 默认自动发现 hub 订阅的全部股票，也可用 --file / --symbol 指定白名单。
 启动时自动跳到 TOS Stream 末尾，只打印启动之后的新成交。
 
-用法:
-    python slip_trade_printer.py --watch 1
+用法:python slip_trade_printer.py --watch 1
+    
     python slip_trade_printer.py --file BL.txt --watch 2
     python slip_trade_printer.py --symbol PKX.BL --watch 1
     python slip_trade_printer.py --symbol AAPL.BL --no-color > trades.txt
@@ -321,8 +321,8 @@ CREATE TABLE IF NOT EXISTS {schema}.{table} (
     slip_abs        NUMERIC(14,6) NOT NULL,
     slip_bps        NUMERIC(12,4) NOT NULL,
     direction       VARCHAR(10)   NOT NULL,   -- below_bid / above_ask
-    side            VARCHAR(4),
-    condition       VARCHAR(20),
+    side            VARCHAR(10),
+    condition       VARCHAR(50),
     tick            VARCHAR(10),
     mmid            VARCHAR(20),
     trade_ts        TIMESTAMPTZ   NOT NULL,
@@ -338,6 +338,8 @@ CREATE INDEX IF NOT EXISTS idx_sliptrades_direction
 
 -- 修复 direction 列长度（VARCHAR(6) → VARCHAR(10)）
 ALTER TABLE {schema}.{table} ALTER COLUMN direction TYPE VARCHAR(10);
+ALTER TABLE {schema}.{table} ALTER COLUMN side TYPE VARCHAR(10);
+ALTER TABLE {schema}.{table} ALTER COLUMN condition TYPE VARCHAR(50);
 """
 
 INSERT_SQL = """
@@ -393,6 +395,22 @@ def ensure_table():
         print(f"[DB] 表已就绪: {schema}.{table}")
     except Exception as e:
         print(f"[DB] 建表失败: {e}")
+        conn.rollback()
+
+
+def clear_table():
+    """启动时清空数据表中的历史记录"""
+    conn = get_db_conn()
+    if conn is None:
+        return
+    schema, table = _split_table(args.table)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE TABLE {schema}.{table} RESTART IDENTITY;")
+        conn.commit()
+        print(f"[DB] 已清空历史记录: {schema}.{table}")
+    except Exception as e:
+        print(f"[DB] 清空历史记录失败: {e}")
         conn.rollback()
 
 
@@ -669,7 +687,9 @@ def main():
     print(f"程序启动于 {start_str}，只打印此后的成交")
     print(f"模式: {_symbols_mode}，{len(symbols)} 只股票")
 
+    # 建表
     ensure_table()
+    # clear_table() # 修复：不要每次启动都清空历史数据
 
     def get_symbols() -> List[str]:
         with _symbols_lock:

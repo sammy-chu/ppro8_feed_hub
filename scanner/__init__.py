@@ -1,0 +1,2 @@
+"""Tick Momentum Scanner package."""
+

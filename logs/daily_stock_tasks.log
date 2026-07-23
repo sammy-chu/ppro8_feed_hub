@@ -1,0 +1,1057 @@
+[2026-07-06 07:41:17] Running us_daily_topN.py
+[2026-07-06 07:41:58] 北京时间：2026-07-06 07:41:18
+美东时间：2026-07-05 19:41:18
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+[2026-07-06 07:41:58] Traceback (most recent call last):
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connection.py", line 198, in _new_conn
+    sock = connection.create_connection(
+        (self._dns_host, self.port),
+    ...<2 lines>...
+        socket_options=self.socket_options,
+    )
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\util\connection.py", line 85, in create_connection
+    raise err
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\util\connection.py", line 73, in create_connection
+    sock.connect(sa)
+    ~~~~~~~~~~~~^^^^
+TimeoutError: timed out
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connectionpool.py", line 787, in urlopen
+    response = self._make_request(
+        conn,
+    ...<10 lines>...
+        **response_kw,
+    )
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connectionpool.py", line 488, in _make_request
+    raise new_e
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connectionpool.py", line 464, in _make_request
+    self._validate_conn(conn)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connectionpool.py", line 1093, in _validate_conn
+    conn.connect()
+    ~~~~~~~~~~~~^^
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connection.py", line 753, in connect
+    self.sock = sock = self._new_conn()
+                       ~~~~~~~~~~~~~~^^
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connection.py", line 207, in _new_conn
+    raise ConnectTimeoutError(
+    ...<2 lines>...
+    ) from e
+urllib3.exceptions.ConnectTimeoutError: (<urllib3.connection.HTTPSConnection object at 0x0000024003204AD0>, 'Connection to scanner.tradingview.com timed out. (connect timeout=20)')
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\adapters.py", line 486, in send
+    resp = conn.urlopen(
+        method=request.method,
+    ...<9 lines>...
+        chunked=chunked,
+    )
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\connectionpool.py", line 841, in urlopen
+    retries = retries.increment(
+        method, url, error=new_e, _pool=self, _stacktrace=sys.exc_info()[2]
+    )
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\urllib3\util\retry.py", line 519, in increment
+    raise MaxRetryError(_pool, url, reason) from reason  # type: ignore[arg-type]
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+urllib3.exceptions.MaxRetryError: HTTPSConnectionPool(host='scanner.tradingview.com', port=443): Max retries exceeded with url: /america/scan (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x0000024003204AD0>, 'Connection to scanner.tradingview.com timed out. (connect timeout=20)'))
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\Users\sami\Desktop\Codex\数据收集\us_daily_topN.py", line 118, in <module>
+    gainers = postprocess(fetch_top("gainers", 200))
+                          ~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "C:\Users\sami\Desktop\Codex\数据收集\us_daily_topN.py", line 77, in fetch_top
+    total, df = query.get_scanner_data()
+                ~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\tradingview_screener\query.py", line 621, in get_scanner_data
+    json_obj = self.get_scanner_data_raw(**kwargs)
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\tradingview_screener\query.py", line 594, in get_scanner_data_raw
+    r = requests.post(self.url, json=self.query, **kwargs)
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\api.py", line 115, in post
+    return request("post", url, data=data, json=json, **kwargs)
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\api.py", line 59, in request
+    return session.request(method=method, url=url, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\sessions.py", line 589, in request
+    resp = self.send(prep, **send_kwargs)
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\sessions.py", line 703, in send
+    r = adapter.send(request, **kwargs)
+  File "C:\Users\sami\AppData\Local\Programs\Python\Python313\Lib\site-packages\requests\adapters.py", line 507, in send
+    raise ConnectTimeout(e, request=request)
+requests.exceptions.ConnectTimeout: HTTPSConnectionPool(host='scanner.tradingview.com', port=443): Max retries exceeded with url: /america/scan (Caused by ConnectTimeoutError(<urllib3.connection.HTTPSConnection object at 0x0000024003204AD0>, 'Connection to scanner.tradingview.com timed out. (connect timeout=20)'))
+[2026-07-06 07:41:58] WARNING: us_daily_topN.py exited with 1; continuing with any CSV files already generated.
+[2026-07-06 07:41:58] Running tradingview_afterhours.py
+[2026-07-06 07:42:01] 北京时间：2026-07-06 07:41:59
+美东时间：2026-07-05 19:41:59
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                             公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量          市值
+  1 FXHO                   UTime Limited  7.20 12.8000 77.777778  440589   1421192.0
+  2 CLRO                  ClearOne, Inc.  6.48  7.8000 20.370370 5162639  17336671.0
+  3 JLHL          Julong Holding Limited  7.33  8.5000 15.961801    9882 157218473.0
+  4 INTJ       Intelligent Group Limited  3.56  4.0500 13.764045    6163   5473493.0
+  5 SHMD               SCHMID Group N.V.  5.56  6.2555 12.508993    7928 385632861.0
+  6  UUU Universal Safety Products, Inc.  3.87  4.3200 11.627907    1430  11719764.0
+  7 GPRK                     Geopark Ltd  9.07  9.9200  9.371555   33651 586636442.0
+  8 OFIX           Orthofix Medical Inc.  9.94 10.7400  8.048290  131714 401791221.0
+  9  WBX                    Wallbox N.V.  4.16  4.4600  7.211538   16044  74722346.0
+ 10 FISN              Deep Fission, Inc. 10.29 11.0000  6.899903    8322 620829759.9
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                             公司名    收盘价      盘后价     盘后涨跌幅%  盘后成交量           市值
+  1  DSY Big Tree Cloud Holdings Limited   4.47   3.9000 -12.751678 217248 3.688587e+07
+  2 CPIX Cumberland Pharmaceuticals Inc.   6.37   5.8019  -8.918367   2263 9.544239e+07
+  3 DCOY         Decoy Therapeutics Inc.   7.31   6.7200  -8.071135   5817 3.888686e+06
+  4 AHCO               AdaptHealth Corp.  10.76  10.0000  -7.063197 141543 1.463943e+09
+  5 CATO          Cato Corporation (The)   3.35   3.1500  -5.970149   3717 6.686217e+07
+  6 FHTX       Foghorn Therapeutics Inc.   5.30   4.9864  -5.916981  20092 3.111838e+08
+  7 OPTH             Optimi Health Corp.   4.88   4.6000  -5.737705   5343 2.745439e+07
+  8 FABC                 Fabric.AI, Inc.   3.35   3.1600  -5.671642   9936 1.626786e+07
+  9  FSS      Federal Signal Corporation 131.09 123.7500  -5.599207 176352 7.996786e+09
+ 10 LCUT           Lifetime Brands, Inc.   8.56   8.0910  -5.478972  17584 1.956389e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-05.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-05.csv
+[2026-07-06 07:42:01] Read 200 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_afterhours_tv\afterhours_gainers_2026-07-05.csv
+[2026-07-06 07:42:01] Read 200 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_afterhours_tv\afterhours_losers_2026-07-05.csv
+[2026-07-06 07:42:01] Collected 400 unique symbols from today's outputs.
+[2026-07-06 07:42:01] Appended 400 new symbols to C:\Users\sami\Desktop\Codex\数据收集\csv_pool\blue.csv
+[2026-07-06 07:42:08] Running us_daily_topN.py
+[2026-07-06 07:42:10] 北京时间：2026-07-06 07:42:08
+美东时间：2026-07-05 19:42:08
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3299，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3299，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                             公司名     收盘价      日涨跌幅%   日涨跌额      成交量           市值
+  1  CLRO                  ClearOne, Inc.  6.4800 101.242236 3.2600 88526959 1.733667e+07
+  2   DSY Big Tree Cloud Holdings Limited  4.4700  55.208333 1.5900 22718142 3.688587e+07
+  3  SLBT      SL Science Holding Limited  5.9900  34.606742 1.5400  1216213          NaN
+  4   WBX                    Wallbox N.V.  4.1600  22.352941 0.7600   191255 7.472235e+07
+  5  PLBL              Polibeli Group Ltd 10.2600  18.202765 1.5800   848246 3.759135e+09
+  6  BMGL         Basel Medical Group Ltd  8.3500  17.771509 1.2600   207795 1.307176e+07
+  7  TENX        Tenax Therapeutics, Inc. 15.4600  16.328066 2.1700  3894945 4.100789e+08
+  8  TECX      Tectonic Therapeutic, Inc. 37.9300  15.852169 5.1900   479987 7.157082e+08
+  9  AURA          Aura Biosciences, Inc.  7.7400  15.007429 1.0100   961698 8.005978e+08
+ 10 IPMLF           Imperial Metals Corp.  4.9482  14.541667 0.6282   102206 8.816266e+08
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                     公司名    收盘价      日涨跌幅%   日涨跌额     成交量           市值
+  1 ELTX               Elicio Therapeutics, Inc.   3.22 -37.354086  -1.92 4353448 6.145718e+07
+  2 JLHL                  Julong Holding Limited   7.33 -33.904418  -3.76  149929 1.572185e+08
+  3 COPR                Idaho Copper Corporation   4.15 -33.600000  -2.10  579342 5.808869e+07
+  4 SDOT                        Sadot Group Inc.  50.55 -29.791667 -21.45 2730007 3.763104e+07
+  5 SONM                             DNA X, Inc.   3.75 -28.707224  -1.51  189122 5.581005e+06
+  6  GVH Globavend Holdings Limited - Ord Shares   4.45 -25.585284  -1.53  372872 9.420031e+06
+  7 FXHO                           UTime Limited   7.20 -25.000000  -2.40 1448513 1.421192e+06
+  8  RGC   Regencell Bioscience Holdings Limited   6.37 -20.672478  -1.66  940500 3.156170e+09
+  9  AIP                           Arteris, Inc.  35.06 -19.972609  -8.75 1759353 1.618790e+09
+ 10 VICR                       Vicor Corporation 282.95 -19.205619 -67.26 1156063 1.289726e+10
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-05.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-05.csv
+[2026-07-06 07:42:10] Running tradingview_afterhours.py
+[2026-07-06 07:42:13] 北京时间：2026-07-06 07:42:11
+美东时间：2026-07-05 19:42:11
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                             公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量          市值
+  1 FXHO                   UTime Limited  7.20 12.8000 77.777778  440589   1421192.0
+  2 CLRO                  ClearOne, Inc.  6.48  7.8000 20.370370 5162639  17336671.0
+  3 JLHL          Julong Holding Limited  7.33  8.5000 15.961801    9882 157218473.0
+  4 INTJ       Intelligent Group Limited  3.56  4.0500 13.764045    6163   5473493.0
+  5 SHMD               SCHMID Group N.V.  5.56  6.2555 12.508993    7928 385632861.0
+  6  UUU Universal Safety Products, Inc.  3.87  4.3200 11.627907    1430  11719764.0
+  7 GPRK                     Geopark Ltd  9.07  9.9200  9.371555   33651 586636442.0
+  8 OFIX           Orthofix Medical Inc.  9.94 10.7400  8.048290  131714 401791221.0
+  9  WBX                    Wallbox N.V.  4.16  4.4600  7.211538   16044  74722346.0
+ 10 FISN              Deep Fission, Inc. 10.29 11.0000  6.899903    8322 620829759.9
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                             公司名    收盘价      盘后价     盘后涨跌幅%  盘后成交量           市值
+  1  DSY Big Tree Cloud Holdings Limited   4.47   3.9000 -12.751678 217248 3.688587e+07
+  2 CPIX Cumberland Pharmaceuticals Inc.   6.37   5.8019  -8.918367   2263 9.544239e+07
+  3 DCOY         Decoy Therapeutics Inc.   7.31   6.7200  -8.071135   5817 3.888686e+06
+  4 AHCO               AdaptHealth Corp.  10.76  10.0000  -7.063197 141543 1.463943e+09
+  5 CATO          Cato Corporation (The)   3.35   3.1500  -5.970149   3717 6.686217e+07
+  6 FHTX       Foghorn Therapeutics Inc.   5.30   4.9864  -5.916981  20092 3.111838e+08
+  7 OPTH             Optimi Health Corp.   4.88   4.6000  -5.737705   5343 2.745439e+07
+  8 FABC                 Fabric.AI, Inc.   3.35   3.1600  -5.671642   9936 1.626786e+07
+  9  FSS      Federal Signal Corporation 131.09 123.7500  -5.599207 176352 7.996786e+09
+ 10 LCUT           Lifetime Brands, Inc.   8.56   8.0910  -5.478972  17584 1.956389e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-05.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-05.csv
+[2026-07-06 07:42:13] Read 200 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_daily\daily_gainers_2026-07-05.csv
+[2026-07-06 07:42:13] Read 200 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_daily\daily_losers_2026-07-05.csv
+[2026-07-06 07:42:13] Read 132 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_afterhours_tv\afterhours_gainers_2026-07-05.csv
+[2026-07-06 07:42:13] Read 154 symbols from C:\Users\sami\Desktop\Codex\数据收集\us_afterhours_tv\afterhours_losers_2026-07-05.csv
+[2026-07-06 07:42:13] Collected 686 unique symbols from today's outputs.
+[2026-07-06 07:42:13] Appended 286 new symbols to C:\Users\sami\Desktop\Codex\数据收集\csv_pool\blue.csv
+[2026-07-07 07:43:01] Running us_daily_topN.py
+[2026-07-07 07:43:05] 北京时间：2026-07-07 07:43:02
+美东时间：2026-07-06 19:43:02
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3290，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3290，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                                   公司名   收盘价      日涨跌幅%  日涨跌额       成交量           市值
+  1  LHSW Lianhe Sowell International Group Ltd  6.80 277.777778  5.00 101649783 6.187500e+06
+  2  FXHO                         UTime Limited 19.55 171.527778 12.35   8133466 1.421192e+06
+  3 CURLF               Curaleaf Holdings, Inc.  9.50 158.855586  5.83    137328 2.508926e+09
+  4  INLF                         INLIF LIMITED  6.38  47.685185  2.06   4949317 5.964300e+07
+  5   WBX                          Wallbox N.V.  5.62  35.096154  1.46    895890 1.009470e+08
+  6  AMCI              AMC Robotics Corporation  6.05  23.721881  1.16    404872 1.367322e+08
+  7   TBI                        TrueBlue, Inc.  8.17  21.037037  1.42    665882 2.484014e+08
+  8  AGPU                      Axe Compute Inc.  8.41  18.785311  1.33    427002 9.098858e+07
+  9  TONX                  TON Strategy Company  3.40  18.055556  0.52    904925 1.922041e+08
+ 10  SHAZ               SharonAI Holdings, Inc. 79.96  17.744073 12.05   3051416 2.813310e+09
+
+=== 日跌幅榜 Top 10 ===
+ 排名    代码                                     公司名    收盘价      日涨跌幅%    日涨跌额      成交量           市值
+  1  JLHL                  Julong Holding Limited  3.690 -49.658936  -3.640  4961145 1.572185e+08
+  2  TDIC                       Dreamland Limited  3.590 -25.518672  -1.230  8221967 5.419310e+06
+  3   WXM                WF International Limited  3.210 -25.174825  -1.080   490401 3.617269e+06
+  4  SLBT              SL Science Holding Limited  4.715 -21.285476  -1.275   332238          NaN
+  5  WATT                    Energous Corporation 19.520 -18.970527  -4.570   726312 1.073815e+08
+  6  GMEX               GMEX ROBOTICS CORPORATION  3.190 -17.994859  -0.700 11848309 9.461565e+05
+  7 MTRAF                             Metro, Inc. 62.410 -17.897783 -13.605   118318 1.309379e+10
+  8   GVH Globavend Holdings Limited - Ord Shares  3.670 -17.528090  -0.780  2135262 7.768879e+06
+  9  AKTS                    Aktis Oncology, Inc. 26.560 -16.372796  -5.200   886714 1.468169e+09
+ 10  LESL                          Leslie's, Inc.  7.320 -15.473441  -1.340   663789 6.851116e+07
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-06.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-06.csv
+[2026-07-07 07:43:05] Running tradingview_afterhours.py
+[2026-07-07 07:43:07] 北京时间：2026-07-07 07:43:05
+美东时间：2026-07-06 19:43:05
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3584，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3584，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 CRNX    Crinetics Pharmaceuticals, Inc. 42.03 84.0300 99.928622 3122840 4.431652e+09
+  2 EDHL Everbright Digital Holding Limited  3.96  5.3300 34.595960 1218645 6.598449e+06
+  3 TDIC                  Dreamland Limited  3.59  4.2500 18.384401  872269 5.419310e+06
+  4 JLHL             Julong Holding Limited  3.69  4.3316 17.387534 1265691 1.572185e+08
+  5 ALGS          Aligos Therapeutics, Inc.  5.85  6.6300 13.333333 2387607 3.620111e+07
+  6 LNZA             LanzaTech Global, Inc.  5.83  6.3672  9.214408   11002 7.630982e+07
+  7 SNAL                        Snail, Inc.  3.07  3.2900  7.166124    9058 1.364109e+08
+  8   AP       Ampco-Pittsburgh Corporation  7.98  8.5000  6.516291   27704 1.622046e+08
+  9 AKTS               Aktis Oncology, Inc. 26.56 28.1956  6.158133   54443 1.468169e+09
+ 10 AMOD         Alpha Modus Holdings, Inc.  4.21  4.4588  5.909739    2916 1.735411e+07
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                                   公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1 LHSW Lianhe Sowell International Group Ltd  6.80  5.6000 -17.647059 1620446 6.187500e+06
+  2 INLF                         INLIF LIMITED  6.38  5.6700 -11.128527  139742 5.964300e+07
+  3 RIVN               Rivian Automotive, Inc. 20.14 18.3026  -9.123138 5278882 2.538481e+10
+  4 FXHO                         UTime Limited 19.55 17.9000  -8.439898   83033 1.421192e+06
+  5  WXM              WF International Limited  3.21  2.9400  -8.411215   19439 3.617269e+06
+  6 GMEX             GMEX ROBOTICS CORPORATION  3.19  2.9600  -7.210031  105579 9.461565e+05
+  7 LIVN                          LivaNova PLC 84.03 78.0700  -7.092705   84948 4.616066e+09
+  8  VHC                  VirnetX Holding Corp 11.95 11.1300  -6.861925    6592 5.002093e+07
+  9 SOTK                  Sono-Tek Corporation  5.59  5.2425  -6.216458    2920 8.783984e+07
+ 10 PARK            Park Dental Partners, Inc. 20.80 19.5300  -6.105769    3575 9.391313e+07
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-06.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-06.csv
+[2026-07-07 07:43:07] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-06.csv
+[2026-07-07 07:43:07] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-06.csv
+[2026-07-07 07:43:07] Read 143 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-06.csv
+[2026-07-07 07:43:07] Read 150 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-06.csv
+[2026-07-07 07:43:07] Collected 693 unique symbols from today's outputs.
+[2026-07-07 07:43:07] Appended 446 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-08 07:38:33] Running us_daily_topN.py
+[2026-07-08 07:38:37] 北京时间：2026-07-08 07:38:34
+美东时间：2026-07-07 19:38:34
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3284，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3284，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                                公司名   收盘价     日涨跌幅%  日涨跌额      成交量           市值
+  1 CRNX    Crinetics Pharmaceuticals, Inc. 83.53 98.738996 41.50 80922488 4.431652e+09
+  2 CLRO                     ClearOne, Inc. 13.84 97.714286  6.84 83567447 1.872788e+07
+  3 TVRD          Tvardi Therapeutics, Inc.  3.10 54.228856  1.09 70827596 2.908217e+07
+  4 SKYQ                    Sky Quarry Inc.  3.00 41.509434  0.88 32647572 1.438394e+07
+  5 VRXA                  Veraxa Biotech AG  3.03 38.356164  0.84  6182688 9.582375e+07
+  6 TTRX             Turn Therapeutics Inc.  9.71 26.267880  2.02   448910 2.892419e+08
+  7 PHOE      Phoenix Asia Holdings Limited 24.56 25.884162  5.05   166175 5.304960e+08
+  8 PYXS               Pyxis Oncology, Inc.  3.07 24.796748  0.61  2460320 1.945013e+08
+  9 EDHL Everbright Digital Holding Limited  4.94 24.747475  0.98  3373161 8.231399e+06
+ 10 SCLX             Scilex Holding Company  9.93 23.048327  1.86   420587 8.431827e+07
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                   公司名   收盘价      日涨跌幅%  日涨跌额      成交量           市值
+  1 LHSW Lianhe Sowell International Group Ltd  3.99 -41.323529 -2.81  2323816 1.371576e+07
+  2 SECZ                      Securitize Corp.  8.06 -25.919118 -2.82  4855968 1.981148e+08
+  3 ABTC                American Bitcoin Corp.  6.52 -23.203769 -1.97  2771629 4.747846e+08
+  4 FXHO                         UTime Limited 15.10 -22.762148 -4.45   263259 2.980555e+06
+  5 ZSQR                        Z Squared Inc.  8.49 -22.747953 -2.50   650917 4.370143e+08
+  6   TE                        T1 Energy Inc.  6.95 -19.653179 -1.70 43967644 1.940936e+09
+  7 SVAC   Spring Valley Acquisition Corp. III  8.25 -19.590643 -2.01   488035 2.530000e+08
+  8 RIVN               Rivian Automotive, Inc. 16.49 -18.123138 -3.65 90905890 2.078429e+10
+  9 SDOT                      Sadot Group Inc. 40.00 -18.015987 -8.79   768309 2.977728e+07
+ 10 NMAD           Nomad Power Solutions, Inc.  6.10 -16.893733 -1.24   491190 1.243088e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-07.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-07.csv
+[2026-07-08 07:38:37] Running tradingview_afterhours.py
+[2026-07-08 07:38:40] 北京时间：2026-07-08 07:38:37
+美东时间：2026-07-07 19:38:37
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3554，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3554，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                 公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 VEEE              Twin Vee PowerCats Co.  5.63  8.0500 42.984014  694986 2.980128e+06
+  2 IRWD      Ironwood Pharmaceuticals, Inc.  4.47  4.8400  8.277405  459683 7.358219e+08
+  3 IMDX  Insight Molecular Diagnostics Inc.  4.93  5.3263  8.038540   24528 1.591905e+08
+  4 PBYI              Puma Biotechnology Inc  7.96  8.5000  6.783920   62284 4.051597e+08
+  5 SHMD                   SCHMID Group N.V.  4.72  5.0300  6.567797  281390 3.273718e+08
+  6 TSHA         Taysha Gene Therapies, Inc.  6.50  6.9100  6.307692  375536 2.111597e+09
+  7 SVAC Spring Valley Acquisition Corp. III  8.25  8.7700  6.303030    4829 2.530000e+08
+  8 PENG             Penguin Solutions, Inc. 62.71 66.4883  6.025036 1373078 3.182376e+09
+  9 EPAC            Enerpac Tool Group Corp. 34.31 36.3300  5.887496  104415 1.768446e+09
+ 10  PED                       Pedevco Corp. 11.64 12.2700  5.412371    2361 1.548283e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                                   公司名     收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1 FCEL                 FuelCell Energy, Inc. 25.9600 21.6800 -16.486903 1817913 1.755108e+09
+  2 LHSW Lianhe Sowell International Group Ltd  3.9900  3.4500 -13.533835  102352 1.371576e+07
+  3  CVU              CPI Aerostructures, Inc.  5.3800  4.7461 -11.782528    1021 7.106802e+07
+  4 FRGT            Freight Technologies, Inc.  4.1700  3.6800 -11.750600  854317 2.385762e+06
+  5 ALPX         ALPEX ACQUISITION CORPORATION  9.8408  9.0513  -8.022722    1400          NaN
+  6 SPHL               Springview Holdings Ltd  3.3100  3.0699  -7.253776   66765 4.058715e+07
+  7 KRUS                  Kura Sushi USA, Inc. 52.9000 49.1000  -7.183365  117408 6.426203e+08
+  8 TRNR             Interactive Strength Inc.  3.5200  3.2800  -6.818182    7085 1.810688e+06
+  9 TONX                  TON Strategy Company  3.3900  3.1600  -6.784661   21315 1.916388e+08
+ 10 BNZI            Banzai International, Inc.  3.3600  3.1700  -5.654762   31766 4.893444e+06
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-07.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-07.csv
+[2026-07-08 07:38:40] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-07.csv
+[2026-07-08 07:38:40] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-07.csv
+[2026-07-08 07:38:40] Read 143 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-07.csv
+[2026-07-08 07:38:40] Read 143 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-07.csv
+[2026-07-08 07:38:40] Collected 686 unique symbols from today's outputs.
+[2026-07-08 07:38:40] Appended 309 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-08 07:39:51] Running us_daily_topN.py
+[2026-07-08 07:39:54] 北京时间：2026-07-08 07:39:52
+美东时间：2026-07-07 19:39:52
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3284，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3284，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                                公司名   收盘价     日涨跌幅%  日涨跌额      成交量           市值
+  1 CRNX    Crinetics Pharmaceuticals, Inc. 83.53 98.738996 41.50 80922493 4.431652e+09
+  2 CLRO                     ClearOne, Inc. 13.84 97.714286  6.84 83570019 1.872788e+07
+  3 TVRD          Tvardi Therapeutics, Inc.  3.10 54.228856  1.09 70832389 2.908217e+07
+  4 SKYQ                    Sky Quarry Inc.  3.00 41.509434  0.88 32650701 1.438394e+07
+  5 VRXA                  Veraxa Biotech AG  3.03 38.356164  0.84  6182785 9.582375e+07
+  6 TTRX             Turn Therapeutics Inc.  9.71 26.267880  2.02   448910 2.892419e+08
+  7 PHOE      Phoenix Asia Holdings Limited 24.56 25.884162  5.05   166175 5.304960e+08
+  8 PYXS               Pyxis Oncology, Inc.  3.07 24.796748  0.61  2460320 1.945013e+08
+  9 EDHL Everbright Digital Holding Limited  4.94 24.747475  0.98  3373161 8.231399e+06
+ 10 SCLX             Scilex Holding Company  9.93 23.048327  1.86   420587 8.431827e+07
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                   公司名   收盘价      日涨跌幅%  日涨跌额      成交量           市值
+  1 LHSW Lianhe Sowell International Group Ltd  3.99 -41.323529 -2.81  2324051 1.371576e+07
+  2 SECZ                      Securitize Corp.  8.06 -25.919118 -2.82  4856168 1.981148e+08
+  3 ABTC                American Bitcoin Corp.  6.52 -23.203769 -1.97  2771652 4.747846e+08
+  4 FXHO                         UTime Limited 15.10 -22.762148 -4.45   263259 2.980555e+06
+  5 ZSQR                        Z Squared Inc.  8.49 -22.747953 -2.50   650917 4.370143e+08
+  6   TE                        T1 Energy Inc.  6.95 -19.653179 -1.70 43969282 1.940936e+09
+  7 SVAC   Spring Valley Acquisition Corp. III  8.25 -19.590643 -2.01   488035 2.530000e+08
+  8 RIVN               Rivian Automotive, Inc. 16.49 -18.123138 -3.65 90909005 2.078429e+10
+  9 SDOT                      Sadot Group Inc. 40.00 -18.015987 -8.79   768344 2.977728e+07
+ 10 NMAD           Nomad Power Solutions, Inc.  6.10 -16.893733 -1.24   491190 1.243088e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-07.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-07.csv
+[2026-07-08 07:39:54] Running tradingview_afterhours.py
+[2026-07-08 07:39:56] 北京时间：2026-07-08 07:39:54
+美东时间：2026-07-07 19:39:54
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3554，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3554，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                 公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 VEEE              Twin Vee PowerCats Co.  5.63  8.1200 44.227353  712385 2.980128e+06
+  2 IRWD      Ironwood Pharmaceuticals, Inc.  4.47  4.8500  8.501119  460483 7.358219e+08
+  3 IMDX  Insight Molecular Diagnostics Inc.  4.93  5.3263  8.038540   24528 1.591905e+08
+  4 PBYI              Puma Biotechnology Inc  7.96  8.5000  6.783920   62284 4.051597e+08
+  5 SHMD                   SCHMID Group N.V.  4.72  5.0300  6.567797  281390 3.273718e+08
+  6 TSHA         Taysha Gene Therapies, Inc.  6.50  6.9100  6.307692  375536 2.111597e+09
+  7 SVAC Spring Valley Acquisition Corp. III  8.25  8.7700  6.303030    4829 2.530000e+08
+  8 PENG             Penguin Solutions, Inc. 62.71 66.5200  6.075586 1373623 3.182376e+09
+  9 EPAC            Enerpac Tool Group Corp. 34.31 36.3300  5.887496  104415 1.768446e+09
+ 10  PED                       Pedevco Corp. 11.64 12.2700  5.412371    2361 1.548283e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                                   公司名     收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1 FCEL                 FuelCell Energy, Inc. 25.9600 21.6900 -16.448382 1821979 1.755108e+09
+  2 LHSW Lianhe Sowell International Group Ltd  3.9900  3.4500 -13.533835  102352 1.371576e+07
+  3  CVU              CPI Aerostructures, Inc.  5.3800  4.7461 -11.782528    1021 7.106802e+07
+  4 FRGT            Freight Technologies, Inc.  4.1700  3.6800 -11.750600  854317 2.385762e+06
+  5 ALPX         ALPEX ACQUISITION CORPORATION  9.8408  9.0513  -8.022722    1400          NaN
+  6 SPHL               Springview Holdings Ltd  3.3100  3.0699  -7.253776   66765 4.058715e+07
+  7 KRUS                  Kura Sushi USA, Inc. 52.9000 49.1000  -7.183365  117408 6.426203e+08
+  8 TRNR             Interactive Strength Inc.  3.5200  3.2800  -6.818182    7085 1.810688e+06
+  9 TONX                  TON Strategy Company  3.3900  3.1600  -6.784661   21315 1.916388e+08
+ 10 BNZI            Banzai International, Inc.  3.3600  3.1700  -5.654762   31766 4.893444e+06
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-07.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-07.csv
+[2026-07-08 07:39:56] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-07.csv
+[2026-07-08 07:39:56] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-07.csv
+[2026-07-08 07:39:57] Read 144 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-07.csv
+[2026-07-08 07:39:57] Read 144 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-07.csv
+[2026-07-08 07:39:57] Collected 688 unique symbols from today's outputs.
+[2026-07-08 07:39:57] Appended 55 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-09 07:46:33] Running us_daily_topN.py
+[2026-07-09 07:46:36] 北京时间：2026-07-09 07:46:34
+美东时间：2026-07-08 19:46:34
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3298，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3298，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                        公司名   收盘价     日涨跌幅%  日涨跌额      成交量           市值
+  1 NVVE        Nuvve Holding Corp.  8.49 63.583815  3.30 37815309 4.454296e+06
+  2 TVRD  Tvardi Therapeutics, Inc.  5.00 61.290323  1.90 39075779 4.690672e+07
+  3 IOTR            iOThree Limited  3.54 40.476190  1.02 25660914 1.721811e+07
+  4 SKYQ            Sky Quarry Inc.  3.82 27.333333  0.82 59328465 1.831555e+07
+  5 PENG    Penguin Solutions, Inc. 78.47 25.131558 15.76 13775124 3.982157e+09
+  6 ELTX  Elicio Therapeutics, Inc.  3.49 24.642857  0.69  4180551 8.189771e+07
+  7 SILO          Silo Pharma, Inc.  6.78 19.787986  1.12   266078 7.651976e+06
+  8 SPTX Seaport Therapeutics, Inc. 21.26 16.620954  3.03   223384 1.138060e+09
+  9 PRME       Prime Medicine, Inc.  4.62 15.789474  0.63 11416966 8.344526e+08
+ 10  RTB          RTB Digital, Inc. 19.28 14.557338  2.45   294077 2.625935e+08
+
+=== 日跌幅榜 Top 10 ===
+ 排名    代码                          公司名   收盘价      日涨跌幅%    日涨跌额     成交量           市值
+  1  SDOT             Sadot Group Inc. 20.31 -49.225000 -19.690 3821860 2.977728e+07
+  2  JLHL       Julong Holding Limited  3.06 -29.166667  -1.260  815641 6.563282e+07
+  3  INLF                INLIF LIMITED  3.91 -26.915888  -1.440  489134 4.108553e+06
+  4  CLRO               ClearOne, Inc. 10.16 -26.589595  -3.680 6046104 2.718219e+07
+  5  PLBL           Polibeli Group Ltd  7.47 -25.374625  -2.540  395860 2.736914e+09
+  6  LMED             LataMed AI Corp.  3.02 -21.963824  -0.850  308471 1.695271e+08
+  7 TNEYF Tamarack Valley Energy, Ltd.  7.44 -18.097754  -1.644  125361 3.563613e+09
+  8  VEEE       Twin Vee PowerCats Co.  4.64 -17.584369  -0.990 1823855 2.456091e+06
+  9  ECOR            electroCore, Inc.  6.53 -17.446271  -1.380  323888 5.417096e+07
+ 10   SIF       SIFCO Industries, Inc. 21.23 -17.425126  -4.480  382866 1.327751e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-08.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-08.csv
+[2026-07-09 07:46:36] Running tradingview_afterhours.py
+[2026-07-09 07:46:39] 北京时间：2026-07-09 07:46:37
+美东时间：2026-07-08 19:46:37
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3640，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3640，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名    代码                                                        公司名    收盘价      盘后价    盘后涨跌幅%   盘后成交量           市值
+  1  SDOT                                           Sadot Group Inc.  20.31  24.1804 19.056622  392933 2.977728e+07
+  2  JLHL                                     Julong Holding Limited   3.06   3.6200 18.300654  141190 6.563282e+07
+  3    AP                               Ampco-Pittsburgh Corporation   7.17   8.1500 13.668061   67540 1.457402e+08
+  4  IOTR                                            iOThree Limited   3.54   3.9700 12.146893 1150462 1.721811e+07
+  5  HCAI Huachen AI Parking Management Technology Holding Co., Ltd.   8.04   9.0000 11.940299    7365 9.352731e+06
+  6   AZZ                                                   AZZ Inc. 143.60 155.9753  8.617897  100735 4.310386e+09
+  7 FNMAL                                                 Fannie Mae  13.37  14.5000  8.451758   18224 7.145401e+09
+  8  TLSI                               TriSalus Life Sciences, Inc.   3.68   3.9400  7.065217  143712 2.260129e+08
+  9    TK                                    Teekay Corporation Ltd.  11.02  11.7943  7.026316   89021 9.588702e+08
+ 10  NTHI                          NeOnc Technologies Holdings, Inc.   4.49   4.7900  6.681514    8282 1.164341e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  AFJK   Aimei Health Technology Co., Ltd 26.69 18.9000 -29.186961    1148 8.450940e+07
+  2  INTJ          Intelligent Group Limited  3.54  3.0000 -15.254237    6605 5.442743e+06
+  3 FNMAG                         Fannie Mae 15.50 13.3000 -14.193548   19869 7.145401e+09
+  4   FGI                FGI Industries Ltd.  3.89  3.4000 -12.596401    4192 7.512644e+06
+  5  GLOO                Gloo Holdings, Inc.  3.98  3.5700 -10.301508   74799 3.585637e+08
+  6  TVRD          Tvardi Therapeutics, Inc.  5.00  4.5039  -9.922000 2080659 4.690672e+07
+  7  APVO           Aptevo Therapeutics Inc.  4.50  4.0800  -9.333333  782047 5.607473e+06
+  8  VEEE             Twin Vee PowerCats Co.  4.64  4.2300  -8.836207   54646 2.456091e+06
+  9  EDHL Everbright Digital Holding Limited  4.76  4.3500  -8.613445    2715 7.931469e+06
+ 10  NVCR                   NovoCure Limited 17.37 16.0200  -7.772021  629063 2.011810e+09
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-08.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 141 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-08.csv
+[2026-07-09 07:46:39] Read 158 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-08.csv
+[2026-07-09 07:46:39] Collected 699 unique symbols from today's outputs.
+[2026-07-09 07:46:39] Appended 67 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-10 07:50:57] Running us_daily_topN.py
+[2026-07-10 07:51:01] 北京时间：2026-07-10 07:50:59
+美东时间：2026-07-09 19:50:59
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3289，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3289，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价      日涨跌幅%  日涨跌额      成交量           市值
+  1  JLHL             Julong Holding Limited 12.79 317.973856  9.73 80597257 6.563281e+07
+  2  VRAX        Virax Biolabs Group Limited  6.36 100.000000  3.18 71920042 2.534422e+06
+  3  FBRX            Forte Biosciences, Inc. 36.70  78.328474 16.12  4864023 7.515726e+08
+  4  TRAX First Tracks Biotherapeutics, Inc. 32.40  55.994222 11.63  4511752 1.130513e+09
+  5  RYOJ                 rYojbaba Co., Ltd.  3.88  31.525424  0.93   689532 4.481400e+07
+  6  SDOT                   Sadot Group Inc. 26.71  31.511571  6.40  6581534 1.988378e+07
+  7  LMED                   LataMed AI Corp.  3.95  30.794702  0.93   196751 2.217324e+08
+  8  FXHO                      UTime Limited 18.70  28.787879  4.18   171078 3.691152e+06
+  9  LASR                       nLIGHT, Inc. 74.71  27.317655 16.03  4038994 4.214295e+09
+ 10 TNEYF       Tamarack Valley Energy, Ltd.  9.01  21.102151  1.57   143708 4.315612e+09
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                              公司名   收盘价      日涨跌幅%   日涨跌额      成交量           市值
+  1 AFJK Aimei Health Technology Co., Ltd 12.89 -51.704758 -13.80   222765 8.297373e+07
+  2 BYRN         Byrna Technologies, Inc.  3.94 -33.670034  -2.00  5329577 8.938148e+07
+  3  RXT       Rackspace Technology, Inc.  4.37 -33.586626  -2.21 59541813 1.089102e+09
+  4 TVRD        Tvardi Therapeutics, Inc.  3.80 -24.000000  -1.20  7478193 3.564911e+07
+  5 IONS      Ionis Pharmaceuticals, Inc. 64.27 -23.904807 -20.19 20447104 1.062142e+10
+  6 GLOO              Gloo Holdings, Inc.  3.04 -23.618090  -0.94  2522112 2.738778e+08
+  7 AIIO                     Robo.ai Inc.  3.40 -14.141414  -0.56  1419630 6.665709e+07
+  8 PLBL               Polibeli Group Ltd  6.42 -14.056225  -1.05   862353 2.352207e+09
+  9 CABO                  Cable One, Inc. 35.27 -13.701982  -5.60   570833 2.000815e+08
+ 10 FBYD     Falcon's Beyond Global, Inc. 15.34 -13.382270  -2.37   124350 1.859855e+09
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-09.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-09.csv
+[2026-07-10 07:51:01] Running tradingview_afterhours.py
+[2026-07-10 07:51:03] 北京时间：2026-07-10 07:51:01
+美东时间：2026-07-09 19:51:01
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3579，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3579，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                     公司名     收盘价      盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 JLHL                  Julong Holding Limited  12.790  21.6500 69.272869 5700789 6.563281e+07
+  2  WNW        Meiwu Technology Company Limited   3.320   3.8200 15.060241  499912 8.741716e+07
+  3 WDFC                           WD-40 Company 239.420 273.7294 14.330215   76780 3.221492e+09
+  4  CCC CCC Intelligent Solutions Holdings Inc.   5.380   6.0486 12.427509 1713493 3.157740e+09
+  5 LSTA               Lisata Therapeutics, Inc.   3.235   3.5900 10.973725    2196 2.945917e+07
+  6 EQPT                  EquipmentShare.com Inc  16.000  17.5092  9.432500  363309 4.044898e+09
+  7 HGTY                           Hagerty, Inc.  12.280  13.2400  7.817590   21549 4.216392e+09
+  8 PLPC         Preformed Line Products Company 344.550 368.0600  6.823393    9186 1.684165e+09
+  9 TVRD               Tvardi Therapeutics, Inc.   3.800   4.0500  6.578947  123240 3.564911e+07
+ 10 MGTX                   MeiraGTx Holdings plc  13.940  14.8500  6.527977  124013 1.290977e+09
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  FRMI                         Fermi Inc.  7.32  6.1431 -16.077869 4124896 4.667044e+09
+  2 MCDIF        MCDERMOTT INTERNATIONAL LTD 28.40 24.5000 -13.732394  259840 8.103920e+08
+  3  VRAX        Virax Biolabs Group Limited  6.36  5.5550 -12.657233  874123 2.534422e+06
+  4  IOTR                    iOThree Limited  3.77  3.3100 -12.201592   65233 2.008944e+07
+  5  BMGL            Basel Medical Group Ltd  6.62  5.8800 -11.178248    3526 1.036348e+07
+  6  FXHO                      UTime Limited 18.70 17.2100  -7.967914    3582 3.691152e+06
+  7  EDHL Everbright Digital Holding Limited  4.69  4.3301  -7.673774    7025 7.814830e+06
+  8  SPRC                      SciSparc Ltd.  5.45  5.0400  -7.522936   13248 3.124174e+06
+  9  SDOT                   Sadot Group Inc. 26.71 24.7500  -7.338076 1301771 1.988378e+07
+ 10  FLNT                       Fluent, Inc.  3.66  3.4000  -7.103825    2674 1.091255e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-09.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-09.csv
+[2026-07-10 07:51:03] Read 147 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-09.csv
+[2026-07-10 07:51:04] Read 158 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-09.csv
+[2026-07-10 07:51:04] Collected 705 unique symbols from today's outputs.
+[2026-07-10 07:51:04] Appended 58 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-13 07:19:31] Running us_daily_topN.py
+[2026-07-13 07:19:36] 北京时间：2026-07-13 07:19:34
+美东时间：2026-07-12 19:19:34
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3161，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3161，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名    代码                              公司名   收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1   GMM           Global Mofy AI Limited  4.57 147.027027 2.7200 138562383 8.911500e+06
+  2  NVVE              Nuvve Holding Corp. 13.67  55.694761 4.8900  18154576 7.171993e+06
+  3  AARD      Aardvark Therapeutics, Inc.  7.60  52.000000 2.6000   4090613 1.663196e+08
+  4  SUNE            SUNation Energy, Inc.  3.83  49.609375 1.2700  75989131 1.579174e+07
+  5  SNAL                      Snail, Inc.  4.94  26.666667 1.0400   5724136 4.368686e+07
+  6  PLBL               Polibeli Group Ltd  8.12  26.479751 1.7000   1495937 2.975066e+09
+  7   RXT       Rackspace Technology, Inc.  5.34  22.196796 0.9700  41401710 1.330848e+09
+  8 UURAF          Ucore Rare Metals, Inc.  3.65  20.856925 0.6299    716777 4.249980e+08
+  9  FBRX          Forte Biosciences, Inc. 43.92  19.673025 7.2200   3191559 8.994296e+08
+ 10   WNW Meiwu Technology Company Limited  3.89  17.168675 0.5700    697863 1.024255e+08
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                   公司名    收盘价      日涨跌幅%   日涨跌额     成交量          市值
+  1 VRAX           Virax Biolabs Group Limited  4.080 -35.849057 -2.280 1748504   3251711.0
+  2 SILO                     Silo Pharma, Inc.  5.700 -26.261320 -2.030  379628   6433077.0
+  3 LHSW Lianhe Sowell International Group Ltd  3.450 -18.052257 -0.760  232770  11859489.0
+  4 TVRD             Tvardi Therapeutics, Inc.  3.280 -13.684211 -0.520 2765243  30770808.0
+  5 KYTX            Kyverna Therapeutics, Inc.  8.485 -13.506626 -1.325 1991237 515847351.0
+  6 CLRO                        ClearOne, Inc.  8.390 -13.056995 -1.260  673326  22446709.0
+  7 IOTR                       iOThree Limited  3.300 -12.466844 -0.470  139327  16050784.0
+  8 SDOT                      Sadot Group Inc. 23.470 -12.130288 -3.240  768701  17471819.0
+  9 ARMP          Armata Pharmaceuticals, Inc.  4.260 -11.801242 -0.570  244751 156388050.0
+ 10 SHMD                     SCHMID Group N.V.  4.450 -11.354582 -0.570 1326027 308644996.0
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-12.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-12.csv
+[2026-07-13 07:19:36] Running tradingview_afterhours.py
+[2026-07-13 07:19:38] 北京时间：2026-07-13 07:19:36
+美东时间：2026-07-12 19:19:36
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3542，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3542，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                 公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 QTTB                        Q32 Bio Inc. 11.21 14.5498 29.793042 1773618  265468648.0
+  2 CLRO                      ClearOne, Inc.  8.39  9.2400 10.131108   24752   22446709.0
+  3 BGDE            Big Digital Energy, Inc.  7.43  8.0000  7.671602    4590   41022903.0
+  4 VERX                        Vertex, Inc. 12.38 13.3100  7.512116  148968 2003298012.0
+  5 SVAC Spring Valley Acquisition Corp. III  9.12  9.7800  7.236842    4669  279680000.0
+  6 STAK                           STAK Inc.  3.37  3.5700  5.934718    2980   33734873.0
+  7  DFH           Dream Finders Homes, Inc. 15.83 16.6721  5.319646   79280 1449005843.0
+  8 RSKD                      Riskified Ltd.  5.13  5.4000  5.263158   31249  686413882.0
+  9 CAAP     Corporacion America Airports SA 24.72 26.0146  5.237055   20624 4033768192.0
+ 10 ICCM                IceCure Medical Ltd.  3.65  3.8293  4.912329    4222   10244459.0
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                                     公司名     收盘价     盘后价     盘后涨跌幅%   盘后成交量          市值
+  1  JLHL                  Julong Holding Limited 11.7300  9.1200 -22.250639  527106 251592446.0
+  2   GMM                  Global Mofy AI Limited  4.5700  3.8040 -16.761488 2749206   8911500.0
+  3  SUNE                   SUNation Energy, Inc.  3.8300  3.2950 -13.968668 2957099  15791744.0
+  4   WNW        Meiwu Technology Company Limited  3.8900  3.5400  -8.997429   33460 102425535.0
+  5   BVC                     BitVentures Limited 10.0700  9.3300  -7.348560    1472  84587994.0
+  6 KELYA                    Kelly Services, Inc. 13.5500 12.6116  -6.925461   60346 504046346.0
+  7  AVIR              Atea Pharmaceuticals, Inc.  4.9900  4.6503  -6.807615   29556 399335209.0
+  8  KXIN                         Kaixin Holdings  5.1981  4.8500  -6.696678    2936   8596424.0
+  9  SNAL                             Snail, Inc.  4.9400  4.6500  -5.870445  105704  43686862.0
+ 10   GVH Globavend Holdings Limited - Ord Shares  4.3200  4.0700  -5.787037    1494   9144840.0
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-12.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 199 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 153 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-12.csv
+[2026-07-13 07:19:38] Read 153 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-12.csv
+[2026-07-13 07:19:38] Collected 705 unique symbols from today's outputs.
+[2026-07-13 07:19:38] Appended 48 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-14 07:26:51] Running us_daily_topN.py
+[2026-07-14 07:26:55] 北京时间：2026-07-14 07:26:53
+美东时间：2026-07-13 19:26:53
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3271，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3271，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                       公司名   收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1 VEEE    Twin Vee PowerCats Co. 24.86 415.767635 20.040  75399324 2.551371e+06
+  2 QTTB              Q32 Bio Inc. 21.38  90.722569 10.170  27843324 2.654686e+08
+  3 AGEN               Agenus Inc.  6.12  82.686567  2.770 174091100 2.548517e+08
+  4 SLMT        Brera Holdings PLC  6.63  35.582822  1.740    556050 7.084419e+07
+  5 SKYQ           Sky Quarry Inc.  3.99  25.471698  0.810  19061737 1.913064e+07
+  6 UBXG      U-BX Technology Ltd.  6.30  20.000000  1.050    442363 1.260021e+07
+  7 AIIO              Robo.ai Inc.  4.00  19.940030  0.665   1984010 7.842010e+07
+  8 TRNR Interactive Strength Inc.  3.01  16.666667  0.430    517127 1.548344e+06
+  9 BRAI            Braiin Limited  6.43  16.591115  0.915   8822114 1.325147e+09
+ 10 SEAT          Vivid Seats Inc.  8.02  14.899713  1.040    128065 8.811904e+07
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                         公司名   收盘价      日涨跌幅%  日涨跌额     成交量           市值
+  1 DWSN  Dawson Geophysical Company  4.42 -41.611625 -3.15 1378528 1.372536e+08
+  2  FAC       Factorial Energy Inc.  6.00 -35.622318 -3.32 4138508 6.421394e+08
+  3 JLHL      Julong Holding Limited  8.29 -29.326513 -3.44 2853634 1.778092e+08
+  4 APLM             Apollomics Inc. 14.21 -25.013193 -4.74  141611 3.120590e+07
+  5  GMM      Global Mofy AI Limited  3.45 -24.507659 -1.12 2770305 6.727500e+06
+  6 SDOT            Sadot Group Inc. 18.02 -23.221133 -5.45  518205 1.341466e+07
+  7 AARD Aardvark Therapeutics, Inc.  5.96 -21.578947 -1.64  655297 1.304296e+08
+  8 CLRO              ClearOne, Inc.  6.60 -21.334923 -1.79  437483 1.765772e+07
+  9 PSQH          PSQ Holdings, Inc.  4.82 -21.241830 -1.30  100296 1.604941e+07
+ 10 STRS     Stratus Properties Inc. 20.93 -19.654511 -5.12  153110 1.670784e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-13.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-13.csv
+[2026-07-14 07:26:55] Running tradingview_afterhours.py
+[2026-07-14 07:26:59] 北京时间：2026-07-14 07:26:56
+美东时间：2026-07-13 19:26:56
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3578，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                                        公司名   收盘价     盘后价    盘后涨跌幅%  盘后成交量           市值
+  1 LVLU                       Lulu's Fashion Lounge Holdings, Inc.  8.32 10.5200 26.442308 299861 2.383432e+07
+  2 GFUZ                        Spring Valley Acquisition Corp. III 11.00 12.9700 17.909091 112600 2.530000e+08
+  3  WXM                                   WF International Limited  3.02  3.2500  7.615894  34124 3.403162e+06
+  4 KTCC                                     Key Tronic Corporation  3.94  4.2000  6.598985   3005 4.278552e+07
+  5 SNWV                                      SANUWAVE Health, Inc. 11.26 12.0000  6.571936   3891 9.682446e+07
+  6 COAG                          Hemab Therapeutics Holdings, Inc. 39.51 42.1000  6.555302  20372 1.845331e+09
+  7 HCAI Huachen AI Parking Management Technology Holding Co., Ltd.  7.75  8.2500  6.451613   4214 9.015382e+06
+  8 CPIX                            Cumberland Pharmaceuticals Inc.  6.54  6.9300  5.963303   7448 9.798952e+07
+  9 SANA                                   Sana Biotechnology, Inc.  3.64  3.8394  5.478022 251939 1.012981e+09
+ 10 PANL                           Pangaea Logistics Solutions Ltd.  7.07  7.4500  5.374823  69930 4.624835e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                          公司名   收盘价     盘后价     盘后涨跌幅%  盘后成交量           市值
+  1 LFVN      Lifevantage Corporation  6.19  5.4663 -11.691438  17359 7.809193e+07
+  2 NVVE          Nuvve Holding Corp. 15.66 14.3000  -8.684547  15489 8.216051e+06
+  3  FAC        Factorial Energy Inc.  6.00  5.5100  -8.166667  74207 6.421394e+08
+  4 QTTB                 Q32 Bio Inc. 21.38 19.7500  -7.623948 456346 2.654686e+08
+  5 GENI        Genius Sports Limited  6.61  6.1500  -6.959153 544915 1.768427e+09
+  6  MBX        MBX Biosciences, Inc. 60.04 56.0000  -6.728847  61603 2.857756e+09
+  7  UPC Universe Pharmaceuticals Inc  4.45  4.1580  -6.561798   2364 2.811337e+06
+  8 PENG      Penguin Solutions, Inc. 77.21 72.2000  -6.488797 402614 3.956449e+09
+  9 SLMT           Brera Holdings PLC  6.63  6.2000  -6.485671 386335 7.084419e+07
+ 10 IOTR              iOThree Limited  3.20  3.0000  -6.250000   2741 1.556440e+07
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-13.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 155 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-13.csv
+[2026-07-14 07:26:59] Read 150 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-13.csv
+[2026-07-14 07:26:59] Collected 705 unique symbols from today's outputs.
+[2026-07-14 07:26:59] Appended 38 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-15 07:45:54] Running us_daily_topN.py
+[2026-07-15 07:45:58] 北京时间：2026-07-15 07:45:57
+美东时间：2026-07-14 19:45:57
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3226，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3226，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                                    公司名   收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1 LMED                       LataMed AI Corp.  4.93 481.367925  4.082    225409 2.767445e+08
+  2 NXTC                         NextCure, Inc.  6.58 201.834862  4.400 111460557 7.874369e+06
+  3 VEEE                 Twin Vee PowerCats Co. 38.51  54.907482 13.650  25310073 2.038450e+07
+  4 CRMT               America's Car-Mart, Inc.  4.28  41.721854  1.260   5345394 3.553449e+07
+  5 SHPH Shuttle Pharmaceuticals Holdings, Inc.  4.16  40.540541  1.200  53318628 2.650370e+06
+  6 FXHO                          UTime Limited 20.86  33.717949  5.260    105508 4.117510e+06
+  7 BMGL                Basel Medical Group Ltd  8.12  32.247557  1.980    319694 1.271170e+07
+  8 PHOE          Phoenix Asia Holdings Limited 25.95  25.362319  5.250    350025 5.605200e+08
+  9 GFUZ              General Fusion Group Ltd. 13.76  25.090909  2.760   1602980 4.219733e+08
+ 10 RDAC        Rising Dragon Acquisition Corp.  6.30  18.867925  1.000    158427 3.749149e+07
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                         公司名    收盘价      日涨跌幅%   日涨跌额       成交量           市值
+  1 LESL                              Leslie's, Inc.   3.30 -41.071429  -2.30  12132626 3.088618e+07
+  2 UBXG                        U-BX Technology Ltd.   4.61 -26.825397  -1.69   9957246 9.220150e+06
+  3  IBM International Business Machines Corporation 217.07 -25.207594 -73.16  67380538 2.040209e+11
+  4 PSQH                          PSQ Holdings, Inc.   3.64 -24.481328  -1.18    227749 2.391605e+07
+  5 XAIR                            Beyond Air, Inc.   5.77 -22.963952  -1.72    104204 4.157464e+06
+  6 ZSQR                              Z Squared Inc.   5.60 -22.222222  -1.60   1157550 2.882544e+08
+  7 FBYD                Falcon's Beyond Global, Inc.  10.72 -17.980107  -2.35    181174 1.299716e+09
+  8 EDBL               Edible Garden AG Incorporated   3.48 -17.142857  -0.72    194848 4.229600e+05
+  9 AGEN                                 Agenus Inc.   5.08 -16.993464  -1.04  11107642 2.115435e+08
+ 10 LCID                           Lucid Group, Inc.   4.62 -16.152450  -0.89 155468412 1.802987e+09
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-14.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-14.csv
+[2026-07-15 07:45:58] Running tradingview_afterhours.py
+[2026-07-15 07:46:01] 北京时间：2026-07-15 07:45:59
+美东时间：2026-07-14 19:45:59
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3600，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3600，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                         公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 AEHR           Aehr Test Systems 72.01 92.8743 28.974170 2211166 2.264949e+09
+  2  TRT     Trio-Tech International 10.26 11.9500 16.471735  366293 1.037553e+08
+  3 SHMD           SCHMID Group N.V.  4.52  5.1393 13.701327  268764 3.135001e+08
+  4  BHE Benchmark Electronics, Inc. 82.76 89.9040  8.632189   94659 2.969183e+09
+  5 LION      Lionsgate Studios Corp 13.29 14.3761  8.172310  451270 3.862521e+09
+  6 COHU                  Cohu, Inc. 55.78 60.3000  8.103263  130463 2.631441e+09
+  7 SPCB              SuperCom, Ltd. 11.27 12.1400  7.719610    2310 5.013234e+07
+  8 NEPH               Nephros, Inc.  3.55  3.7849  6.616901    1820 3.854074e+07
+  9 LTRN         Lantern Pharma Inc.  3.07  3.2500  5.863192    4076 3.916974e+07
+ 10 NUCL  Eagle Nuclear Energy Corp.  6.26  6.6100  5.591054   19535 1.851665e+08
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                             公司名   收盘价   盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  VEEE          Twin Vee PowerCats Co. 38.51 29.43 -23.578291 1876988 2.038450e+07
+  2  BMGL         Basel Medical Group Ltd  8.12  6.67 -17.857143  151858 1.271170e+07
+  3  NXTC                  NextCure, Inc.  6.58  5.50 -16.413374 1635655 7.874369e+06
+  4   BOH      Bank of Hawaii Corporation 82.08 70.30 -14.351852   73955 3.252093e+09
+  5   PNR                    Pentair plc. 75.68 65.20 -13.847780  595415 1.223031e+10
+  6   WNC     Wabash National Corporation 13.42 11.70 -12.816692  100939 5.458447e+08
+  7  RDAC Rising Dragon Acquisition Corp.  6.30  5.50 -12.698413   13035 3.749149e+07
+  8 UONEK                 Urban One, Inc.  4.22  3.73 -11.611374   11961 1.942093e+07
+  9  INTJ       Intelligent Group Limited  3.88  3.46 -10.824742    1693 5.965493e+06
+ 10  SNWV           SANUWAVE Health, Inc. 11.96 10.70 -10.535117   13256 1.028437e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-14.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-14.csv
+[2026-07-15 07:46:01] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-14.csv
+[2026-07-15 07:46:01] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-14.csv
+[2026-07-15 07:46:01] Read 142 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-14.csv
+[2026-07-15 07:46:01] Read 155 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-14.csv
+[2026-07-15 07:46:01] Collected 697 unique symbols from today's outputs.
+[2026-07-15 07:46:01] Appended 44 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-16 07:43:29] Running us_daily_topN.py
+[2026-07-16 07:43:40] 北京时间：2026-07-16 07:43:37
+美东时间：2026-07-15 19:43:37
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3223，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3223，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                              公司名   收盘价      日涨跌幅%      日涨跌额      成交量           市值
+  1 JTAI                      Jet.AI Inc.  3.14 580.102680  2.678305 34316356 4.464204e+06
+  2 ELVA                 Electrovaya Inc. 11.76  49.049430  3.870000 29998087 5.822080e+08
+  3 NVVE              Nuvve Holding Corp. 21.56  36.455696  5.760000  5748036 1.131150e+07
+  4 JLHL           Julong Holding Limited 10.75  36.075949  2.850000 10612112 2.305728e+08
+  5 LCID                Lucid Group, Inc.  5.95  28.787879  1.330000 56576711 2.322028e+09
+  6 CHRN ChronoScale Holdings Corporation 29.63  28.770100  6.620000   878191 4.302715e+09
+  7 UBXG             U-BX Technology Ltd.  5.65  22.559653  1.040000  1464933 1.130018e+07
+  8 AEHR                Aehr Test Systems 87.79  21.913623 15.780000 12951757 2.761281e+09
+  9 IOVA    Iovance Biotherapeutics, Inc.  4.74  20.610687  0.810000 43685086 2.116421e+09
+ 10 FRGT       Freight Technologies, Inc.  5.18  17.995444  0.790000   179124 2.963608e+06
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                      公司名   收盘价      日涨跌幅%   日涨跌额      成交量           市值
+  1 SNWV                    SANUWAVE Health, Inc.  7.27 -39.214047  -4.69  2124633 6.251455e+07
+  2 VEEE                   Twin Vee PowerCats Co. 26.59 -30.952999 -11.92  7503771 1.407488e+07
+  3 GRRR            Gorilla Technology Group Inc. 11.89 -29.099583  -4.88  7550878 3.300364e+08
+  4 GFUZ                General Fusion Group Ltd. 11.00 -20.058140  -2.76   665110 3.373333e+08
+  5 CELC                            Celcuity Inc. 91.51 -17.595678 -19.54  8750187 4.462603e+09
+  6 LINC Lincoln Educational Services Corporation 44.52 -16.800598  -8.99  1903424 1.412207e+09
+  7 ADUR            Aduro Clean Technologies Inc. 13.51 -15.720524  -2.52  1186179 4.571026e+08
+  8 APEI          American Public Education, Inc. 49.23 -15.179187  -8.81  1076748 9.030500e+08
+  9  PNR                             Pentair plc. 64.33 -14.997357 -11.35 12047019 1.039608e+10
+ 10 QTTB                             Q32 Bio Inc. 15.70 -14.951246  -2.76  7056973 3.717982e+08
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-15.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-15.csv
+[2026-07-16 07:43:40] Running tradingview_afterhours.py
+[2026-07-16 07:43:48] 北京时间：2026-07-16 07:43:43
+美东时间：2026-07-15 19:43:43
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3556，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3556，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                                           公司名    收盘价      盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 ATAI                              AtaiBeckley Inc.   5.36   8.5502 59.518657 3268985 1.973373e+09
+  2 HELP                                    Cybin Inc.   6.51   7.6000 16.743472  261829 1.362412e+06
+  3  ESP                Espey Mfg. & Electronics Corp.  56.50  65.9300 16.690265    5131 1.692696e+08
+  4 EOSE                  Eos Energy Enterprises, Inc.   4.37   4.9920 14.233410 7724641 1.543474e+09
+  5 GHRS                               GH Research PLC  26.92  30.0000 11.441308   21596 1.845559e+09
+  6 CRIS                                   Curis, Inc.   4.73   5.1234  8.317125    1623 9.218463e+06
+  7 JBHT            J.B. Hunt Transport Services, Inc. 276.28 299.0000  8.223541  342978 2.605298e+10
+  8 JTAI                                   Jet.AI Inc.   3.14   3.3800  7.643312 3821798 4.464204e+06
+  9 RBNE                             Robin Energy Ltd.   5.27   5.6500  7.210626  726046 3.056600e+06
+ 10  SMX SMX (Security Matters) Public Limited Company  19.42  20.8053  7.133368    2468 1.262300e+07
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名    代码                           公司名   收盘价     盘后价     盘后涨跌幅%   盘后成交量           市值
+  1  NVVE           Nuvve Holding Corp. 21.56 15.1000 -29.962894  185135 1.131150e+07
+  2  ASTS         AST SpaceMobile, Inc. 66.31 58.1383 -12.323481 5389442 2.573654e+10
+  3  JLHL        Julong Holding Limited 10.75  9.6000 -10.697674  123472 2.305728e+08
+  4 UONEK               Urban One, Inc.  4.30  3.8600 -10.232558    1946 2.030381e+07
+  5  GLUE Monte Rosa Therapeutics, Inc. 23.41 21.0425 -10.113199   97619 1.977663e+09
+  6  OMDA            Omada Health, Inc. 23.73 21.7613  -8.296249  181721 1.410713e+09
+  7  IOTR               iOThree Limited  3.26  3.0000  -7.975460    1451 1.585623e+07
+  8  FEIM   Frequency Electronics, Inc. 59.27 54.9800  -7.238063   58373 5.833310e+08
+  9    LE              Lands' End, Inc. 11.56 10.7313  -7.168685   32573 3.553644e+08
+ 10  CYRX                CryoPort, Inc. 16.57 15.6216  -5.723597  101232 8.351663e+08
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-15.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-15.csv
+[2026-07-16 07:43:48] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-15.csv
+[2026-07-16 07:43:48] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-15.csv
+[2026-07-16 07:43:48] Read 158 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-15.csv
+[2026-07-16 07:43:49] Read 144 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-15.csv
+[2026-07-16 07:43:49] Collected 702 unique symbols from today's outputs.
+[2026-07-16 07:43:49] Appended 46 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
+[2026-07-17 07:45:48] Running us_daily_topN.py
+[2026-07-17 07:45:56] 北京时间：2026-07-17 07:45:52
+美东时间：2026-07-16 19:45:52
+美股常规盘：美东 09:30 ~ 16:00
+
+[1/2] 拉取日涨幅榜 Top 200 ...
+  TradingView 候选数：3278，本次取：200
+
+[2/2] 拉取日跌幅榜 Top 200 ...
+  TradingView 候选数：3278，本次取：200
+
+=== 日涨幅榜 Top 10 ===
+ 排名   代码                                公司名   收盘价     日涨跌幅%  日涨跌额       成交量           市值
+  1 STAK                          STAK Inc.  3.58 68.075117  1.45  57564528 3.583705e+07
+  2 ATPC              Agape ATP Corporation  4.20 66.666667  1.68  41128702 4.202628e+06
+  3 VEEE             Twin Vee PowerCats Co. 36.18 36.066190  9.59  10256259 1.915116e+07
+  4 CDNA                       CareDx, Inc. 40.34 35.596639 10.59   4483331 2.083943e+09
+  5 ATAI                   AtaiBeckley Inc.  7.15 33.395522  1.79 165991335 2.632392e+09
+  6  MAN                      ManpowerGroup 51.65 32.368016 12.63   5356982 2.402104e+09
+  7 MAAS                         Maase Inc. 20.95 26.433313  4.38    599207 9.263578e+09
+  8 DSGR Distribution Solutions Group, Inc. 34.43 25.291121  6.95   2358109 1.590499e+09
+  9 KXIN                    Kaixin Holdings  5.79 22.669492  1.07    420942 9.575285e+06
+ 10 EDHL Everbright Digital Holding Limited  4.27 20.963173  0.74   1096763 7.114995e+06
+
+=== 日跌幅榜 Top 10 ===
+ 排名   代码                                        公司名   收盘价      日涨跌幅%   日涨跌额      成交量           市值
+  1 NVVE                        Nuvve Holding Corp.  8.38 -61.131725 -13.18  1567716 1.131150e+07
+  2  ARI Apollo Commercial Real Estate Finance, Inc  7.02 -33.396584  -3.52 13006228 9.192497e+08
+  3 MODD                      Modular Medical, Inc.  3.24 -22.673031  -0.95   365909 1.753864e+07
+  4 RBNE                          Robin Energy Ltd.  4.10 -22.201139  -1.17   284804 2.378000e+06
+  5 JLHL                     Julong Holding Limited  8.44 -21.488372  -2.31   782610 1.810265e+08
+  6 ELVA                           Electrovaya Inc.  9.54 -18.877551  -2.22  3274101 4.723014e+08
+  7 ENLV                               Enlivex Ltd.  4.75 -18.664384  -1.09   224763 7.995208e+07
+  8  FTH                   Faeth Therapeutics, Inc. 25.94 -17.572291  -5.53   662909 6.687008e+08
+  9 BGDE                   Big Digital Energy, Inc.  5.26 -17.295597  -1.10   186260 2.904179e+07
+ 10 ASTS                      AST SpaceMobile, Inc. 55.01 -17.041170 -11.30 52970279 2.135073e+10
+
+✓ 涨幅榜已保存：us_daily\daily_gainers_2026-07-16.csv
+✓ 跌幅榜已保存：us_daily\daily_losers_2026-07-16.csv
+[2026-07-17 07:45:56] Running tradingview_afterhours.py
+[2026-07-17 07:46:00] 北京时间：2026-07-17 07:45:57
+美东时间：2026-07-16 19:45:57
+美股盘后时段：美东 16:00 ~ 20:00
+
+[1/2] 拉取盘后涨幅榜 Top 200 ...
+  TradingView 返回候选数：3577，本次取：200
+
+[2/2] 拉取盘后跌幅榜 Top 200 ...
+  TradingView 返回候选数：3577，本次取：200
+
+=== 盘后涨幅榜 Top 10 ===
+ 排名   代码                               公司名   收盘价     盘后价    盘后涨跌幅%   盘后成交量           市值
+  1 BIYA    Baiya International Group Inc.  3.04  4.5100 48.355263 5895353 1.914960e+07
+  2 NTHI NeOnc Technologies Holdings, Inc.  3.25  3.4800  7.076923    2585 8.427856e+07
+  3 PSNL                  Personalis, Inc. 15.58 16.4964  5.881900  553147 1.631555e+09
+  4 BCAB                     BioAtla, Inc.  3.99  4.2200  5.764411    1242 6.621620e+06
+  5 VEEE            Twin Vee PowerCats Co. 36.18 38.2500  5.721393  264071 1.915116e+07
+  6 LFMD                      LifeMD, Inc.  4.50  4.7500  5.555556   47267 2.176313e+08
+  7 ORIC        Oric Pharmaceuticals, Inc. 10.73 11.3200  5.498602  173530 1.110743e+09
+  8 PUSA     Aureus Greenway Holdings Inc.  3.41  3.5700  4.692082    6379 7.367196e+07
+  9 FBIO            Fortress Biotech, Inc.  3.42  3.5800  4.678363   44800 1.136092e+08
+ 10  LAR              Lithium Argentina AG  6.46  6.7399  4.332817   69422 1.058148e+09
+
+=== 盘后跌幅榜 Top 10 ===
+ 排名   代码                      公司名    收盘价      盘后价     盘后涨跌幅%    盘后成交量           市值
+  1 RGNX           REGENXBIO Inc.  11.20   9.6000 -14.285714   457431 5.790134e+08
+  2 QMLS            QUMULUSAI INC  21.43  19.0000 -11.339244     1619          NaN
+  3 STAA   STAAR Surgical Company  28.98  25.8500 -10.800552   229789 1.442871e+09
+  4 ISRG Intuitive Surgical, Inc. 402.33 359.5387 -10.635871  1196163 1.424903e+11
+  5 NFLX            Netflix, Inc.  74.35  67.7400  -8.890383 22761022 3.130729e+11
+  6 REPL    Replimune Group, Inc.   9.52   8.8780  -6.743697   292211 7.993394e+08
+  7 ATPC    Agape ATP Corporation   4.20   3.9200  -6.666667  2723578 4.202628e+06
+  8 QTRX    Quanterix Corporation   3.96   3.7229  -5.987374    33213 1.865397e+08
+  9  WXM WF International Limited   3.23   3.0449  -5.730650    14727 3.639806e+06
+ 10 SPRC            SciSparc Ltd.   5.36   5.0600  -5.597015     2169 3.072583e+06
+
+✓ 涨幅榜已保存：us_afterhours_tv\afterhours_gainers_2026-07-16.csv
+✓ 跌幅榜已保存：us_afterhours_tv\afterhours_losers_2026-07-16.csv
+[2026-07-17 07:46:00] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_gainers_2026-07-16.csv
+[2026-07-17 07:46:00] Read 200 symbols from F:\TradingPlatform\ppro8-feed-hub\us_daily\daily_losers_2026-07-16.csv
+[2026-07-17 07:46:00] Read 150 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_gainers_2026-07-16.csv
+[2026-07-17 07:46:00] Read 149 symbols from F:\TradingPlatform\ppro8-feed-hub\us_afterhours_tv\afterhours_losers_2026-07-16.csv
+[2026-07-17 07:46:01] Collected 699 unique symbols from today's outputs.
+[2026-07-17 07:46:01] Appended 46 new symbols to F:\TradingPlatform\ppro8-feed-hub\csv_pool\blue.csv
