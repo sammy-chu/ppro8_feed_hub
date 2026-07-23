@@ -127,7 +127,8 @@ TRAIL_LOOKBACK    = 10     # 历史追踪条数
 
 CHANGE_PRICE_THR  = 0.01   # 价格变化 >1% 视为显著
 CHANGE_VOL_THR    = 0.20   # 量变化 >20% 视为显著
-NUMERIC_MAX       = 999999.9999
+NUMERIC_MAX       = 999999.9999   # numeric(10,4) 上限
+RATIO_MAX         = 999.99        # numeric(5,2) 上限（price_ratio / *_change_ratio）
 
 # ══════════════════════════════════════════════════════════════════
 # 2. 日志
@@ -750,6 +751,15 @@ def _clamp(v) -> float:
     return max(-NUMERIC_MAX, min(NUMERIC_MAX, round(f, 4)))
 
 
+def _clamp_ratio(v) -> float:
+    """clamp 到 numeric(5,2) 值域 ±999.99，避免 TR 大倍数/大幅量变导致溢出。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(-RATIO_MAX, min(RATIO_MAX, round(f, 2)))
+
+
 def _calc_changes(cur_price, cur_vol, cur_level,
                   prev_price, prev_vol, prev_level) -> dict:
     if prev_price is None:
@@ -966,12 +976,12 @@ def save_alert(ev: dict) -> bool:
                 """).format(sql.Identifier(*ALERT_HISTORY_TABLE.split('.'))),
                 (
                     stock_code, alert_type, level, price, volume,
-                    median_vol, ratio, msg, False,
+                    _clamp(median_vol), _clamp_ratio(ratio), msg, False,
                     pp, pv,
                     _clamp(changes['price_change_abs']),
-                    _clamp(changes['price_change_ratio']),
+                    _clamp_ratio(changes['price_change_ratio']),
                     _clamp(changes['volume_change_abs']),
-                    _clamp(changes['volume_change_ratio']),
+                    _clamp_ratio(changes['volume_change_ratio']),
                     trend, pl, changes['level_delta'],
                     'price_anchor', 0,
                     Json(trail), now,
