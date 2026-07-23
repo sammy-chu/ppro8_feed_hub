@@ -1045,7 +1045,43 @@ def ensure_realtime_tables():
             CREATE INDEX IF NOT EXISTS idx_{market_l}_events_date_time
                 ON {EVENT_TABLE} (trade_date, created_at DESC)
         """)
-        logger.info("实时大单表已就绪: %s  %s", ACTIVE_TABLE, EVENT_TABLE)
+        conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS {ALERT_HISTORY_TABLE} (
+                id                   SERIAL       PRIMARY KEY,
+                stock_code           VARCHAR(20)  NOT NULL,
+                alert_type           VARCHAR(10)  NOT NULL,
+                level                INTEGER      NOT NULL,
+                price                NUMERIC(10,4) NOT NULL,
+                volume               INTEGER      NOT NULL,
+                median_price         NUMERIC(10,4),
+                price_ratio          NUMERIC(5,2),
+                alert_message        TEXT,
+                is_read              BOOLEAN      DEFAULT FALSE,
+                created_at           TIMESTAMP    DEFAULT NOW(),
+                prev_price           NUMERIC(10,4),
+                prev_volume          INTEGER,
+                price_change_abs     NUMERIC(10,4),
+                price_change_ratio   NUMERIC(5,2),
+                volume_change_abs    INTEGER,
+                volume_change_ratio  NUMERIC(5,2),
+                trend_type           VARCHAR(20),
+                prev_level           INTEGER,
+                level_delta          INTEGER,
+                match_type           VARCHAR(20),
+                signal_strength      SMALLINT,
+                trail_summary        JSONB
+            )
+        """)
+        conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{market_l}_alert_stock_type_time
+                ON {ALERT_HISTORY_TABLE} (stock_code, alert_type, created_at DESC)
+        """)
+        conn.execute(f"""
+            CREATE INDEX IF NOT EXISTS idx_{market_l}_alert_created
+                ON {ALERT_HISTORY_TABLE} (created_at)
+        """)
+        logger.info("实时数据表已就绪: %s  %s  %s", 
+                    ALERT_HISTORY_TABLE, ACTIVE_TABLE, EVENT_TABLE)
     except Exception as e:
         logger.error("建表失败: %s", e)
 
