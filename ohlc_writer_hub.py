@@ -83,6 +83,20 @@ parser.add_argument('--stale-secs',     type=float, default=120.0,
                     help='lv1快照超过此秒数视为过期数据(默认120s，应大于hub的lv1-interval)')
 args = parser.parse_args()
 
+# ── 根据 --file 文件名自动推断表后缀 ──────────────────────────────
+# 例如 --file TR.txt → 后缀 "_tr"，表名变为 ohlc_snapshot_tr / daily_intraday_vol_tr / daily_summary_tr
+# BL.txt 或未指定文件时不加后缀（保持默认行为）
+_TABLE_SUFFIX = ''
+if args.file:
+    _base = os.path.splitext(os.path.basename(args.file))[0].upper()
+    if _base != 'BL':
+        _TABLE_SUFFIX = f'_{_base.lower()}'
+        # 仅当用户没有手动指定 --table 时才自动追加后缀
+        if args.table == 'market_data.ohlc_snapshot':
+            args.table = f'market_data.ohlc_snapshot{_TABLE_SUFFIX}'
+        if args.intraday_vol_table == 'market_data.daily_intraday_vol':
+            args.intraday_vol_table = f'market_data.daily_intraday_vol{_TABLE_SUFFIX}'
+
 DB_CONFIG = {
     'host':     os.getenv('DB_HOST',     'localhost'),
     'port':     int(os.getenv('DB_PORT', '5432')),
@@ -561,7 +575,7 @@ def write_to_db(conn, results: list[dict]) -> tuple[int, float]:
 # ══════════════════════════════════════════════
 
 UPDATE_DAILY_SUMMARY_SQL = """
-    INSERT INTO market_data.daily_summary (
+    INSERT INTO market_data.daily_summary""" + _TABLE_SUFFIX + """ (
         symbol, open_price, high_price, low_price, close_price, total_volume, trade_date, update_time
     )
     SELECT
