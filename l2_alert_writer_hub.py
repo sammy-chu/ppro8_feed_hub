@@ -42,6 +42,7 @@ import logging
 import argparse
 import threading
 import datetime
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Dict, Tuple
@@ -93,25 +94,22 @@ args = parser.parse_args()
 
 MARKET = args.market.upper()
 PFX = args.key_prefix
-ALERT_HISTORY_TABLE = (
-    f"market_data.l2_alert_history_{MARKET.lower()}"
-    if MARKET in ('HK', 'TR', 'NY', 'NQ', 'BL')
-    else "market_data.l2_alert_history"
-)
 
+# 市场代码作为 SQL 标识符后缀，必须是纯字母数字，防止非法标识符 / 注入
+if not re.fullmatch(r'[A-Z0-9]+', MARKET):
+    print(f"[FATAL] 非法市场代码: {MARKET!r}（仅允许字母和数字）", file=sys.stderr)
+    sys.exit(1)
+
+def _market_table(base: str) -> str:
+    """统一按市场后缀生成表名，保证每个市场数据落在各自独立的表。"""
+    return f"market_data.{base}_{MARKET.lower()}"
+
+# 告警历史表
+ALERT_HISTORY_TABLE = _market_table('l2_alert_history')
 # 实时大单表（upsert 维护，对应窗口"活跃大单"面板）
-ACTIVE_TABLE = (
-    f"market_data.l2_active_orders_{MARKET.lower()}"
-    if MARKET in ('HK', 'TR', 'NY', 'NQ', 'BL')
-    else "market_data.l2_active_orders"
-)
-
+ACTIVE_TABLE = _market_table('l2_active_orders')
 # 事件流表（只增不删，对应窗口"实时事件流"面板）
-EVENT_TABLE = (
-    f"market_data.l2_order_events_{MARKET.lower()}"
-    if MARKET in ('HK', 'TR', 'NY', 'NQ', 'BL')
-    else "market_data.l2_order_events"
-)
+EVENT_TABLE = _market_table('l2_order_events')
 
 # ── 阈值常量 ──────────────────────────────────────────────────────
 MEDIAN_RATIO      = args.ratio
