@@ -83,6 +83,16 @@ PROCESSES = [
         [sys.executable, "tos_trades_writer.py", "--file", "BL.txt"],
         "TOS 成交写入"
     ),
+    (
+        "crossed_market",
+        [sys.executable, "crossed_market_scanner.py", "--file", "BL.txt"],
+        "交叉市场扫描"
+    ),
+    (
+        "rect_scanner",
+        [sys.executable, "rect_scanner.py", "--file", "BL.txt"],
+        "矩形形态扫描"
+    ),
 ]
 
 # ──────────────────────────────────────────────────

@@ -59,6 +59,7 @@ DB_PORT/DB_NAME/DB_USER/DB_PASSWORD),库结构沿用 market_data schema 风格�
 """
 
 import os
+import re
 import sys
 import time
 import json
@@ -86,6 +87,9 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════
 
 parser = argparse.ArgumentParser(description='PPro8 最新价 → Redis Hash + PostgreSQL 表')
+# 白名单文件 (可选; 不传则沿用原有行为: 全部 hub 代码 → 主表)
+parser.add_argument('--file', type=str, default=None,
+                    help='股票白名单 txt 文件 (BL.txt → 主表, TR.txt → TR 专用表)')
 # Redis
 parser.add_argument('--redis-host',     type=str, default=os.getenv('REDIS_HOST', '127.0.0.1'))
 parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_PORT', '6379')))
@@ -98,7 +102,12 @@ parser.add_argument('--key-prefix',     type=str, default='ppro8',
 # Postgres
 parser.add_argument('--table', type=str,
                     default='market_data.last_price',
-                    help='最新价表名 (含 schema)')
+                    help='普通模式最新价主表名 (含 schema)')
+parser.add_argument('--tr-table', type=str,
+                    default='market_data.last_price_tr',
+                    help='TR 模式专用表名 (含 schema); 文件 100%% .TR 后缀时生效')
+parser.add_argument('--tr-suffix', type=str, default='.TR',
+                    help='判定 TR 模式的代码后缀 (默认 .TR, 大小写不敏感)')
 # 延迟调节
 parser.add_argument('--db-flush-interval',    type=float, default=1.0,
                     help='Postgres 落库间隔(秒)。越大越省 DB IO,越小越实时')
@@ -115,11 +124,23 @@ parser.add_argument('--upsert-page-size', type=int, default=500,
 parser.add_argument('--hub-wait-timeout', type=float, default=30.0)
 args = parser.parse_args()
 
+# ── 表名标识符安全校验 (仅允许 schema.table 形态，字母/数字/下划线/点) ──
+_TABLE_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
+for _tname_arg, _tname_val in [('--table', args.table), ('--tr-table', args.tr_table)]:
+    if not _TABLE_RE.match(_tname_val):
+        print(f"错误: {_tname_arg} 值 {_tname_val!r} 含非法字符 (仅允许字母/数字/下划线/点)",
+              file=sys.stderr)
+        sys.exit(1)
+
 PFX           = args.key_prefix
+# 注意: LAST_KEY / LAST_META_KEY 是活动变量，由 main() 根据模式赋值后方可使用。
+# 此处仅定义默认值（普通模式），TR 模式启动时会被覆盖。
 LAST_KEY      = f"{PFX}:last_price"
 LAST_META_KEY = f"{PFX}:last_price_meta"
 HUB_SYMS_KEY  = f"{PFX}:hub:symbols"
 HUB_HB_KEY    = f"{PFX}:hub:heartbeat"
+# ACTIVE_TABLE: main() 根据模式设定，flush 线程启动前必已赋值
+ACTIVE_TABLE  = args.table   # 默认普通模式；TR 模式时 main() 会覆盖
 
 # Postgres 连接配置 (与 active_trading_detector.py 同套环境变量)
 DB_CONFIG = {
@@ -132,7 +153,54 @@ DB_CONFIG = {
 }
 
 # ══════════════════════════════════════════════════════════════════
-# 2. 日志
+# 2. 白名单读取 & TR 模式判定
+# ══════════════════════════════════════════════════════════════════
+
+def load_symbols() -> list:
+    """从 --file 读取白名单，多编码兜底，跳过空行与 # 注释，代码统一 upper()。
+    文件不存在或编码无法识别时直接退出。"""
+    path = args.file
+    if not os.path.exists(path):
+        # logging 尚未初始化，直接 print
+        print(f"错误: 白名单文件不存在: {path}", file=sys.stderr)
+        sys.exit(1)
+    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+        try:
+            with open(path, 'r', encoding=enc) as f:
+                syms = [
+                    line.strip().split(',')[0].strip().upper()
+                    for line in f
+                    if line.strip() and not line.startswith('#')
+                ]
+            return syms
+        except UnicodeDecodeError:
+            continue
+    print(f"错误: 无法识别白名单文件编码: {path}", file=sys.stderr)
+    sys.exit(1)
+
+
+def detect_tr_mode(syms: list) -> bool:
+    """判定是否 TR 模式: 文件非空且所有代码均以 tr-suffix 结尾 (大小写不敏感)。
+    混合后缀 (部分 .TR / 部分非 .TR) 返回 False 并打 warning。"""
+    if not syms:
+        return False
+    suffix = args.tr_suffix.upper()
+    tr_syms  = [s for s in syms if s.upper().endswith(suffix)]
+    non_syms = [s for s in syms if not s.upper().endswith(suffix)]
+    if tr_syms and non_syms:
+        # 混合后缀: 降级为普通模式，打 warning
+        print(
+            f"警告: 白名单文件含混合后缀 "
+            f"({len(tr_syms)} 只 {suffix} / {len(non_syms)} 只非 {suffix})，"
+            f"降级为普通模式 → 主表 {args.table}",
+            file=sys.stderr,
+        )
+        return False
+    return len(tr_syms) > 0 and len(non_syms) == 0
+
+
+# ══════════════════════════════════════════════════════════════════
+# 3. 日志
 # ══════════════════════════════════════════════════════════════════
 
 logging.basicConfig(
@@ -144,7 +212,7 @@ logging.basicConfig(
 logger = logging.getLogger('last_price')
 
 # ══════════════════════════════════════════════════════════════════
-# 3. Redis 连接池 (优先 UNIX socket)
+# 4. Redis 连接池 (优先 UNIX socket)
 # ══════════════════════════════════════════════════════════════════
 
 if args.redis_unix_socket:
@@ -169,7 +237,7 @@ def get_redis() -> 'redis.Redis':
 _stop = threading.Event()
 
 # ══════════════════════════════════════════════════════════════════
-# 4. 内存最新价表 (热缓存)
+# 5. 内存最新价表 (热缓存)
 # ══════════════════════════════════════════════════════════════════
 # TOS 消费 → _latest[sym] = (price, size, ts, market_time)
 # 同时把 sym 加进 _redis_dirty / _db_dirty 两个集合。
@@ -182,7 +250,7 @@ _db_dirty:    set  = set()
 _lock = threading.Lock()
 
 # ══════════════════════════════════════════════════════════════════
-# 5. PostgreSQL 连接 & 建表
+# 6. PostgreSQL 连接 & 建表
 # ══════════════════════════════════════════════════════════════════
 # 复用 active_trading_detector.py 的连接管理模式:
 #   - 全局 _db_conn,SELECT 1 健康检查
@@ -243,26 +311,28 @@ CREATE INDEX IF NOT EXISTS ix_{idx_table}_updated_at
     ON {table} (updated_at DESC);
 """
 
-def ensure_table(conn):
-    # market_data.last_price → last_price (索引名只用表名段)
-    idx_table = args.table.split('.')[-1]
+def ensure_table(conn, table: str):
+    """对指定表执行 CREATE TABLE IF NOT EXISTS。
+    table 参数由调用方（main）根据运行模式传入，绝不自动读 args.table。"""
+    idx_table = table.split('.')[-1]
     try:
         with conn.cursor() as cur:
-            cur.execute(CREATE_TABLE_SQL.format(table=args.table, idx_table=idx_table))
+            cur.execute(CREATE_TABLE_SQL.format(table=table, idx_table=idx_table))
         conn.commit()
-        logger.info("表已就绪: %s", args.table)
+        logger.info("表已就绪: %s", table)
     except Exception as e:
         logger.error("建表失败: %s", e)
         try: conn.rollback()
         except Exception: pass
         raise
 
-def truncate_table(conn):
+def truncate_table(conn, table: str):
+    """清空指定表。table 参数由调用方（main）传入，绝不自动读 args.table。"""
     try:
         with conn.cursor() as cur:
-            cur.execute(f"TRUNCATE TABLE {args.table};")
+            cur.execute(f"TRUNCATE TABLE {table};")
         conn.commit()
-        logger.info("已清空表: %s", args.table)
+        logger.info("已清空表: %s", table)
     except Exception as e:
         logger.error("清空表失败: %s", e)
         try: conn.rollback()
@@ -283,26 +353,58 @@ WHERE EXCLUDED.ts >= {table}.ts
 """
 
 # ══════════════════════════════════════════════════════════════════
-# 6. 等待 Hub 就绪并拿到 symbol 列表
+# 7. 等待 Hub 就绪并拿到 symbol 列表
 # ══════════════════════════════════════════════════════════════════
 
-def wait_for_hub() -> list:
+def wait_for_hub(file_syms: list = None) -> list:
+    """等待 Hub 心跳就绪，返回最终订阅代码列表。
+
+    - file_syms 为 None (未传 --file): 返回全部 hub 代码 (原有行为)。
+    - file_syms 非 None: 返回「文件代码 ∩ hub 代码」; 缺失项打 warning;
+      交集为空则报错退出。
+    """
     r = get_redis()
     t0 = time.time()
     while time.time() - t0 < args.hub_wait_timeout and not _stop.is_set():
         hb = r.get(HUB_HB_KEY)
         if hb:
-            syms = sorted(r.smembers(HUB_SYMS_KEY))
-            if syms:
-                logger.info("Hub 已就绪,共 %d 只股票", len(syms))
-                return syms
+            hub_syms = set(r.smembers(HUB_SYMS_KEY))
+            if hub_syms:
+                if file_syms is None:
+                    # 无 --file: 沿用原有行为，全部 hub 代码
+                    result = sorted(hub_syms)
+                    logger.info("Hub 已就绪,共 %d 只股票", len(result))
+                    return result
+                # 有 --file: 取交集
+                file_set = set(file_syms)
+                intersect = sorted(file_set & hub_syms)
+                missing   = sorted(file_set - hub_syms)
+                if missing:
+                    logger.warning(
+                        "白名单中 %d 只代码 hub 未订阅，已跳过: %s%s",
+                        len(missing),
+                        ', '.join(missing[:10]),
+                        ' ...' if len(missing) > 10 else '',
+                    )
+                if not intersect:
+                    logger.error(
+                        "文件代码与 hub 代码交集为空 "
+                        "(文件 %d 只，hub %d 只)，请确认 hub 已订阅目标代码",
+                        len(file_set), len(hub_syms),
+                    )
+                    sys.exit(1)
+                logger.info(
+                    "Hub 已就绪,订阅 %d 只 (文件 %d 只 ∩ hub %d 只)",
+                    len(intersect), len(file_set), len(hub_syms),
+                )
+                return intersect
         logger.info("等待 Hub (heartbeat=%s) ...", hb)
         time.sleep(1.0)
     logger.error("等待 Hub 超时,请确认 ppro8_feed_hub 已启动")
     sys.exit(1)
 
 # ══════════════════════════════════════════════════════════════════
-# 7. TOS Stream 消费 (核心,热路径)
+# 8. TOS Stream 消费 (核心,热路径)
 # ══════════════════════════════════════════════════════════════════
 # 多个 chunk 线程并行 XREAD,每个 chunk 监听 chunk_size 只股票的 TOS Stream。
 # 单个 XREAD 流个数太多 (>~500) 会拖慢响应,所以切片成多个并行。
@@ -370,7 +472,7 @@ def _tos_consume_chunk(idx: int, syms: list):
                 _db_dirty.add(sym)
 
 # ══════════════════════════════════════════════════════════════════
-# 8. Redis Hash 刷新 (热路径,默认 50ms)
+# 9. Redis Hash 刷新 (热路径,默认 50ms)
 # ══════════════════════════════════════════════════════════════════
 
 def _flush_redis_once(r: 'redis.Redis') -> int:
@@ -406,7 +508,7 @@ def redis_flush_loop():
     except Exception: pass
 
 # ══════════════════════════════════════════════════════════════════
-# 9. Postgres 落库 (冷路径,默认 1s)
+# 10. Postgres 落库 (冷路径,默认 1s)
 # ══════════════════════════════════════════════════════════════════
 # 对脏 symbol 做 UPSERT。即便 DB 卡 100ms,只是 SQL 表晚 100ms 看到,
 # Redis Hash 热路径不受影响。
@@ -440,7 +542,7 @@ def _flush_db_once() -> int:
     try:
         with conn.cursor() as cur:
             psycopg2.extras.execute_values(
-                cur, UPSERT_SQL.format(table=args.table),
+                cur, UPSERT_SQL.format(table=ACTIVE_TABLE),
                 rows, page_size=args.upsert_page_size,
             )
         conn.commit()
@@ -467,7 +569,7 @@ def db_flush_loop():
     except Exception: pass
 
 # ══════════════════════════════════════════════════════════════════
-# 10. 信号处理
+# 11. 信号处理
 # ══════════════════════════════════════════════════════════════════
 
 def _handle_signal(signum, _frame):
@@ -478,20 +580,49 @@ signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT,  _handle_signal)
 
 # ══════════════════════════════════════════════════════════════════
-# 11. 入口
+# 12. 入口
 # ══════════════════════════════════════════════════════════════════
 
 def main():
+    # ── Step 1: 白名单加载 & TR 模式判定 ──────────────────────────
+    file_syms = None
+    if args.file:
+        file_syms = load_symbols()
+        logger.info("白名单: %s  %d 只", args.file, len(file_syms))
+
+    tr_mode = detect_tr_mode(file_syms) if file_syms is not None else False
+
+    # ── Step 2: 选定活动变量 ───────────────────────────────────────
+    # 所有后续操作只通过这三个变量访问目标表/Key，绝不再用 args.table / LAST_KEY 硬编码。
+    global ACTIVE_TABLE, LAST_KEY, LAST_META_KEY
+    if tr_mode:
+        ACTIVE_TABLE  = args.tr_table
+        LAST_KEY      = f"{PFX}:last_price_tr"
+        LAST_META_KEY = f"{PFX}:last_price_tr_meta"
+        # 硬约束不变式: TR 模式下活动表绝不能是主表
+        assert ACTIVE_TABLE == args.tr_table and ACTIVE_TABLE != args.table, (
+            f"[BUG] TR 模式不变式违反: ACTIVE_TABLE={ACTIVE_TABLE!r} "
+            f"args.table={args.table!r}"
+        )
+    else:
+        ACTIVE_TABLE  = args.table
+        LAST_KEY      = f"{PFX}:last_price"
+        LAST_META_KEY = f"{PFX}:last_price_meta"
+
+    mode_label = "TR 模式" if tr_mode else "普通模式"
+
     logger.info("=" * 60)
-    logger.info("PPro8 最新价表 (PostgreSQL 版)")
+    logger.info("PPro8 最新价表 (PostgreSQL 版)  [%s]", mode_label)
     logger.info("Redis: %s  前缀=%s", _conn_desc, PFX)
     logger.info("DB:    %s:%d/%s  表=%s",
                 DB_CONFIG['host'], DB_CONFIG['port'], DB_CONFIG['dbname'],
-                args.table)
+                ACTIVE_TABLE)
     logger.info("热路径: Redis Hash `%s` (刷新 %.0fms)",
                 LAST_KEY, args.redis_flush_interval * 1000)
     logger.info("冷路径: Postgres `%s` (落库 %.1fs)",
-                args.table, args.db_flush_interval)
+                ACTIVE_TABLE, args.db_flush_interval)
+    if tr_mode:
+        logger.info("主表 `%s` 本次运行不会被建表/清空/写入", args.table)
     logger.info("=" * 60)
 
     # 自检 Redis
@@ -502,16 +633,18 @@ def main():
         logger.error("Redis 连接失败: %s", e)
         sys.exit(1)
 
-    # 自检 Postgres + 建表
+    # ── Step 3: 自检 Postgres + 只对活动表建表/清空 ───────────────
+    # TR 模式: 只有 ACTIVE_TABLE (last_price_tr) 被建表/清空，主表零接触。
+    # 普通模式: 只有 ACTIVE_TABLE (last_price) 被建表/清空。
     conn = get_db_conn()
     if conn is None:
         logger.error("DB 连接失败,退出")
         sys.exit(1)
-    ensure_table(conn)
-    truncate_table(conn)
+    ensure_table(conn, ACTIVE_TABLE)
+    truncate_table(conn, ACTIVE_TABLE)
 
-    # 等 hub
-    symbols = wait_for_hub()
+    # ── Step 4: 等 hub，取交集 ────────────────────────────────────
+    symbols = wait_for_hub(file_syms)
 
     # 非 daemon 线程,主流程退出时 join,保证最后一次 flush 跑完
     flush_threads = [
