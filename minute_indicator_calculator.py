@@ -330,6 +330,63 @@ def get_active_trade_date(conn):
         return datetime.now().date() # fallback
     return row[0]
 
+def reset_output_table_if_stale(conn, reset_age_minutes):
+    """
+    盘前自愈：让 market_data.minute_indicators 只保留当日数据。
+
+    判据（重启安全，避免误删当天数据）：
+      - 表为空                                   -> 不动
+      - 表中最新一行 bar_time 已"很旧"(>= reset_age_minutes 分钟)
+        说明是隔夜/新交易日首次启动，昨天的数据还留着 -> TRUNCATE 整表
+      - 表中最新一行是近期数据                     -> 判定为盘中重启，保留当日数据，不动
+
+    TRUNCATE 会为表和所有索引重建全新空文件，一并清除膨胀与潜在的索引页损坏，
+    是元数据级操作、瞬间完成（远快于 DELETE，也不产生死元组）。
+    reset_age_minutes <= 0 可关闭该功能。
+    """
+    if not reset_age_minutes or reset_age_minutes <= 0:
+        logger.info("Daily pre-open reset disabled (daily_reset_age_minutes<=0).")
+        return
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT max(bar_time) FROM market_data.minute_indicators;")
+            newest = cur.fetchone()[0]
+        conn.commit()  # 结束当前只读事务，便于随后切换 autocommit
+    except Exception as e:
+        conn.rollback()
+        logger.warning("Pre-open reset check failed, skipping reset: %r", e)
+        return
+
+    if newest is None:
+        logger.info("minute_indicators is empty; no pre-open reset needed.")
+        return
+
+    age = datetime.now() - newest
+    if age < timedelta(minutes=reset_age_minutes):
+        logger.info(
+            "Newest indicator row is only %s old (< %d min); treating as intraday restart, keeping data.",
+            age, reset_age_minutes,
+        )
+        return
+
+    logger.info(
+        "Newest indicator row is %s old (>= %d min) -> new trading session detected. "
+        "TRUNCATE minute_indicators (clears prior day, bloat & index corruption).",
+        age, reset_age_minutes,
+    )
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET lock_timeout = '30s';")
+            cur.execute("TRUNCATE TABLE market_data.minute_indicators;")
+            cur.execute("SET lock_timeout = 0;")  # 恢复默认，避免影响主循环写入
+        logger.info("Pre-open TRUNCATE completed; table reset to empty.")
+    except Exception as e:
+        logger.error("Pre-open TRUNCATE failed (continuing without reset): %r", e)
+    finally:
+        conn.autocommit = False
+
 def parse_trade_date(fields, bar_time):
     raw_trade_date = fields.get("trade_date")
     if raw_trade_date:
@@ -446,7 +503,10 @@ def run_calculator_redis(args):
     logger.info(f"Active intraday trade date: {active_trade_date}")
     for state in states.values():
         state.reset_for_trade_date(active_trade_date)
-    
+
+    # 盘前自愈：新交易日首次启动时清空输出表（重启安全，见函数说明）
+    reset_output_table_if_stale(conn, args.daily_reset_age_minutes)
+
     # Warmup
     logger.info(f"Starting Warmup from minute_bars (Parallel fetching with LIMIT 80) for trade_date={active_trade_date}...")
     
@@ -790,6 +850,8 @@ def main():
     parser.add_argument("--indicator-stream-maxlen", type=int, default=50000)
     
     parser.add_argument("--status-interval", type=int, default=60, help="Status print interval")
+    parser.add_argument("--daily-reset-age-minutes", type=int, default=180, 
+                        help="盘前自愈：若 minute_indicators 最新数据早于该分钟数，启动时 TRUNCATE 整表（新交易日首启）。<=0 关闭。")
     
     args = parser.parse_args()
     
