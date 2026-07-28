@@ -14,6 +14,14 @@ except ImportError:
     print("错误: pip install redis")
     sys.exit(1)
 
+try:
+    import psycopg2
+    HAS_PG = True
+except ImportError:
+    HAS_PG = False
+    # DB 降级,不直接退出
+import json
+
 # ── 参数 ──
 parser = argparse.ArgumentParser(description='Bid Thick Monitor (买盘逐档厚度监控)')
 parser.add_argument('--file',            type=str, required=True, help='股票白名单 txt')
@@ -29,7 +37,17 @@ parser.add_argument('--redis-port',     type=int, default=int(os.getenv('REDIS_P
 parser.add_argument('--redis-db',       type=int, default=0)
 parser.add_argument('--redis-password', type=str, default=os.getenv('REDIS_PASSWORD', None))
 parser.add_argument('--key-prefix',     type=str, default='ppro8')
+parser.add_argument('--table',          type=str, default='market_data.bid_thick_alert_tr', help='DB table name')
+parser.add_argument('--no-db',          action='store_true', help='关闭写库,只打印')
 args = parser.parse_args()
+
+DB_CONFIG = {
+    'dbname': os.getenv('DB_NAME', 'ppro8_market_data'),
+    'user': os.getenv('DB_USER', 'postgres'),
+    'password': os.getenv('DB_PASSWORD', 'postgres'),
+    'host': os.getenv('DB_HOST', 'localhost'),
+    'port': os.getenv('DB_PORT', '5432')
+}
 
 PFX = args.key_prefix
 _stop = False
@@ -76,6 +94,109 @@ def get_redis() -> redis.Redis:
             password=args.redis_password, decode_responses=True,
         )
     return _redis_client
+
+# ── DB ──
+_db_conn = None
+
+def get_db_conn():
+    global _db_conn
+    if args.no_db or not HAS_PG:
+        return None
+    
+    if _db_conn is not None:
+        try:
+            with _db_conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            return _db_conn
+        except Exception:
+            try:
+                _db_conn.close()
+            except:
+                pass
+            _db_conn = None
+            
+    try:
+        _db_conn = psycopg2.connect(**DB_CONFIG)
+        _db_conn.autocommit = True
+        return _db_conn
+    except Exception as e:
+        print(f"[{_ts()}] DB 连接失败: {e}")
+        return None
+
+def ensure_table():
+    conn = get_db_conn()
+    if not conn:
+        return
+    try:
+        schema, table = args.table.split('.') if '.' in args.table else ('public', args.table)
+        with conn.cursor() as cur:
+            cur.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+            cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {args.table} (
+                    id SERIAL PRIMARY KEY,
+                    symbol VARCHAR(20) NOT NULL,
+                    levels_compared INT NOT NULL,
+                    min_ratio NUMERIC(10,2),
+                    avg_ratio NUMERIC(10,2),
+                    max_ratio NUMERIC(10,2),
+                    min_bid_vol INT,
+                    l1_bid NUMERIC(10,2),
+                    l1_ask NUMERIC(10,2),
+                    levels JSONB,
+                    detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    recovered_at TIMESTAMP,
+                    duration_sec NUMERIC(10,2)
+                );
+            """)
+            cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_symbol ON {args.table}(symbol);")
+            cur.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_detected ON {args.table}(detected_at DESC);")
+    except Exception as e:
+        print(f"[{_ts()}] 确保 DB 表失败: {e}")
+
+def db_insert_alert(conn, sym, detail, l1_bid, l1_ask):
+    if conn is None: return None
+    ratios = [d[5] for d in detail]
+    bid_vols = [d[2] for d in detail]
+    levels_json = json.dumps([
+        {'level': lv, 'bid_price': bp, 'bid_vol': bv,
+         'ask_price': ap, 'ask_vol': av, 'ratio': round(r, 2)}
+        for (lv, bp, bv, ap, av, r) in detail
+    ])
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"INSERT INTO {args.table} "
+                f"(symbol, levels_compared, min_ratio, avg_ratio, max_ratio, "
+                f" min_bid_vol, l1_bid, l1_ask, levels) "
+                f"VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (sym, len(detail), round(min(ratios),2), round(sum(ratios)/len(ratios),2),
+                 round(max(ratios),2), min(bid_vols), l1_bid, l1_ask, levels_json))
+            return cur.fetchone()[0]
+    except Exception as e:
+        print(f"[{_ts()}] DB INSERT 失败: {e}"); return None
+
+def db_update_recovery(conn, db_id, duration):
+    if conn is None or db_id is None: return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {args.table} SET recovered_at = NOW(), duration_sec = %s WHERE id = %s",
+                (round(duration, 2), db_id)
+            )
+    except Exception as e:
+        print(f"[{_ts()}] DB UPDATE 失败: {e}")
+
+def db_clean_startup(conn):
+    if conn is None: return
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"UPDATE {args.table} SET recovered_at = NOW() WHERE recovered_at IS NULL"
+            )
+            if cur.rowcount > 0:
+                print(f"[{_ts()}] DB 启动清理: 将 {cur.rowcount} 个遗留活跃记录标记为已恢复")
+    except Exception as e:
+        print(f"[{_ts()}] DB 清理失败: {e}")
 
 def aggregate_book(bids_raw, asks_raw, l1_bid, l1_ask):
     bid_lv, ask_lv = {}, {}
@@ -131,6 +252,10 @@ def main():
         print(f"[{_ts()}] Redis 连接失败: {e}")
         sys.exit(1)
 
+    if not args.no_db:
+        ensure_table()
+        db_clean_startup(get_db_conn())
+
     print(f"[{_ts()}] 监测 {len(symbols)} 只，间隔 {args.interval}s，Ctrl+C 停止...")
     _last_summary = time.time()
     
@@ -171,7 +296,9 @@ def main():
                 _pending[sym] = _pending.get(sym, 0) + 1
                 if _pending[sym] >= args.confirm_rounds and sym not in _active:
                     _total_alerts += 1
-                    _active[sym] = {'since': now, 'detail': detail}
+                    
+                    db_id = db_insert_alert(get_db_conn(), sym, detail, l1_bid, l1_ask)
+                    _active[sym] = {'since': now, 'detail': detail, 'db_id': db_id}
                     
                     avg_ratio = sum(d[5] for d in detail) / len(detail)
                     min_ratio = min(d[5] for d in detail)
@@ -190,6 +317,7 @@ def main():
             info = _active.pop(sym)
             duration = now - info['since']
             print(f"[{_ts()}] ✓ RECOVERED: {sym:<6}  持续 {duration:.1f}s")
+            db_update_recovery(get_db_conn(), info.get('db_id'), duration)
             
         if now - _last_summary >= args.summary_interval:
             print(f"[{_ts()}] 📊 汇总: 当前活跃 {len(_active)} 只 / 累计告警 {_total_alerts} 次")
