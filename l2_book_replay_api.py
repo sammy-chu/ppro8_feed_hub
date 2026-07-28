@@ -31,6 +31,7 @@ parser.add_argument('--host', type=str, default='0.0.0.0')
 parser.add_argument('--port', type=int, default=8090)
 parser.add_argument('--debug', action='store_true')
 parser.add_argument('--table', type=str, default='market_data.l2_order_book_tr')
+parser.add_argument('--file', type=str, default='TR.txt', help='股票白名单(下拉用)')
 parser.add_argument('--max-frames', type=int, default=20000, help='单次请求最大帧数保护')
 parser.add_argument('--db-host', type=str, default=os.getenv('DB_HOST', 'localhost'))
 parser.add_argument('--db-port', type=int, default=int(os.getenv('DB_PORT', '5432')))
@@ -66,25 +67,25 @@ def health():
     return _json({'status': 'ok' if ok else 'degraded', 'db': ok,
                   'table': TABLE, 'time': datetime.now().isoformat()})
 
+def load_whitelist():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    for path in ([api_args.file] if os.path.isabs(api_args.file)
+                 else [os.path.join(script_dir, api_args.file)]):
+        if not os.path.exists(path):
+            continue
+        for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+            try:
+                with open(path, 'r', encoding=enc) as f:
+                    return [ln.strip().split(',')[0].strip().upper()
+                            for ln in f if ln.strip() and not ln.startswith('#')]
+            except UnicodeDecodeError:
+                continue
+    return []
+
 @app.route('/api/replay/symbols')
 def symbols():
-    d = request.args.get('date')  # 可选 'YYYY-MM-DD'；默认当天，避免全表扫描
-    conn = get_conn()
-    if conn is None: return _json({'error': 'DB connection failed'}, 503)
-    try:
-        with conn.cursor() as cur:
-            if d:
-                cur.execute(f"SELECT DISTINCT symbol FROM {TABLE} "
-                            f"WHERE snapshot_at::date = %s ORDER BY symbol", (d,))
-            else:
-                cur.execute(f"SELECT DISTINCT symbol FROM {TABLE} "
-                            f"WHERE snapshot_at::date = CURRENT_DATE ORDER BY symbol")
-            syms = [r[0] for r in cur.fetchall()]
-    except Exception as e:
-        return _json({'error': f'query failed: {e}'}, 500)
-    finally:
-        conn.close()
-    return _json({'symbols': syms, 'count': len(syms)})
+    syms = load_whitelist()
+    return _json({'symbols': syms, 'count': len(syms), 'source': 'whitelist'})
 
 def load_frames(conn, symbol, start, end, levels) -> List[Dict]:
     sql = (f"SELECT snapshot_at, side, level, price, volume, mmid_count, l1_bid, l1_ask "
