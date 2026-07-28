@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>订单簿回放</title>
+<style>
+  body{font-family:Consolas,monospace;background:#0d1117;color:#e6edf3;margin:0;padding:10px}
+  #controls,#playbar{margin-bottom:8px}
+  input,select,button{background:#161b22;color:#e6edf3;border:1px solid #30363d;padding:3px 6px}
+  #header{margin:6px 0;font-weight:bold}
+  .row{display:flex;align-items:center;gap:8px;height:16px;line-height:16px;white-space:pre}
+  .ask{color:#ff7b72}.bid{color:#7ee787}.mid{color:#8b949e;margin:4px 0}
+  .bar{display:inline-block;height:11px}.bar-ask{background:#da3633}.bar-bid{background:#238636}
+  #seek{width:420px;vertical-align:middle}
+</style></head>
+<body>
+  <div id="controls">
+    symbol <select id="symbol"></select>
+    start <input id="start" size="20" placeholder="2026-07-27 14:00:00">
+    end <input id="end" size="20" placeholder="2026-07-27 14:02:00">
+    levels <input id="levels" type="number" value="10" style="width:52px">
+    <button id="load">加载</button>
+    <span id="status"></span>
+  </div>
+  <div id="playbar">
+    <button id="play">▶</button>
+    <button id="stepBack">⏮</button>
+    <button id="stepFwd">⏭</button>
+    speed <select id="speed"><option>1</option><option>2</option><option selected>5</option><option>10</option></select>x
+    <input id="seek" type="range" min="0" value="0">
+    <span id="frameInfo"></span>
+  </div>
+  <div id="header"></div>
+  <div id="ladder"></div>
+  <div style="margin-top:20px;color:#8b949e;font-size:0.9em;">
+    * snapshot_at 为 UTC 时间；start / end 也按 UTC 理解。
+  </div>
+<script>
+let frames = [], idx = 0, maxVol = 1;
+const $ = id => document.getElementById(id);
+const setStatus = s => $('status').textContent = s;
+
+async function loadSymbols(){
+  try{
+    const j = await (await fetch('/api/replay/symbols')).json();
+    $('symbol').innerHTML = (j.symbols||[]).map(s=>`<option>${s}</option>`).join('');
+  }catch(e){ setStatus('symbols 加载失败'); }
+}
+async function loadFrames(){
+  const sym=$('symbol').value, start=$('start').value, end=$('end').value, levels=$('levels').value||10;
+  if(!sym||!start||!end){ setStatus('请填 symbol/start/end'); return; }
+  setStatus('加载中...');
+  const url=`/api/replay/frames?symbol=${encodeURIComponent(sym)}&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&levels=${levels}`;
+  const j = await (await fetch(url)).json();
+  if(j.error){ setStatus('错误: '+j.error); return; }
+  frames = j.frames||[];
+  if(!frames.length){ setStatus('区间内无数据'); return; }
+  maxVol = 1;
+  for(const f of frames){ for(const b of f.bids) maxVol=Math.max(maxVol,b.vol);
+                          for(const a of f.asks) maxVol=Math.max(maxVol,a.vol); }
+  idx = 0; $('seek').max = frames.length-1; $('seek').value = 0;
+  setStatus(`载入 ${frames.length} 帧`); render();
+}
+function bar(vol,cls){ const w=Math.round(180*vol/maxVol);
+  return `<span class="bar ${cls}" style="width:${w}px"></span>`; }
+function fmt(n,w){ return String(n).padStart(w); }
+function render(){
+  const f = frames[idx]; if(!f) return;
+  const spread=(f.l1_ask!=null&&f.l1_bid!=null)?(f.l1_ask-f.l1_bid).toFixed(4):'-';
+  $('header').innerHTML = `${$('symbol').value}　${f.ts}　帧 ${idx+1}/${frames.length}　spread=${spread}`;
+  let h='';
+  for(const a of f.asks.slice().reverse())
+    h+=`<div class="row ask">ASK ${fmt(a.level,2)} ${a.price.toFixed(4)} ${fmt(a.vol,8)} (${a.mmid_count}) ${bar(a.vol,'bar-ask')}</div>`;
+  h+=`<div class="mid">──  L1 ${f.l1_bid??'-'} / ${f.l1_ask??'-'}　spread ${spread}  ──</div>`;
+  for(const b of f.bids)
+    h+=`<div class="row bid">BID ${fmt(b.level,2)} ${b.price.toFixed(4)} ${fmt(b.vol,8)} (${b.mmid_count}) ${bar(b.vol,'bar-bid')}</div>`;
+  $('ladder').innerHTML = h;
+  $('seek').value = idx; $('frameInfo').textContent = `${idx+1}/${frames.length}`;
+}
+$('load').onclick = loadFrames;
+$('stepFwd').onclick = ()=>{ if(idx<frames.length-1){idx++;render();} };
+$('stepBack').onclick = ()=>{ if(idx>0){idx--;render();} };
+$('seek').oninput = e=>{ idx=parseInt(e.target.value)||0; render(); };
+loadSymbols();
+
+let playing=false, timer=null;
+function scheduleNext(){
+  if(!playing) return;
+  if(idx >= frames.length-1){ stop(); return; }
+  const speed = parseFloat($('speed').value)||1;
+  let dt = (new Date(frames[idx+1].ts) - new Date(frames[idx].ts))/1000/speed;
+  dt = Math.max(0, Math.min(dt, 5));          // maxGap=5s，截断长空档
+  timer = setTimeout(()=>{ idx++; render(); scheduleNext(); }, dt*1000);
+}
+function play(){ if(playing||!frames.length) return;
+  if(idx>=frames.length-1) idx=0;             // 播完再点从头开始
+  playing=true; $('play').textContent='⏸'; scheduleNext(); }
+function stop(){ playing=false; $('play').textContent='▶'; if(timer){clearTimeout(timer);timer=null;} }
+
+$('play').onclick = ()=> playing?stop():play();
+// 单步/拖动时若在播放，先停下
+['stepFwd','stepBack'].forEach(id=>{ const old=$(id).onclick; $(id).onclick=()=>{stop();old();}; });
+$('seek').addEventListener('input', stop);
+</script>
+</body></html>
