@@ -503,7 +503,10 @@ def run_calculator_redis(args):
     logger.info(f"Active intraday trade date: {active_trade_date}")
     for state in states.values():
         state.reset_for_trade_date(active_trade_date)
-    
+
+    # 盘前自愈：新交易日首次启动时清空输出表（重启安全，见函数说明）
+    reset_output_table_if_stale(conn, args.daily_reset_age_minutes)
+
     # Warmup
     logger.info(f"Starting Warmup from minute_bars (Parallel fetching with LIMIT 80) for trade_date={active_trade_date}...")
     
