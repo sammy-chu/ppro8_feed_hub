@@ -790,6 +790,8 @@ def main():
     parser.add_argument("--indicator-stream-maxlen", type=int, default=50000)
     
     parser.add_argument("--status-interval", type=int, default=60, help="Status print interval")
+    parser.add_argument("--daily-reset-age-minutes", type=int, default=180, 
+                        help="盘前自愈：若 minute_indicators 最新数据早于该分钟数，启动时 TRUNCATE 整表（新交易日首启）。<=0 关闭。")
     
     args = parser.parse_args()
     
