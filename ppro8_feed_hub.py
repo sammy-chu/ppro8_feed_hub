@@ -22,7 +22,7 @@ PPro8 Feed Hub — 唯一的 PPro8 订阅/数据采集进程
 
 数据写入 Redis 的结构(见 REDIS KEY 设计 一节):
     ppro8:l1:{symbol}        Hash    {bid, ask, last, ts}
-    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq"
+    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq,localtime,markettime"
     ppro8:l2:{symbol}:asks   Hash    同上
     ppro8:lv1:{symbol}       Hash    {open,high,low,last,volume,ts} (GetLv1快照)
     ppro8:tos:{symbol}       Stream  每条 {price,size,ts,market_time,
@@ -338,7 +338,7 @@ def _on_tos(raw_text: str):
 #
 # 为避免每条 UDP 消息都单独往返 Redis,同样走攒批 pipeline 写入。
 
-_l2l1_buf: list = []     # [('L2', sym, side, mmid, price, volume, seq), ('L1', sym, bid, ask, last), ...]
+_l2l1_buf: list = []     # [('L2', sym, side, mmid, price, volume, seq, ltime, mtime), ('L1', sym, bid, ask, last), ...]
 _l2l1_buf_lock = threading.Lock()
 _L2L1_BUF_SIZE = 80
 
@@ -350,13 +350,13 @@ def _flush_l2l1_buf(buf: list):
         pipe = r.pipeline(transaction=False)
         for item in buf:
             if item[0] == 'L2':
-                _, sym, side, mmid, price, volume, seq = item
+                _, sym, side, mmid, price, volume, seq, ltime, mtime = item
                 hkey = f"{PFX}:l2:{sym}:{'bids' if side == 'B' else 'asks'}"
                 field = f"{price:.6f}|{mmid}"
                 if volume <= 0:
                     pipe.hdel(hkey, field)
                 else:
-                    pipe.hset(hkey, field, f"{volume},{seq}")
+                    pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime}")
             else:  # 'L1'
                 _, sym, bid, ask, last = item
                 hkey = f"{PFX}:l1:{sym}"
