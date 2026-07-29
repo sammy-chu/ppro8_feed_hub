@@ -1273,9 +1273,11 @@ def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
     out = {}
     for field, val in raw.items():
         try:
-            vol_s, seq_s = val.split(',', 1)
-            out[field] = (int(vol_s), int(seq_s))
-        except (ValueError, AttributeError):
+            parts = val.split(',')
+            vol = int(parts[0])
+            seq = int(parts[1]) if len(parts) > 1 else 0
+            out[field] = (vol, seq)
+        except (ValueError, AttributeError, IndexError):
             continue
     return out
 

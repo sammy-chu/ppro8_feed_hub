@@ -186,18 +186,20 @@ def fetch_books(symbols: List[str]) -> Dict[str, dict]:
                 for field, val in (raw or {}).items():
                     try:
                         price_s, mmid = field.split('|', 1)
-                        vol_s, seq_s  = val.split(',', 1)
+                        parts = val.split(',')
                         price = float(price_s)
-                        vol   = int(vol_s)
-                        seq   = int(seq_s)
-                    except (ValueError, AttributeError):
+                        vol   = int(parts[0])
+                        seq   = int(parts[1]) if len(parts) > 1 else 0
+                        ltime = parts[2] if len(parts) > 2 else ''
+                        mtime = parts[3] if len(parts) > 3 else ''
+                    except (ValueError, AttributeError, IndexError):
                         continue
                     if vol <= 0:
                         continue
                     # 过滤掉以 +++ 开头的汇总层数据
                     if mmid == '+++':
                         continue
-                    pm.setdefault(price, {})[mmid] = (vol, seq)
+                    pm.setdefault(price, {})[mmid] = (vol, seq, ltime, mtime)
                 # 计算每一档的汇总 vol、保留 mmid 详情，并计算 Depth（该价格下有多少个不同的MM挂单）
                 levels = [[p, sum(info[0] for info in mm.values()), mm, len(mm)] for p, mm in pm.items()]
                 levels.sort(key=lambda x: x[0], reverse=is_bid)

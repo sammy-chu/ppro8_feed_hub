@@ -56,7 +56,9 @@ def main():
         for k, v in sorted_bids:
             try:
                 price, mmid = k.split('|', 1)
-                vol, seq = v.split(',', 1)
+                parts = v.split(',')
+                vol   = parts[0]
+                seq   = parts[1] if len(parts) > 1 else ''
                 print(f"  {price:<15} | {mmid:<10} | {vol:<15} | {seq:<20}")
             except ValueError:
                 print(f"  {k:<20} => {v} (解析异常)")
@@ -76,7 +78,9 @@ def main():
         for k, v in sorted_asks:
             try:
                 price, mmid = k.split('|', 1)
-                vol, seq = v.split(',', 1)
+                parts = v.split(',')
+                vol   = parts[0]
+                seq   = parts[1] if len(parts) > 1 else ''
                 print(f"  {price:<15} | {mmid:<10} | {vol:<15} | {seq:<20}")
             except ValueError:
                 print(f"  {k:<20} => {v} (解析异常)")
