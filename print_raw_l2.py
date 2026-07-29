@@ -49,8 +49,8 @@ def main():
     if not bids_data:
         print("  (空 / 无数据)")
     else:
-        print(f"  {'价格 (Price)':<15} | {'做市商 (MMID)':<10} | {'挂单量 (Volume)':<15} | {'序列号 (Seq)':<20}")
-        print("  " + "-"*65)
+        print(f"  {'价格':<12} | {'MMID':<8} | {'量':<10} | {'Seq':<10} | {'LocalTime':<14} | {'MarketTime':<14}")
+        print("  " + "-"*80)
         # 按照价格降序排序打印
         sorted_bids = sorted(bids_data.items(), key=lambda x: float(x[0].split('|')[0]) if '|' in x[0] else 0, reverse=True)
         for k, v in sorted_bids:
@@ -59,7 +59,9 @@ def main():
                 parts = v.split(',')
                 vol   = parts[0]
                 seq   = parts[1] if len(parts) > 1 else ''
-                print(f"  {price:<15} | {mmid:<10} | {vol:<15} | {seq:<20}")
+                ltime = parts[2] if len(parts) > 2 else ''
+                mtime = parts[3] if len(parts) > 3 else ''
+                print(f"  {price:<12} | {mmid:<8} | {vol:<10} | {seq:<10} | {ltime:<14} | {mtime:<14}")
             except ValueError:
                 print(f"  {k:<20} => {v} (解析异常)")
     print(f"  总计记录数: {len(bids_data)}\n")
@@ -71,8 +73,8 @@ def main():
     if not asks_data:
         print("  (空 / 无数据)")
     else:
-        print(f"  {'价格 (Price)':<15} | {'做市商 (MMID)':<10} | {'挂单量 (Volume)':<15} | {'序列号 (Seq)':<20}")
-        print("  " + "-"*65)
+        print(f"  {'价格':<12} | {'MMID':<8} | {'量':<10} | {'Seq':<10} | {'LocalTime':<14} | {'MarketTime':<14}")
+        print("  " + "-"*80)
         # 按照价格升序排序打印
         sorted_asks = sorted(asks_data.items(), key=lambda x: float(x[0].split('|')[0]) if '|' in x[0] else float('inf'))
         for k, v in sorted_asks:
@@ -81,7 +83,9 @@ def main():
                 parts = v.split(',')
                 vol   = parts[0]
                 seq   = parts[1] if len(parts) > 1 else ''
-                print(f"  {price:<15} | {mmid:<10} | {vol:<15} | {seq:<20}")
+                ltime = parts[2] if len(parts) > 2 else ''
+                mtime = parts[3] if len(parts) > 3 else ''
+                print(f"  {price:<12} | {mmid:<8} | {vol:<10} | {seq:<10} | {ltime:<14} | {mtime:<14}")
             except ValueError:
                 print(f"  {k:<20} => {v} (解析异常)")
     print(f"  总计记录数: {len(asks_data)}\n")
