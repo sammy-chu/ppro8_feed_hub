@@ -333,7 +333,7 @@ def _on_tos(raw_text: str):
 # 7. L2/L1 回调 → 写入 Redis Hash
 # ══════════════════════════════════════════════════════════════════
 # L2: 维护每只股票的 bids/asks 两个 Hash, field = "{price}|{mmid}",
-#     value = "volume,seq"。volume=0 时删除该 field(对应挂单被撤)。
+#     value = "volume,seq,localtime,markettime"。volume=0 时删除该 field(对应挂单被撤)。
 # L1: 维护 bid/ask/last 三个字段的 Hash,每次收到更新即覆盖写入。
 #
 # 为避免每条 UDP 消息都单独往返 Redis,同样走攒批 pipeline 写入。
@@ -388,6 +388,7 @@ def _on_l2_l1(raw_text: str):
                     'L2', sym, pairs['Side'], pairs['Mmid'],
                     float(pairs['Price']), int(pairs['Volume']),
                     int(pairs['SequenceNumber']),
+                    pairs.get('LocalTime', ''), pairs.get('MarketTime', ''),
                 ))
             except (KeyError, ValueError):
                 pass
