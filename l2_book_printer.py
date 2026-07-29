@@ -378,9 +378,18 @@ def print_book(sym: str, book: dict):
 
         if args.show_mm:
             def _mm_str(mm: dict) -> str:
-                # mm: { mmid: (vol, seq) }
+                def _one(mid, v):
+                    base = f"{mid}:{v[0]:,}#{v[1]}" if v[1] > 0 else f"{mid}:{v[0]:,}"
+                    lt = v[2] if len(v) > 2 else ''
+                    mt = v[3] if len(v) > 3 else ''
+                    tparts = []
+                    if lt:
+                        tparts.append(f"L{lt}")
+                    if mt and mt != '00:00:00.000':
+                        tparts.append(f"M{mt}")
+                    return base + (' ' + ' '.join(tparts) if tparts else '')
                 return '  '.join(
-                    f"{mid}:{v[0]:,}#{v[1]}" if v[1] > 0 else f"{mid}:{v[0]:,}"
+                    _one(mid, v)
                     for mid, v in sorted(mm.items(), key=lambda x: -x[1][0])
                 )
             b_mm = _mm_str(bmm) if idx < len(bids) else ''
