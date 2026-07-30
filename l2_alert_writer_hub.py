@@ -399,7 +399,7 @@ class OrderBook:
 # ══════════════════════════════════════════════════════════════════
 # 不再自己注册/监听 UDP —— 只读 ppro8_feed_hub.py 已经写好的快照:
 #   ppro8:l1:{symbol}        Hash {bid, ask, last, ts}
-#   ppro8:l2:{symbol}:bids   Hash {price}|{mmid} -> "volume,seq"
+#   ppro8:l2:{symbol}:bids   Hash {price}|{mmid} -> "volume,seq,localtime,markettime"
 #   ppro8:l2:{symbol}:asks   Hash 同上
 
 _books: Dict[str, OrderBook] = {}
@@ -448,7 +448,7 @@ def check_hub_alive() -> bool:
 
 
 def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
-    """把 Redis HGETALL 返回的 {field: "volume,seq"} 转成 {field: (volume, seq)}。"""
+    """把 Redis HGETALL 返回的 {field: "volume,seq,localtime,markettime"} 转成 {field: (volume, seq)}。"""
     out = {}
     for field, val in raw.items():
         try:

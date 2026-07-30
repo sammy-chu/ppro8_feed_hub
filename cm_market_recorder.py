@@ -15,7 +15,7 @@ CM 期货合约数据(如 MES\\U26.CM、MNQ\\U26.CM)，写入 5 张独立的 Pos
         ↓ 写入 Redis
         ├── ppro8:tos:{symbol}           Stream  逐笔成交
         ├── ppro8:l1:{symbol}            Hash    {bid, ask, last, ts}
-        ├── ppro8:l2:{symbol}:bids       Hash    "{price}|{mmid}" -> "volume,seq"
+        ├── ppro8:l2:{symbol}:bids       Hash    "{price}|{mmid}" -> "volume,seq,localtime,markettime"
         └── ppro8:l2:{symbol}:asks       Hash    同上
         ↓
     cm_market_recorder.py (本程序)

@@ -389,7 +389,7 @@ def check_hub_alive() -> bool:
         return False
 
 def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
-    """把 Redis HGETALL 返回的 {field: "volume,seq"} 转成 {field: (volume, seq)}。"""
+    """把 Redis HGETALL 返回的 {field: "volume,seq,localtime,markettime"} 转成 {field: (volume, seq)}。"""
     out = {}
     for field, val in raw.items():
         try:

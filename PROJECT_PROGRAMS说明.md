@@ -91,8 +91,8 @@ Redis 输出：
 
 ```text
 ppro8:l1:{symbol}          Hash，bid/ask/last/ts
-ppro8:l2:{symbol}:bids     Hash，price|mmid -> volume,seq
-ppro8:l2:{symbol}:asks     Hash，price|mmid -> volume,seq
+ppro8:l2:{symbol}:bids     Hash，price|mmid -> volume,seq,localtime,markettime
+ppro8:l2:{symbol}:asks     Hash，price|mmid -> volume,seq,localtime,markettime
 ppro8:lv1:{symbol}         Hash，open/high/low/last/volume/ts 等 Lv1 快照
 ppro8:tos:{symbol}         Stream，逐笔成交 price/size/ts/market_time/condition/tick/mmid/side
 ppro8:hub:heartbeat        String，Hub 心跳时间戳
