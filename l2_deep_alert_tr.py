@@ -1,7 +1,8 @@
 """
 l2_deep_alert_tr.py — TR 深档大单检测(契约需求四)
 纯读 market_data.l2_order_book_tr,判定 depth>=6(第6层及更远) & 该层挂单量>=4000手,
-UPSERT 到 market_data.l2_active_orders_tr。每次启动清空目标表。
+UPSERT 到独立表 market_data.l2_deep_alert_tr。每次启动清空目标表。
+本进程独占该表,与 l2_alert_writer_hub 的 l2_active_orders_tr 完全隔离,互不影响。
 比值(vol/前5档均量)不再作为硬性条件,仅作参考记录; 需要时用 --ratio>0 重新启用。
 依赖: pip install psycopg2-binary redis
 """
@@ -26,7 +27,7 @@ p.add_argument('--depth-max',   type=int,   default=100,   help='最大档位(�
 p.add_argument('--min-vol',     type=int,   default=4000,  help='单档最小挂单量(手),达到即告警')
 p.add_argument('--ratio',       type=float, default=0.0,   help='深档量/前5档均量 阈值(0=禁用,仅按绝对挂单量)')
 p.add_argument('--miss-rounds', type=int,   default=300,   help='连续N轮未见即删除(1轮≈interval)')
-p.add_argument('--table',       type=str,   default='market_data.l2_active_orders_tr')
+p.add_argument('--table',       type=str,   default='market_data.l2_deep_alert_tr')
 p.add_argument('--src-table',   type=str,   default='market_data.l2_order_book_tr')
 p.add_argument('--market-open-hour', type=int, default=14, help='TR 本地开盘小时,早于此不评估')
 p.add_argument('--redis-host',  type=str, default=os.getenv('REDIS_HOST','127.0.0.1'))
@@ -78,8 +79,31 @@ def get_db_conn():
             logger.error("DB 连接失败: %s", e); return None
 
 def ensure_table_exists(conn):
+    """本进程独占该表,直接 CREATE IF NOT EXISTS。字段与 l2_active_orders_tr 保持兼容,
+    便于将来若需要合表或前端切换只读源。"""
+    _tbl_short = args.table.split('.')[-1]
     with conn.cursor() as c:
-        c.execute(f"SELECT 1 FROM {args.table} LIMIT 1")
+        c.execute(f"""
+            CREATE SCHEMA IF NOT EXISTS market_data;
+            CREATE TABLE IF NOT EXISTS {args.table} (
+                stock_code   TEXT        NOT NULL,
+                alert_type   TEXT        NOT NULL,   -- 'bid' / 'ask'
+                price        NUMERIC     NOT NULL,
+                volume       INTEGER     NOT NULL,
+                depth        SMALLINT    NOT NULL,
+                price_ratio  NUMERIC,
+                median_vol   NUMERIC,
+                first_seen   TIMESTAMPTZ NOT NULL,
+                last_seen    TIMESTAMPTZ NOT NULL,
+                alive_rounds INTEGER     NOT NULL DEFAULT 1,
+                trade_date   DATE        NOT NULL DEFAULT CURRENT_DATE,
+                PRIMARY KEY (stock_code, alert_type, price)
+            );
+            CREATE INDEX IF NOT EXISTS idx_{_tbl_short}_date
+                ON {args.table} (trade_date);
+            CREATE INDEX IF NOT EXISTS idx_{_tbl_short}_vol
+                ON {args.table} (trade_date, volume DESC);
+        """)
     conn.commit()
     logger.info("目标表就绪: %s", args.table)
 
@@ -280,8 +304,7 @@ def main():
     try:
         ensure_table_exists(conn)
     except Exception as e:
-        logger.error("表 %s 不存在或不可查: %s", args.table, e)
-        logger.error("请先运行: python l2_alert_writer_hub.py --file TR.txt --market tr  (只需跑一次建表)")
+        logger.error("目标表建表失败 %s: %s", args.table, e)
         sys.exit(1)
     clear_table(conn)          # 每次启动清空目标表
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
