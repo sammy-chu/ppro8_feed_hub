@@ -1,7 +1,8 @@
 """
 l2_deep_alert_tr.py — TR 深档大单检测(契约需求四)
-纯读 market_data.l2_order_book_tr,判定 depth>=6 & vol>=200 & vol/avg(1..5)>=20,
-UPSERT 到 market_data.l2_active_orders_tr。不改任何现有采集/告警。
+纯读 market_data.l2_order_book_tr,判定 depth>=6(第6层及更远) & 该层挂单量>=4000手,
+UPSERT 到 market_data.l2_active_orders_tr。每次启动清空目标表。
+比值(vol/前5档均量)不再作为硬性条件,仅作参考记录; 需要时用 --ratio>0 重新启用。
 依赖: pip install psycopg2-binary redis
 """
 import os, sys, time, signal, logging, argparse, threading
@@ -20,10 +21,10 @@ p = argparse.ArgumentParser(description='TR 深档大单检测(契约需求四)'
 p.add_argument('--file',        type=str,   required=True, help='TR 白名单 txt')
 p.add_argument('--interval',    type=float, default=1.0,   help='评估间隔秒')
 p.add_argument('--freshness',   type=float, default=5.0,   help='盘口快照新鲜度秒')
-p.add_argument('--depth-min',   type=int,   default=6,     help='起始档位(含)')
-p.add_argument('--depth-max',   type=int,   default=10,    help='最大档位(含)')
-p.add_argument('--min-vol',     type=int,   default=200,   help='单档最小挂单量(手)')
-p.add_argument('--ratio',       type=float, default=20.0,  help='深档量/前5档均量 阈值')
+p.add_argument('--depth-min',   type=int,   default=6,     help='起始档位(含),第6层及更远')
+p.add_argument('--depth-max',   type=int,   default=100,   help='最大档位(含),放大以覆盖更深档')
+p.add_argument('--min-vol',     type=int,   default=4000,  help='单档最小挂单量(手),达到即告警')
+p.add_argument('--ratio',       type=float, default=0.0,   help='深档量/前5档均量 阈值(0=禁用,仅按绝对挂单量)')
 p.add_argument('--miss-rounds', type=int,   default=300,   help='连续N轮未见即删除(1轮≈interval)')
 p.add_argument('--table',       type=str,   default='market_data.l2_active_orders_tr')
 p.add_argument('--src-table',   type=str,   default='market_data.l2_order_book_tr')
@@ -81,6 +82,26 @@ def ensure_table_exists(conn):
         c.execute(f"SELECT 1 FROM {args.table} LIMIT 1")
     conn.commit()
     logger.info("目标表就绪: %s", args.table)
+
+def clear_table(conn):
+    """每次启动清空目标表(全表),并重置内存状态。"""
+    try:
+        with conn.cursor() as c:
+            c.execute(f"TRUNCATE TABLE {args.table}")
+        conn.commit()
+    except Exception as e:
+        # 无 TRUNCATE 权限时回退 DELETE 全表
+        conn.rollback()
+        logger.warning("TRUNCATE 失败(%s),回退 DELETE 全表", e)
+        try:
+            with conn.cursor() as c:
+                c.execute(f"DELETE FROM {args.table}")
+            conn.commit()
+        except Exception as e2:
+            logger.error("DELETE 全表失败: %s", e2); conn.rollback(); return
+    with _active_lock:
+        _active.clear()
+    logger.info("启动已清空目标表: %s", args.table)
 
 def market_open() -> bool:
     return datetime.now().hour >= args.market_open_hour
@@ -147,25 +168,25 @@ def _fetch_books(symbols):
     return book
 
 def _detect(book):
-    """返回 list[dict]: {symbol,side,price,volume,depth,price_ratio,median_vol}"""
+    """返回 list[dict]: {symbol,side,price,volume,depth,price_ratio,median_vol}
+
+    需求: 买/卖盘口第6层及更远(depth>=depth_min) 且 该层挂单量>=min_vol(默认4000手) 即告警。
+    比值(vol/前5档均量)不再作为硬性条件, 仅作参考字段; 当 --ratio>0 时才启用为附加过滤。
+    """
     out = []
     for sym, bk in book.items():
         for side in ('bid', 'ask'):
             lv = bk[side]
+            # 前5档均量: 仅用于参考字段(median_vol/price_ratio), 缺失不影响深档判定
             top5 = [lv[i][1] for i in range(1, 6) if i in lv and lv[i][1] > 0]
-            if len(top5) < 3:                # 前5档不完整,信号不可靠
-                continue
-            avg5 = sum(top5) / len(top5)
-            if avg5 <= 0:
-                continue
-            for d in range(args.depth_min, args.depth_max + 1):
-                if d not in lv:
+            avg5 = (sum(top5) / len(top5)) if top5 else 0.0
+            for d, (price, vol) in lv.items():
+                if d < args.depth_min or d > args.depth_max:
                     continue
-                price, vol = lv[d]
-                if vol < args.min_vol or price <= 0:
+                if price <= 0 or vol < args.min_vol:
                     continue
-                ratio = vol / avg5
-                if ratio < args.ratio:
+                ratio = (vol / avg5) if avg5 > 0 else 0.0
+                if args.ratio > 0 and ratio < args.ratio:   # 默认 ratio=0 -> 不启用比值过滤
                     continue
                 out.append({'symbol':sym,'side':side,'price':price,'volume':int(vol),
                             'depth':d,'price_ratio':round(ratio,2),'median_vol':round(avg5,1)})
@@ -262,6 +283,7 @@ def main():
         logger.error("表 %s 不存在或不可查: %s", args.table, e)
         logger.error("请先运行: python l2_alert_writer_hub.py --file TR.txt --market tr  (只需跑一次建表)")
         sys.exit(1)
+    clear_table(conn)          # 每次启动清空目标表
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     logger.info("骨架启动,%.1fs 一轮", args.interval)
     while not _stop.is_set():
