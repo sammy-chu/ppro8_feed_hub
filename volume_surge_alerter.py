@@ -1,7 +1,13 @@
 """
 volume_surge_alerter.py — TR 实时放量引爆告警器
 纯读 Redis ppro8:tos:{symbol}，滚动窗(爆发窗 vs 缩量窗)在引爆瞬间告警，
-只写 market_data.volume_surge_alerts(只追加)。不改任何现有采集。
+只写 market_data.volume_surge_alerts[_<market>](只追加)。不改任何现有采集。
+
+按 ohlc_writer_hub.py 同一模式:根据 --file 文件名自动推表后缀,
+  --file TR.txt → market_data.volume_surge_alerts_tr
+  --file BL.txt (或不指定) → market_data.volume_surge_alerts (默认)
+用户显式传 --table 时以用户参数为准。
+
 依赖: pip install redis psycopg2-binary
 """
 import os, sys, time, signal, logging, argparse, threading
@@ -34,6 +40,15 @@ parser.add_argument('--redis-db',       type=int,   default=0)
 parser.add_argument('--redis-password', type=str,   default=os.getenv('REDIS_PASSWORD', None))
 parser.add_argument('--key-prefix',     type=str,   default='ppro8')
 args = parser.parse_args()
+
+# ── 根据 --file 文件名自动推断表后缀(与 ohlc_writer_hub.py 一致) ──
+# --file TR.txt → 后缀 "_tr",表名变为 volume_surge_alerts_tr
+# --file BL.txt 或未指定文件时不加后缀(保持默认行为)
+# 仅当用户没有显式覆盖 --table 时才生效
+if args.file and args.table == 'market_data.volume_surge_alerts':
+    _base = os.path.splitext(os.path.basename(args.file))[0].upper()
+    if _base and _base != 'BL':
+        args.table = f'market_data.volume_surge_alerts_{_base.lower()}'
 
 if args.burst_secs <= 0 or args.quiet_secs <= 0:
     print("错误: burst-secs / quiet-secs 必须为正"); sys.exit(1)
@@ -97,6 +112,7 @@ def get_db_conn():
             logger.error("DB 连接失败: %s", e); return None
 
 def ensure_table(conn):
+    _tbl_short = args.table.split('.')[-1]           # 索引名以物理表名派生,避免 BL/TR 冲突
     query = f"""
     CREATE SCHEMA IF NOT EXISTS market_data;
     CREATE TABLE IF NOT EXISTS {args.table} (
@@ -115,7 +131,7 @@ def ensure_table(conn):
         price_low NUMERIC NOT NULL,
         price_chg NUMERIC NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_volume_surge_alerts_symbol_time 
+    CREATE INDEX IF NOT EXISTS idx_{_tbl_short}_symbol_time
         ON {args.table}(symbol, trigger_time DESC);
     """
     with conn.cursor() as cur:
@@ -237,8 +253,8 @@ def _save_alerts(conn, fires):
                        f"价格: {f['first']} -> {f['last']} (高{f['high']} 低{f['low']}) 涨跌{f['chg']}%\n" +
                        "="*60 + "\n")
                        
-    query = """
-        INSERT INTO market_data.volume_surge_alerts
+    query = f"""
+        INSERT INTO {args.table}
         (symbol, trigger_time, burst_vol, burst_trades, quiet_vol, burst_rate, quiet_rate, surge_ratio, price_first, price_last, price_high, price_low, price_chg)
         VALUES %s
     """
