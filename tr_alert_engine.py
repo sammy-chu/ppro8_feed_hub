@@ -270,8 +270,13 @@ def eval_burst(now):
             if not dq: continue
             win_vol = sum(sz for ts,sz,_ in dq if ts >= b_start)
             if win_vol < args.vol_burst: continue
+            win_pxs = [px for ts,_,px in dq if ts >= b_start]
+            chg_pct = None
+            if len(win_pxs) >= 2 and win_pxs[0] > 0:
+                chg_pct = round((win_pxs[-1] - win_pxs[0]) / win_pxs[0] * 100, 3)
             rec = _base_rec(sym, 4, '爆量脉冲预警')
             rec.update({'last_price':dq[-1][2],'win_volume':win_vol,
+                        'change_pct':chg_pct,
                         'pin_until':datetime.now()+timedelta(seconds=args.pin_secs),
                         'flash':True, 'bg_color':'yellow',
                         'thresholds':{'vol_burst':args.vol_burst,'window':args.vol_window}})
@@ -289,7 +294,9 @@ def eval_volatility(now):
             if abs(chg) < args.volat_pct: continue
             direction = 'up' if chg > 0 else 'down'
             rec = _base_rec(sym, 2, '急速波动预警')
-            rec.update({'last_price':last_px,'win_change_pct':round(chg,3),'direction':direction,
+            rec.update({'last_price':last_px,'win_change_pct':round(chg,3),
+                        'change_pct':round(chg,3),
+                        'direction':direction,
                         'pin_until':datetime.now()+timedelta(seconds=args.pin_secs),
                         'flash':True,'flash_color':('red' if direction=='up' else 'green'),
                         'thresholds':{'volat_pct':args.volat_pct,'window':args.volat_window}})
