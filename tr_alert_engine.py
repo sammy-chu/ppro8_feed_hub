@@ -273,7 +273,7 @@ def eval_burst(now):
             rec = _base_rec(sym, 4, '爆量脉冲预警')
             rec.update({'last_price':dq[-1][2],'win_volume':win_vol,
                         'pin_until':datetime.now()+timedelta(seconds=args.pin_secs),
-                        'flash':True,'flash_color':'yellow','bg_color':'yellow',
+                        'flash':True, 'bg_color':'yellow',
                         'thresholds':{'vol_burst':args.vol_burst,'window':args.vol_window}})
             emit(rec, int(args.pin_secs))
 
