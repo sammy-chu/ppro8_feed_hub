@@ -406,6 +406,48 @@ market_data.l2_order_events_<market>
 python l2_alert_writer_hub.py --file BL.txt --market BL --ratio 10 --min-vol 1000
 ```
 
+### `tr_alert_engine.py`
+
+作用：TR 五合一预警引擎，实时评估暴跌、急速波动、大单托盘、爆量脉冲、周期放量 5 大预警。
+
+输入：
+```text
+ppro8:tos:{symbol}
+market_data.l2_order_book_tr
+market_data.ohlc_snapshot_tr
+```
+
+输出：
+```text
+market_data.tr_alerts
+market_data.vol_5m_tr
+Redis Hash: ppro8:tralert:{1..5}:{symbol}
+```
+
+典型启动：
+```bash
+python tr_alert_engine.py --file TR.txt
+```
+
+### `l2_deep_alert_tr.py`
+
+作用：TR 深档大单检测（契约需求四），独立进程只服务 TR 市场。
+
+输入：
+```text
+market_data.l2_order_book_tr
+```
+
+输出：
+```text
+market_data.l2_active_orders_tr
+```
+
+典型启动：
+```bash
+python l2_deep_alert_tr.py --file TR.txt
+```
+
 ### `pricescanner/`
 
 作用：Tick Momentum Scanner，基于逐笔成交流检测短周期价格动量。
@@ -616,6 +658,8 @@ python intra_spread_trade_printer.py --file BL.txt --watch 1
 | `l2_alert_writer_hub.py` | `market_data.l2_alert_history_<market>`, `market_data.l2_active_orders_<market>`, `market_data.l2_order_events_<market>` |
 | `slip_trade_printer.py` | `market_data.slip_trades` |
 | `intra_spread_trade_printer.py` | `market_data.intra_spread_trades` |
+| `tr_alert_engine.py` | `market_data.tr_alerts`, `market_data.vol_5m_tr` |
+| `l2_deep_alert_tr.py` | `market_data.l2_active_orders_tr` |
 
 ## 10. Redis Key 汇总
 
@@ -630,6 +674,7 @@ python intra_spread_trade_printer.py --file BL.txt --watch 1
 | `ppro8:hub:symbols` | Set | Hub 当前订阅股票 |
 | `ppro8:last_price` | Hash | 每只股票最新成交价 |
 | `ppro8:last_price_meta` | Hash | 最新成交价元数据 JSON |
+| `ppro8:tralert:{1..5}:{symbol}` | Hash | TR五大预警实时存活态 |
 
 ## 11. 注意事项和风险点
 
