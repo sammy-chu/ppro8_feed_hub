@@ -203,10 +203,13 @@ def eval_crash():
     except Exception as e:
         logger.error("预警1 查询失败: %s", e); conn.rollback(); return
     ttl = _pin_permanent_ttl()
+    pin_until_dt = datetime.now() + timedelta(seconds=ttl)
     for sym, last, prev, chg in rows:
         rec = _base_rec(sym, 1, '暴跌永久预警')
         rec.update({'last_price':last,'prev_close':prev,'change_pct':chg,
-                    'pin_permanent':True,'thresholds':{'crash_pct':args.crash_pct}})
+                    'pin_permanent':True,
+                    'pin_until':pin_until_dt,
+                    'thresholds':{'crash_pct':args.crash_pct}})
         emit(rec, ttl, dedup=(sym not in _fired_crash))
         _fired_crash.add(sym)
 
