@@ -85,9 +85,172 @@ def ensure_table_exists(conn):
 def market_open() -> bool:
     return datetime.now().hour >= args.market_open_hour
 
+_active = {}
+_active_lock = threading.Lock()
+_stats = defaultdict(int)
+
+def _heartbeat():
+    while not _stop.is_set():
+        _stop.wait(30)
+        if _stop.is_set(): break
+        with _active_lock:
+            active_n = len(_active)
+        logger.info("心跳: active=%d  cumulative=%s", active_n, dict(_stats))
+
+UPSERT_SQL = f"""
+INSERT INTO {args.table} (
+    stock_code, alert_type, price, volume, depth,
+    price_ratio, median_vol, first_seen, last_seen,
+    alive_rounds, trade_date
+) VALUES %s
+ON CONFLICT (stock_code, alert_type, price) DO UPDATE SET
+    volume       = EXCLUDED.volume,
+    depth        = EXCLUDED.depth,
+    price_ratio  = EXCLUDED.price_ratio,
+    median_vol   = EXCLUDED.median_vol,
+    last_seen    = EXCLUDED.last_seen,
+    alive_rounds = EXCLUDED.alive_rounds
+"""
+
+FETCH_SQL_TMPL = """
+WITH latest AS (
+    SELECT symbol, MAX(snapshot_at) AS ts
+    FROM {src}
+    WHERE symbol = ANY(%s)
+      AND snapshot_at >= NOW() - (%s || ' seconds')::interval
+    GROUP BY symbol
+)
+SELECT b.symbol, b.side, b.level, b.price, b.volume
+FROM {src} b JOIN latest l
+  ON b.symbol=l.symbol AND b.snapshot_at=l.ts
+WHERE b.side IN ('bid','ask') AND b.level <= %s
+"""
+
+def _fetch_books(symbols):
+    conn = get_db_conn()
+    if conn is None: return {}
+    sql = FETCH_SQL_TMPL.format(src=args.src_table)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql, (symbols, str(int(args.freshness)), args.depth_max))
+            rows = cur.fetchall()
+        conn.commit()
+    except Exception as e:
+        logger.error("拉盘口失败: %s", e); conn.rollback(); return {}
+    # {sym: {'bid':{lvl:(price,vol)}, 'ask':{lvl:(price,vol)}}}
+    book = defaultdict(lambda: {'bid':{}, 'ask':{}})
+    for sym, side, lvl, price, vol in rows:
+        try:
+            book[sym][side][int(lvl)] = (float(price or 0), float(vol or 0))
+        except (TypeError, ValueError):
+            continue
+    return book
+
+def _detect(book):
+    """返回 list[dict]: {symbol,side,price,volume,depth,price_ratio,median_vol}"""
+    out = []
+    for sym, bk in book.items():
+        for side in ('bid', 'ask'):
+            lv = bk[side]
+            top5 = [lv[i][1] for i in range(1, 6) if i in lv and lv[i][1] > 0]
+            if len(top5) < 3:                # 前5档不完整,信号不可靠
+                continue
+            avg5 = sum(top5) / len(top5)
+            if avg5 <= 0:
+                continue
+            for d in range(args.depth_min, args.depth_max + 1):
+                if d not in lv:
+                    continue
+                price, vol = lv[d]
+                if vol < args.min_vol or price <= 0:
+                    continue
+                ratio = vol / avg5
+                if ratio < args.ratio:
+                    continue
+                out.append({'symbol':sym,'side':side,'price':price,'volume':int(vol),
+                            'depth':d,'price_ratio':round(ratio,2),'median_vol':round(avg5,1)})
+    return out
+
+def _upsert(hits):
+    if not hits: return
+    now = datetime.now()
+    rows = []
+    with _active_lock:
+        for h in hits:
+            k = (h['symbol'], h['side'], h['price'])
+            st = _active.get(k)
+            if st is None:
+                st = {'first_seen': now, 'alive_rounds': 1, 'miss_rounds': 0}
+                _active[k] = st
+            else:
+                st['alive_rounds'] += 1
+                st['miss_rounds']  = 0
+            rows.append((h['symbol'], h['side'], h['price'], h['volume'], h['depth'],
+                         h['price_ratio'], h['median_vol'],
+                         st['first_seen'], now, st['alive_rounds']))
+    conn = get_db_conn()
+    if conn is None: return
+    try:
+        with conn.cursor() as c:
+            psycopg2.extras.execute_values(c, UPSERT_SQL, rows,
+                template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_DATE)",
+                page_size=500)
+        conn.commit()
+        _stats['upsert'] += len(rows)
+        logger.info("UPSERT %d 条", len(rows))
+    except Exception as e:
+        logger.error("UPSERT 失败: %s", e); conn.rollback()
+
+def _prune(hit_keys):
+    """扫完后,对不在 hit_keys 的 key +1 miss;超过阈值就删除并出库。"""
+    now = datetime.now()
+    to_delete = []
+    with _active_lock:
+        for k, st in list(_active.items()):
+            if k in hit_keys:
+                continue
+            st['miss_rounds'] += 1
+            if st['miss_rounds'] >= args.miss_rounds:
+                to_delete.append(k)
+                _active.pop(k, None)
+    if not to_delete: return
+    conn = get_db_conn()
+    if conn is None: return
+    syms   = [k[0] for k in to_delete]
+    sides  = [k[1] for k in to_delete]
+    prices = [k[2] for k in to_delete]
+    try:
+        with conn.cursor() as c:
+            c.execute(f"""
+                DELETE FROM {args.table}
+                WHERE trade_date = CURRENT_DATE
+                  AND (stock_code, alert_type, price) IN (
+                      SELECT s, d, p
+                      FROM unnest(%s::text[], %s::text[], %s::numeric[]) AS t(s,d,p)
+                  )
+            """, (syms, sides, prices))
+        conn.commit()
+        _stats['prune'] += len(to_delete)
+        logger.info("清理 %d 条(miss>=%d)", len(to_delete), args.miss_rounds)
+    except Exception as e:
+        logger.error("清理失败: %s", e); conn.rollback()
+
 def scan_once(symbols):
-    # B2 里填充
-    logger.info("scan tick (skeleton)  symbols=%d  open=%s", len(symbols), market_open())
+    all_hits = []
+    for i in range(0, len(symbols), 300):
+        chunk = symbols[i:i+300]
+        book = _fetch_books(chunk)
+        all_hits.extend(_detect(book))
+    if all_hits:
+        for h in all_hits[:20]:              # 先只打前 20,避免刷屏
+            logger.warning("HIT %s %s d%d px=%s vol=%s ratio=%sx avg5=%s",
+                           h['symbol'], h['side'], h['depth'], h['price'],
+                           h['volume'], h['price_ratio'], h['median_vol'])
+        logger.info("命中 %d 条(仅打印,未落库)", len(all_hits))
+    
+    _upsert(all_hits)
+    hit_keys = {(h['symbol'], h['side'], h['price']) for h in all_hits}
+    _prune(hit_keys)
 
 def main():
     symbols = load_symbols()
@@ -99,6 +262,7 @@ def main():
         logger.error("表 %s 不存在或不可查: %s", args.table, e)
         logger.error("请先运行: python l2_alert_writer_hub.py --file TR.txt --market tr  (只需跑一次建表)")
         sys.exit(1)
+    threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     logger.info("骨架启动,%.1fs 一轮", args.interval)
     while not _stop.is_set():
         t0 = time.monotonic()
