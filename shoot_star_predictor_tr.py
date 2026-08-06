@@ -97,6 +97,71 @@ def init_cursors(r, symbols):
             _cursor[s] = entries[0][0] if entries else '0'
     logger.info("游标已初始化到流末尾(只收启动后逐笔)")
 
+def _calc_features(sym, now_ts):
+    dq = _ticks.get(sym)
+    if not dq: return None
+    
+    # 将 dq 分为 短窗口 (最近 win_secs) 和 历史窗口 (更早的 base_secs - win_secs)
+    win_start = now_ts - args.win_secs
+    
+    win_ticks = []
+    base_ticks = []
+    
+    for t in dq:
+        if t[0] >= win_start:
+            win_ticks.append(t)
+        else:
+            base_ticks.append(t)
+            
+    if not win_ticks: return None
+    
+    # 计算 短窗口 (10s) 指标
+    prices = [t[1] for t in win_ticks]
+    sizes = [t[2] for t in win_ticks]
+    dirs = [t[3] for t in win_ticks]
+    
+    win_vol = sum(sizes)
+    if win_vol == 0: return None
+    
+    p_start = prices[0]
+    p_end = prices[-1]
+    p_high = max(prices)
+    p_low = min(prices)
+    
+    price_ret = (p_end - p_start) / p_start if p_start > 0 else 0.0
+    price_burst = price_ret * 100 # %
+    
+    active_buy_vol = sum(sz for sz, d in zip(sizes, dirs) if d == 1)
+    active_sell_vol = sum(sz for sz, d in zip(sizes, dirs) if d == -1)
+    delta = active_buy_vol - active_sell_vol
+    
+    buy_efficiency = (p_end - p_start) / active_buy_vol if active_buy_vol > 0 else 0.0
+    
+    rng = p_high - p_low
+    high_zone_threshold = p_high - (rng * 0.2)
+    high_zone_vol = sum(sz for pr, sz in zip(prices, sizes) if pr >= high_zone_threshold)
+    high_zone_vol_ratio = high_zone_vol / win_vol if win_vol > 0 else 0.0
+    
+    # 计算 基准窗口 (50s) 指标
+    base_span = win_start - dq[0][0] if dq else 0.0
+    vol_burst = 0.0
+    if base_ticks and base_span > 10.0:
+        base_vol = sum(t[2] for t in base_ticks)
+        avg_10s_vol = base_vol / (base_span / 10.0)
+        vol_burst = win_vol / avg_10s_vol if avg_10s_vol > 0 else 0.0
+        
+    return {
+        'symbol': sym,
+        'ts': now_ts,
+        'price_burst': price_burst,
+        'vol_burst': vol_burst,
+        'delta': delta,
+        'buy_efficiency': buy_efficiency,
+        'high_zone_vol_ratio': high_zone_vol_ratio,
+        'win_vol': win_vol,
+        'active_buy_vol': active_buy_vol
+    }
+
 def _poll_batch(r, symbols, today):
     pipe = r.pipeline(transaction=False)
     cur = {s: _cursor.get(s, '0') for s in symbols}
@@ -123,6 +188,48 @@ def _poll_batch(r, symbols, today):
 def market_open() -> bool:
     return datetime.now().hour >= args.market_open_hour
 
+_last_alert_ts = {}
+
+def check_and_alert(features):
+    if not features: return
+    
+    sym = features['symbol']
+    now_ts = features['ts']
+    
+    # 冷却 30s
+    if now_ts - _last_alert_ts.get(sym, 0) < 30.0:
+        return
+        
+    price_burst = features['price_burst']
+    vol_burst = features['vol_burst']
+    delta = features['delta']
+    buy_eff = features['buy_efficiency']
+    high_zone = features['high_zone_vol_ratio']
+    
+    # 最简预测逻辑条件
+    # 1. 价格快速上涨 (> 0.2% in 10s)
+    if price_burst < 0.2: return
+    
+    # 2. 成交量暴增 (> 2.5倍)
+    if vol_burst < 2.5: return
+    
+    # 3. 主动买入大量增加 (Delta > 0)
+    if delta <= 0: return
+    
+    # 4. 价格推进效率下降 (背离) 或 高位成交集中
+    # 极低推力 (比如每 1000 股买入连 0.005 点都推不动) 或者 顶部吸收超过 50%
+    is_divergence = (buy_eff < 0.000005) 
+    is_top_absorbed = (high_zone > 0.5)
+    
+    if is_divergence or is_top_absorbed:
+        _last_alert_ts[sym] = now_ts
+        dt_str = datetime.utcfromtimestamp(now_ts).strftime('%H:%M:%S')
+        logger.warning(
+            f"PREDICT_SHOOTING_STAR {sym} {dt_str} | "
+            f"PriceBurst: {price_burst:.2f}% | VolBurst: {vol_burst:.1f}x | "
+            f"Delta: {delta} | BuyEff: {buy_eff:.6f} | HighZone: {high_zone*100:.0f}%"
+        )
+
 def main():
     symbols = load_symbols()
     r = get_redis()
@@ -134,7 +241,28 @@ def main():
         sys.exit(1)
         
     init_cursors(r, symbols)
-    logger.info("阶段1: 就绪退出 (已完成 Redis 消费框架与 tick_dir 计算)")
+    
+    logger.info("启动: win=%ds base=%ds", args.win_secs, args.base_secs)
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        if market_open():
+            today = date.today()
+            try:
+                for i in range(0, len(symbols), 200):
+                    if _stop.is_set(): break
+                    _poll_batch(r, symbols[i:i+200], today)
+                
+                # 每轮 poll 完，检查预测指标
+                now = time.time()
+                with _agg_lock:
+                    for s in list(_ticks.keys()):
+                        feats = _calc_features(s, now)
+                        check_and_alert(feats)
+                        
+            except Exception as e:
+                logger.error("scan 异常: %s", e)
+        _stop.wait(max(0.0, args.interval - (time.monotonic() - t0)))
+    logger.info("已停止。")
 
 if __name__ == '__main__':
     main()
