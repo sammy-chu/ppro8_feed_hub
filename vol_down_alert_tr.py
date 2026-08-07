@@ -114,6 +114,87 @@ def _detect(rows):
         })
     return hits
 
+from collections import defaultdict
+import psycopg2.extras
+
+FETCH_SQL_TMPL = """
+SELECT DISTINCT ON (symbol)
+    symbol, trade_date, bar_time, open, high, low, close, volume, synthetic
+FROM market_data.ohlc_snapshot_tr
+WHERE symbol = ANY(%s)
+  AND trade_date = %s
+ORDER BY symbol, bar_time DESC
+"""
+
+INSERT_SQL = """
+INSERT INTO market_data.vol_down_alert_tr (
+    symbol, trade_date, bar_time, open, high, low, close,
+    volume, range, amp_pct, chg_pct
+) VALUES %s
+ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
+"""
+
+_alerted = set()
+_alerted_lock = threading.Lock()
+_stats = defaultdict(int)
+
+def _fetch_latest(symbols, today):
+    conn = get_db_conn()
+    if conn is None: return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(FETCH_SQL_TMPL, (symbols, today))
+            rows = cur.fetchall()
+        conn.commit()
+        return rows
+    except Exception as e:
+        logger.error("拉取 K 线失败: %s", e)
+        conn.rollback()
+        return []
+
+def _insert(hits):
+    if not hits:
+        return
+    
+    new_hits = []
+    with _alerted_lock:
+        for h in hits:
+            key = (h['symbol'], h['trade_date'], h['bar_time'])
+            if key not in _alerted:
+                _alerted.add(key)
+                new_hits.append(h)
+    
+    if not new_hits:
+        return
+
+    values = [
+        (h['symbol'], h['trade_date'], h['bar_time'],
+         h['open'], h['high'], h['low'], h['close'],
+         h['volume'], h['range'], h['amp_pct'], h['chg_pct'])
+        for h in new_hits
+    ]
+    
+    conn = get_db_conn()
+    if conn is None: return
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, INSERT_SQL, values, page_size=100)
+        conn.commit()
+        
+        for h in new_hits:
+            _stats['alerts'] += 1
+            logger.warning("HIT %s | date=%s time=%s | vol=%s 振幅%.2f%% 跌幅%.2f%% | O=%.2f H=%.2f L=%.2f C=%.2f",
+                           h['symbol'], h['trade_date'], h['bar_time'],
+                           h['volume'], h['amp_pct'], h['chg_pct'],
+                           h['open'], h['high'], h['low'], h['close'])
+    except Exception as e:
+        logger.error("写入告警失败: %s", e)
+        conn.rollback()
+        with _alerted_lock:
+            for h in new_hits:
+                key = (h['symbol'], h['trade_date'], h['bar_time'])
+                _alerted.discard(key)
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
