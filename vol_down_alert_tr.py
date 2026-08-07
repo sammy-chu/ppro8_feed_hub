@@ -85,6 +85,35 @@ def clear_table(conn):
     conn.commit()
     logger.info("表已清空 (truncate-on-start)")
 
+def _detect(rows):
+    hits = []
+    for sym, td, bt, o, h, l, c, v, syn in rows:
+        if syn:                                  
+            continue
+        try:
+            o, h, l, c, v = float(o), float(h), float(l), float(c), int(v or 0)
+        except (TypeError, ValueError):
+            continue
+        if o <= 0:
+            continue
+            
+        if v <= args.min_vol:                    # 条件1 放量
+            continue
+        if c >= o:                               # 条件2 向下(阴线)
+            continue
+        amp = (h - l) / o
+        if amp < args.amp_ratio:                 # 条件3 大振幅
+            continue
+            
+        hits.append({
+            'symbol': sym, 'trade_date': td, 'bar_time': bt,
+            'open': o, 'high': h, 'low': l, 'close': c, 'volume': v,
+            'range': round(h - l, 6),
+            'amp_pct': round(amp * 100, 3),
+            'chg_pct': round((c - o) / o * 100, 3)
+        })
+    return hits
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
