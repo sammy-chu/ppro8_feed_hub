@@ -91,6 +91,50 @@ def clear_table(conn):
     conn.commit()
     logger.info("表已清空 (truncate-on-start)")
 
+def _detect_one(sym, bars):
+    if len(bars) < 2: return None
+    cur = bars[-1]
+    if cur.get('synthetic', False): return None
+    
+    o, h, l, c = cur['open'], cur['high'], cur['low'], cur['close']
+    rng = h - l
+    if rng <= 0 or (args.min_range > 0 and rng < args.min_range): return None
+    
+    prev_ranges = [(b['high'] - b['low']) for b in bars[:-1]
+                   if (not b.get('synthetic', False)) and (b['high'] - b['low']) > 0]
+    
+    if len(prev_ranges) < args.min_baseline: return None
+    
+    avg_range = sum(prev_ranges) / len(prev_ranges)
+    if avg_range <= 0: return None
+    
+    range_mult = rng / avg_range
+    if range_mult < args.range_mult: return None
+    
+    body  = abs(c - o)
+    upper = h - max(o, c)
+    lower = min(o, c) - l
+    upper_ratio = upper / rng
+    lower_ratio = lower / rng
+    body_ratio  = body / rng
+    
+    if lower_ratio >= args.shadow_ratio:
+        pin = 'hammer'
+    elif upper_ratio >= args.shadow_ratio:
+        pin = 'shooting_star'
+    else:
+        return None
+        
+    return {
+        'symbol': sym, 'trade_date': cur['trade_date'], 'bar_time': cur['bar_time'],
+        'pin_type': pin, 'open': o, 'high': h, 'low': l, 'close': c, 'volume': cur.get('volume', 0),
+        'range': round(rng, 6), 'body': round(body, 6),
+        'upper_shadow': round(upper, 6), 'lower_shadow': round(lower, 6),
+        'body_ratio': round(body_ratio, 4), 'upper_ratio': round(upper_ratio, 4),
+        'lower_ratio': round(lower_ratio, 4), 'range_mult': round(range_mult, 3),
+        'avg_prev_range': round(avg_range, 6)
+    }
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
