@@ -7,14 +7,32 @@ except ImportError:
     print("错误: pip install psycopg2-binary")
     sys.exit(1)
 
+try:
+    import redis
+except ImportError:
+    print("错误: pip install redis")
+    sys.exit(1)
+
 p = argparse.ArgumentParser(description='一分钟放量下跌大振幅检测')
 p.add_argument('--file', type=str, required=True, help='白名单')
 p.add_argument('--interval', type=float, default=5.0, help='轮询间隔')
-p.add_argument('--min-vol', type=int, default=50000, help='最小成交量')
-p.add_argument('--amp-ratio', type=float, default=0.03, help='振幅比例')
+p.add_argument('--min-vol', type=int, default=1000, help='最小成交量')
+p.add_argument('--amp-ratio', type=float, default=0, help='振幅比例(单分钟高低振幅/开盘价)')
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
 p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时')
+# Redis (分钟K线由 ppro8:tos:{symbol} 逐笔成交实时合成, 与 tos_trades_writer 同源)
+p.add_argument('--redis-host', type=str, default=os.getenv('REDIS_HOST', '127.0.0.1'))
+p.add_argument('--redis-port', type=int, default=int(os.getenv('REDIS_PORT', '6379')))
+p.add_argument('--redis-db', type=int, default=0)
+p.add_argument('--redis-password', type=str, default=os.getenv('REDIS_PASSWORD', None))
+p.add_argument('--key-prefix', type=str, default='ppro8', help='Redis key 前缀')
+p.add_argument('--bar-secs', type=int, default=60, help='K线秒数(默认60=1分钟)')
+p.add_argument('--grace-secs', type=float, default=3.0, help='迟到成交容忍窗口秒(过后才关账)')
+p.add_argument('--backfill-secs', type=int, default=1800, help='启动时回溯多少秒的逐笔以建立历史')
+p.add_argument('--stale-secs', type=float, default=120.0, help='最新bar超过该秒数视为过期不告警')
 args = p.parse_args()
+
+PFX = args.key_prefix
 
 DB_CONFIG = {
     'host': os.getenv('DB_HOST', 'localhost'),
@@ -60,6 +78,22 @@ def get_db_conn():
             logger.error("DB 连接失败: %s", e)
             return None
 
+# ── Redis: 分钟K线由 ppro8:tos 逐笔实时合成 ───────────────────────
+from tos_bar_feed import TosBarFeed
+
+_redis_client = None
+def get_redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = redis.Redis(
+            host=args.redis_host, port=args.redis_port, db=args.redis_db,
+            password=args.redis_password, decode_responses=True,
+            socket_keepalive=True,
+        )
+    return _redis_client
+
+_feed = None   # TosBarFeed 实例, 在 main 中初始化
+
 CREATE_SQL = """
 CREATE SCHEMA IF NOT EXISTS market_data;
 CREATE TABLE IF NOT EXISTS market_data.vol_down_alert_tr (
@@ -67,15 +101,33 @@ CREATE TABLE IF NOT EXISTS market_data.vol_down_alert_tr (
     trade_date DATE NOT NULL,
     bar_time TIMESTAMPTZ NOT NULL,
     open NUMERIC, high NUMERIC, low NUMERIC, close NUMERIC,
-    volume BIGINT, range NUMERIC, amp_pct NUMERIC, chg_pct NUMERIC,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
+    volume BIGINT, bar_range NUMERIC, amp_pct NUMERIC, chg_pct NUMERIC,
+    detected_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (symbol, trade_date, bar_time)
 );
+"""
+
+# 兼容旧表: 旧列名 range/created_at 重命名为 bar_range/detected_at (幂等)
+MIGRATE_SQL = """
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='vol_down_alert_tr'
+               AND column_name='range') THEN
+    ALTER TABLE market_data.vol_down_alert_tr RENAME COLUMN "range" TO bar_range;
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='vol_down_alert_tr'
+               AND column_name='created_at') THEN
+    ALTER TABLE market_data.vol_down_alert_tr RENAME COLUMN created_at TO detected_at;
+  END IF;
+END $$;
 """
 
 def ensure_table_exists(conn):
     with conn.cursor() as c:
         c.execute(CREATE_SQL)
+        c.execute(MIGRATE_SQL)
     conn.commit()
     logger.info("目标表就绪: market_data.vol_down_alert_tr")
 
@@ -85,51 +137,35 @@ def clear_table(conn):
     conn.commit()
     logger.info("表已清空 (truncate-on-start)")
 
-def _detect(rows):
-    hits = []
-    for sym, td, bt, o, h, l, c, v, syn in rows:
-        if syn:                                  
-            continue
-        try:
-            o, h, l, c, v = float(o), float(h), float(l), float(c), int(v or 0)
-        except (TypeError, ValueError):
-            continue
-        if o <= 0:
-            continue
-            
-        if v <= args.min_vol:                    # 条件1 放量
-            continue
-        if c >= o:                               # 条件2 向下(阴线)
-            continue
-        amp = (h - l) / o
-        if amp < args.amp_ratio:                 # 条件3 大振幅
-            continue
-            
-        hits.append({
-            'symbol': sym, 'trade_date': td, 'bar_time': bt,
-            'open': o, 'high': h, 'low': l, 'close': c, 'volume': v,
-            'range': round(h - l, 6),
-            'amp_pct': round(amp * 100, 3),
-            'chg_pct': round((c - o) / o * 100, 3)
-        })
-    return hits
+def _detect_latest(bar):
+    """对某只股票的最新一根bar做放量下跌大振幅判定。"""
+    if bar is None or bar['synthetic']:
+        return None
+    o, h, l, c, v = bar['open'], bar['high'], bar['low'], bar['close'], bar['volume']
+    if o is None or o <= 0:
+        return None
+    if v <= args.min_vol:                    # 条件1 放量
+        return None
+    if c >= o:                               # 条件2 向下(阴线)
+        return None
+    amp = (h - l) / o
+    if amp < args.amp_ratio:                 # 条件3 大振幅
+        return None
+    return {
+        'symbol': bar['symbol'], 'trade_date': bar['trade_date'], 'bar_time': bar['bar_time'],
+        'open': o, 'high': h, 'low': l, 'close': c, 'volume': v,
+        'range': round(h - l, 6),
+        'amp_pct': round(amp * 100, 3),
+        'chg_pct': round((c - o) / o * 100, 3)
+    }
 
 from collections import defaultdict
 import psycopg2.extras
 
-FETCH_SQL_TMPL = """
-SELECT DISTINCT ON (symbol)
-    symbol, trade_date, bar_time, open, high, low, close, volume, synthetic
-FROM market_data.minute_bars
-WHERE symbol = ANY(%s)
-  AND trade_date = %s
-ORDER BY symbol, bar_time DESC
-"""
-
 INSERT_SQL = """
 INSERT INTO market_data.vol_down_alert_tr (
     symbol, trade_date, bar_time, open, high, low, close,
-    volume, range, amp_pct, chg_pct
+    volume, bar_range, amp_pct, chg_pct
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 """
@@ -137,20 +173,6 @@ ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 _alerted = set()
 _alerted_lock = threading.Lock()
 _stats = defaultdict(int)
-
-def _fetch_latest(symbols, today):
-    conn = get_db_conn()
-    if conn is None: return []
-    try:
-        with conn.cursor() as cur:
-            cur.execute(FETCH_SQL_TMPL, (symbols, today))
-            rows = cur.fetchall()
-        conn.commit()
-        return rows
-    except Exception as e:
-        logger.error("拉取 K 线失败: %s", e)
-        conn.rollback()
-        return []
 
 def _insert(hits):
     if not hits:
@@ -224,11 +246,12 @@ def _heartbeat():
             logger.info("心跳: 触发累计 %s", dict(_stats))
 
 def scan_once(symbols):
-    today = date.today()
+    _feed.poll()
     hits = []
-    for i in range(0, len(symbols), 500):
-        chunk = symbols[i:i+500]
-        hits.extend(_detect(_fetch_latest(chunk, today)))
+    for sym in symbols:
+        hit = _detect_latest(_feed.latest_bar(sym, stale_secs=args.stale_secs))
+        if hit:
+            hits.append(hit)
     _insert(hits)
 
 def main():
@@ -244,9 +267,38 @@ def main():
         clear_table(conn)
         
     symbols = load_symbols()
+
+    # 验证 Redis 连接
+    try:
+        get_redis().ping()
+        logger.info("Redis 连接成功: %s:%d/%d  前缀=%s",
+                    args.redis_host, args.redis_port, args.redis_db, PFX)
+    except Exception as e:
+        logger.error("Redis 连接失败: %s", e)
+        sys.exit(1)
+
+    # 检查 hub 心跳
+    try:
+        hb = get_redis().get(f"{PFX}:hub:heartbeat")
+        if hb is not None and (time.time() - float(hb)) < 30:
+            logger.info("检测到 ppro8_feed_hub 心跳正常")
+        else:
+            logger.warning("未检测到 ppro8_feed_hub 心跳, 逐笔数据可能为空或已过期")
+    except Exception:
+        pass
+
+    # 初始化 TOS → K线聚合器, 并做一次启动回补
+    global _feed
+    _feed = TosBarFeed(get_redis(), symbols, key_prefix=PFX,
+                       bar_secs=args.bar_secs, grace_secs=args.grace_secs,
+                       backfill_secs=args.backfill_secs)
+    _feed.poll()
+    logger.info("TOS回补完成: 累计成交%d条, 已关账K线%d根, 覆盖%d只",
+                _feed.stats['entries'], _feed.stats['bars_closed'], _feed.covered_symbols())
+
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     
-    logger.info("启动: min_vol=%d amp_ratio=%.3f  %.1fs 一轮",
+    logger.info("启动: min_vol=%d amp_ratio=%.3f  %.1fs 一轮 (数据源 ppro8:tos)",
                 args.min_vol, args.amp_ratio, args.interval)
                 
     while not _stop.is_set():

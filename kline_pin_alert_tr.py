@@ -7,6 +7,12 @@ except ImportError:
     print("错误: pip install psycopg2-binary")
     sys.exit(1)
 
+try:
+    import redis
+except ImportError:
+    print("错误: pip install redis")
+    sys.exit(1)
+
 p = argparse.ArgumentParser(description='一分钟 K 线长影线形态检测')
 p.add_argument('--file', type=str, required=True, help='白名单')
 p.add_argument('--interval', type=float, default=5.0, help='轮询间隔')
@@ -17,7 +23,22 @@ p.add_argument('--range-mult', type=float, default=2.0, help='当前振幅是历
 p.add_argument('--shadow-ratio', type=float, default=0.7, help='单侧影线占整个振幅的比例阈值')
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
 p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时')
+p.add_argument('--bar-secs', type=int, default=60, help='单根K线秒数(默认60=1分钟)')
+p.add_argument('--grace-secs', type=float, default=3.0, help='迟到成交容忍窗口秒(过后才关账)')
+# Redis (分钟K线由 ppro8:tos:{symbol} 逐笔成交实时合成, 与 tos_trades_writer 同源)
+p.add_argument('--redis-host', type=str, default=os.getenv('REDIS_HOST', '127.0.0.1'))
+p.add_argument('--redis-port', type=int, default=int(os.getenv('REDIS_PORT', '6379')))
+p.add_argument('--redis-db', type=int, default=0)
+p.add_argument('--redis-password', type=str, default=os.getenv('REDIS_PASSWORD', None))
+p.add_argument('--key-prefix', type=str, default='ppro8', help='Redis key 前缀')
+p.add_argument('--backfill-secs', type=int, default=1800, help='启动时回溯多少秒的逐笔以建立回看窗口')
 args = p.parse_args()
+
+PFX = args.key_prefix
+# 回看窗口秒数: lookback + 1根bar 冗余 (对齐原 SQL 的 lookback+60)
+WINDOW_SECS = args.lookback + args.bar_secs
+# 每只股票在内存里最多保留的已关账bar数
+MAX_BARS = max(8, args.lookback // max(1, args.bar_secs) + 4)
 
 DB_CONFIG = {
     'host': os.getenv('DB_HOST', 'localhost'),
@@ -63,6 +84,22 @@ def get_db_conn():
             logger.error("DB 连接失败: %s", e)
             return None
 
+# ── Redis: 分钟K线由 ppro8:tos 逐笔实时合成 ───────────────────────
+from tos_bar_feed import TosBarFeed
+
+_redis_client = None
+def get_redis():
+    global _redis_client
+    if _redis_client is None:
+        _redis_client = redis.Redis(
+            host=args.redis_host, port=args.redis_port, db=args.redis_db,
+            password=args.redis_password, decode_responses=True,
+            socket_keepalive=True,
+        )
+    return _redis_client
+
+_feed = None   # TosBarFeed 实例, 在 main 中初始化
+
 CREATE_SQL = """
 CREATE SCHEMA IF NOT EXISTS market_data;
 CREATE TABLE IF NOT EXISTS market_data.kline_pin_alert_tr (
@@ -71,17 +108,38 @@ CREATE TABLE IF NOT EXISTS market_data.kline_pin_alert_tr (
     bar_time TIMESTAMPTZ NOT NULL,
     pin_type TEXT NOT NULL,
     open NUMERIC, high NUMERIC, low NUMERIC, close NUMERIC, volume BIGINT,
-    range NUMERIC, body NUMERIC, upper_shadow NUMERIC, lower_shadow NUMERIC,
+    bar_range NUMERIC, body NUMERIC, upper_shadow NUMERIC, lower_shadow NUMERIC,
     body_ratio NUMERIC, upper_ratio NUMERIC, lower_ratio NUMERIC,
     range_mult NUMERIC, avg_prev_range NUMERIC,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
+    vol_ratio NUMERIC, avg_prev_vol NUMERIC,
+    detected_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (symbol, trade_date, bar_time)
 );
+"""
+
+# 兼容已存在的旧表: 补齐新增列 + 旧列名重命名 (幂等)
+ALTER_SQL = """
+ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS vol_ratio NUMERIC;
+ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS avg_prev_vol NUMERIC;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='range') THEN
+    ALTER TABLE market_data.kline_pin_alert_tr RENAME COLUMN "range" TO bar_range;
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='created_at') THEN
+    ALTER TABLE market_data.kline_pin_alert_tr RENAME COLUMN created_at TO detected_at;
+  END IF;
+END $$;
 """
 
 def ensure_table_exists(conn):
     with conn.cursor() as c:
         c.execute(CREATE_SQL)
+        c.execute(ALTER_SQL)
     conn.commit()
     logger.info("目标表就绪: market_data.kline_pin_alert_tr")
 
@@ -110,6 +168,13 @@ def _detect_one(sym, bars):
     
     range_mult = rng / avg_range
     if range_mult < args.range_mult: return None
+
+    # 量比: 当前bar成交量 / 基准(前序真实bar)平均成交量
+    prev_vols = [b.get('volume', 0) for b in bars[:-1]
+                 if not b.get('synthetic', False)]
+    avg_prev_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0.0
+    cur_vol = cur.get('volume', 0) or 0
+    vol_ratio = (cur_vol / avg_prev_vol) if avg_prev_vol > 0 else None
     
     body  = abs(c - o)
     upper = h - max(o, c)
@@ -132,26 +197,19 @@ def _detect_one(sym, bars):
         'upper_shadow': round(upper, 6), 'lower_shadow': round(lower, 6),
         'body_ratio': round(body_ratio, 4), 'upper_ratio': round(upper_ratio, 4),
         'lower_ratio': round(lower_ratio, 4), 'range_mult': round(range_mult, 3),
-        'avg_prev_range': round(avg_range, 6)
+        'avg_prev_range': round(avg_range, 6),
+        'vol_ratio': round(vol_ratio, 3) if vol_ratio is not None else None,
+        'avg_prev_vol': round(avg_prev_vol, 2)
     }
 
 from collections import defaultdict
 import psycopg2.extras
 
-FETCH_SQL_TMPL = """
-SELECT symbol, trade_date, bar_time, open, high, low, close, volume, synthetic
-FROM market_data.minute_bars
-WHERE symbol = ANY(%s)
-  AND trade_date = %s
-  AND bar_time >= NOW() - interval '%s seconds'
-ORDER BY symbol, bar_time ASC
-"""
-
 INSERT_SQL = """
 INSERT INTO market_data.kline_pin_alert_tr (
     symbol, trade_date, bar_time, pin_type, open, high, low, close, volume,
-    range, body, upper_shadow, lower_shadow, body_ratio, upper_ratio, lower_ratio,
-    range_mult, avg_prev_range
+    bar_range, body, upper_shadow, lower_shadow, body_ratio, upper_ratio, lower_ratio,
+    range_mult, avg_prev_range, vol_ratio, avg_prev_vol
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 """
@@ -159,31 +217,6 @@ ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 _alerted = set()
 _alerted_lock = threading.Lock()
 _stats = defaultdict(int)
-
-def _fetch_bars(symbols, today):
-    conn = get_db_conn()
-    if conn is None: return {}
-    try:
-        with conn.cursor() as cur:
-            cur.execute(FETCH_SQL_TMPL, (symbols, today, args.lookback + 60))
-            rows = cur.fetchall()
-        conn.commit()
-        
-        bars_by_sym = defaultdict(list)
-        for sym, td, bt, o, h, l, c, v, syn in rows:
-            try:
-                bars_by_sym[sym].append({
-                    'trade_date': td, 'bar_time': bt,
-                    'open': float(o), 'high': float(h), 'low': float(l), 'close': float(c),
-                    'volume': int(v or 0), 'synthetic': syn
-                })
-            except (TypeError, ValueError):
-                continue
-        return bars_by_sym
-    except Exception as e:
-        logger.error("拉取 K 线失败: %s", e)
-        conn.rollback()
-        return {}
 
 def _insert(hits):
     if not hits: return
@@ -203,7 +236,7 @@ def _insert(hits):
          h['open'], h['high'], h['low'], h['close'], h['volume'],
          h['range'], h['body'], h['upper_shadow'], h['lower_shadow'],
          h['body_ratio'], h['upper_ratio'], h['lower_ratio'],
-         h['range_mult'], h['avg_prev_range'])
+         h['range_mult'], h['avg_prev_range'], h['vol_ratio'], h['avg_prev_vol'])
         for h in new_hits
     ]
     
@@ -216,9 +249,11 @@ def _insert(hits):
         
         for h in new_hits:
             _stats['alerts'] += 1
-            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx | 影线比例%.2f",
+            vr = h['vol_ratio']
+            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 影线比例%.2f",
                            h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
                            h['volume'], h['range_mult'],
+                           ('%.1fx' % vr) if vr is not None else 'NA',
                            h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'])
     except Exception as e:
         logger.error("写入告警失败: %s", e)
@@ -257,15 +292,15 @@ def _heartbeat():
             logger.info("心跳: 触发累计 %s", dict(_stats))
 
 def scan_once(symbols):
-    today = date.today()
+    _feed.poll()
     hits = []
-    for i in range(0, len(symbols), 500):
-        chunk = symbols[i:i+500]
-        bars_dict = _fetch_bars(chunk, today)
-        for sym, bars in bars_dict.items():
-            hit = _detect_one(sym, bars)
-            if hit:
-                hits.append(hit)
+    for sym in symbols:
+        bars = _feed.recent_bars(sym, within_secs=WINDOW_SECS)
+        if len(bars) < 2:
+            continue
+        hit = _detect_one(sym, bars)
+        if hit:
+            hits.append(hit)
     _insert(hits)
 
 def main():
@@ -281,9 +316,39 @@ def main():
         clear_table(conn)
         
     symbols = load_symbols()
+
+    # 验证 Redis 连接
+    try:
+        get_redis().ping()
+        logger.info("Redis 连接成功: %s:%d/%d  前缀=%s",
+                    args.redis_host, args.redis_port, args.redis_db, PFX)
+    except Exception as e:
+        logger.error("Redis 连接失败: %s", e)
+        sys.exit(1)
+
+    # 检查 hub 心跳
+    try:
+        hb = get_redis().get(f"{PFX}:hub:heartbeat")
+        if hb is not None and (time.time() - float(hb)) < 30:
+            logger.info("检测到 ppro8_feed_hub 心跳正常")
+        else:
+            logger.warning("未检测到 ppro8_feed_hub 心跳, 逐笔数据可能为空或已过期")
+    except Exception:
+        pass
+
+    # 初始化 TOS → K线聚合器, 并做一次启动回补
+    global _feed
+    _feed = TosBarFeed(get_redis(), symbols, key_prefix=PFX,
+                       bar_secs=args.bar_secs, grace_secs=args.grace_secs,
+                       max_bars=MAX_BARS, backfill_secs=args.backfill_secs)
+    _feed.poll()
+    logger.info("TOS回补完成: 累计成交%d条, 已关账K线%d根, 覆盖%d只 (回看窗口%ds)",
+                _feed.stats['entries'], _feed.stats['bars_closed'],
+                _feed.covered_symbols(), WINDOW_SECS)
+
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     
-    logger.info("启动: lookback=%d range_mult=%.1f shadow_ratio=%.2f  %.1fs 一轮",
+    logger.info("启动: lookback=%d range_mult=%.1f shadow_ratio=%.2f  %.1fs 一轮 (数据源 ppro8:tos)",
                 args.lookback, args.range_mult, args.shadow_ratio, args.interval)
                 
     while not _stop.is_set():
