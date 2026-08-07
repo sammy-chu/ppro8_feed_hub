@@ -135,6 +135,99 @@ def _detect_one(sym, bars):
         'avg_prev_range': round(avg_range, 6)
     }
 
+from collections import defaultdict
+import psycopg2.extras
+
+FETCH_SQL_TMPL = """
+SELECT symbol, trade_date, bar_time, open, high, low, close, volume, synthetic
+FROM market_data.minute_bars
+WHERE symbol = ANY(%s)
+  AND trade_date = %s
+  AND bar_time >= NOW() - interval '%s seconds'
+ORDER BY symbol, bar_time ASC
+"""
+
+INSERT_SQL = """
+INSERT INTO market_data.kline_pin_alert_tr (
+    symbol, trade_date, bar_time, pin_type, open, high, low, close, volume,
+    range, body, upper_shadow, lower_shadow, body_ratio, upper_ratio, lower_ratio,
+    range_mult, avg_prev_range
+) VALUES %s
+ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
+"""
+
+_alerted = set()
+_alerted_lock = threading.Lock()
+_stats = defaultdict(int)
+
+def _fetch_bars(symbols, today):
+    conn = get_db_conn()
+    if conn is None: return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(FETCH_SQL_TMPL, (symbols, today, args.lookback + 60))
+            rows = cur.fetchall()
+        conn.commit()
+        
+        bars_by_sym = defaultdict(list)
+        for sym, td, bt, o, h, l, c, v, syn in rows:
+            try:
+                bars_by_sym[sym].append({
+                    'trade_date': td, 'bar_time': bt,
+                    'open': float(o), 'high': float(h), 'low': float(l), 'close': float(c),
+                    'volume': int(v or 0), 'synthetic': syn
+                })
+            except (TypeError, ValueError):
+                continue
+        return bars_by_sym
+    except Exception as e:
+        logger.error("拉取 K 线失败: %s", e)
+        conn.rollback()
+        return {}
+
+def _insert(hits):
+    if not hits: return
+    
+    new_hits = []
+    with _alerted_lock:
+        for h in hits:
+            key = (h['symbol'], h['trade_date'], h['bar_time'])
+            if key not in _alerted:
+                _alerted.add(key)
+                new_hits.append(h)
+                
+    if not new_hits: return
+    
+    values = [
+        (h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
+         h['open'], h['high'], h['low'], h['close'], h['volume'],
+         h['range'], h['body'], h['upper_shadow'], h['lower_shadow'],
+         h['body_ratio'], h['upper_ratio'], h['lower_ratio'],
+         h['range_mult'], h['avg_prev_range'])
+        for h in new_hits
+    ]
+    
+    conn = get_db_conn()
+    if conn is None: return
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, INSERT_SQL, values, page_size=100)
+        conn.commit()
+        
+        for h in new_hits:
+            _stats['alerts'] += 1
+            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx | 影线比例%.2f",
+                           h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
+                           h['volume'], h['range_mult'],
+                           h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'])
+    except Exception as e:
+        logger.error("写入告警失败: %s", e)
+        conn.rollback()
+        with _alerted_lock:
+            for h in new_hits:
+                key = (h['symbol'], h['trade_date'], h['bar_time'])
+                _alerted.discard(key)
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
