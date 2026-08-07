@@ -228,6 +228,46 @@ def _insert(hits):
                 key = (h['symbol'], h['trade_date'], h['bar_time'])
                 _alerted.discard(key)
 
+def load_symbols():
+    if not os.path.exists(args.file):
+        logger.error("白名单文件不存在: %s", args.file)
+        sys.exit(1)
+    for enc in ('utf-8-sig', 'utf-8', 'gbk'):
+        try:
+            with open(args.file, 'r', encoding=enc) as f:
+                syms = [
+                    line.strip().split(',')[0].strip().upper()
+                    for line in f
+                    if line.strip() and not line.startswith('#')
+                ]
+            logger.info("白名单: %s  %d 只", args.file, len(syms))
+            return syms
+        except UnicodeDecodeError:
+            continue
+    logger.error("无法识别白名单文件编码: %s", args.file)
+    sys.exit(1)
+
+def market_open() -> bool:
+    return datetime.now().hour >= args.market_open_hour
+
+def _heartbeat():
+    while not _stop.is_set():
+        _stop.wait(30)
+        if not _stop.is_set():
+            logger.info("心跳: 触发累计 %s", dict(_stats))
+
+def scan_once(symbols):
+    today = date.today()
+    hits = []
+    for i in range(0, len(symbols), 500):
+        chunk = symbols[i:i+500]
+        bars_dict = _fetch_bars(chunk, today)
+        for sym, bars in bars_dict.items():
+            hit = _detect_one(sym, bars)
+            if hit:
+                hits.append(hit)
+    _insert(hits)
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
@@ -240,7 +280,20 @@ def main():
     if args.truncate_on_start:
         clear_table(conn)
         
-    logger.info("Step 1 骨架搭建完成。")
+    symbols = load_symbols()
+    threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
+    
+    logger.info("启动: lookback=%d range_mult=%.1f shadow_ratio=%.2f  %.1fs 一轮",
+                args.lookback, args.range_mult, args.shadow_ratio, args.interval)
+                
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        if market_open():
+            try: scan_once(symbols)
+            except Exception as e: logger.error("scan_once 异常: %s", e)
+        _stop.wait(max(0.0, args.interval - (time.monotonic() - t0)))
+        
+    logger.info("已停止。")
 
 if __name__ == '__main__':
     main()
