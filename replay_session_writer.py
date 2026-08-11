@@ -48,6 +48,8 @@ p.add_argument('--tos-interval',   type=float, default=0.3,  help='TOS stream �
 p.add_argument('--spool-interval', type=float, default=30.0, help='内存缓冲落 spool 间隔秒')
 p.add_argument('--max-levels',     type=int,   default=10,   help='每侧保留档数')
 p.add_argument('--spool-dir',      type=str,   default='spool')
+p.add_argument('--checkpoint-interval', type=float, default=30.0,
+               help='盘中每 N 分钟把 spool 现状 upsert 一次（0=关闭）。不删 spool，收盘 flush 仍用完整 spool 重写')
 p.add_argument('--once-flush',     action='store_true', help='只做一次 flush 后退出（手工补写）')
 p.add_argument('--flush-date',     type=str,   default=None, help='配合 --once-flush 指定日期')
 p.add_argument('--flush-tz',       type=str,   default=None, help='解释 --session-end 的时区，默认同 --tz。跨时区市场用（如美股在北京时间触发）')
@@ -641,8 +643,15 @@ def build_payload(sym: str, trade_date: date, path: str):
     }
     return gz, meta
 
-def flush_day(trade_date: date, symbols=None) -> tuple:
-    """逐股组装并 upsert。单股失败只记日志，不中断整批；成功才删 spool。
+def flush_day(trade_date: date, symbols=None, remove_spool: bool = True) -> tuple:
+    """逐股组装并 upsert。
+
+    每股独立提交：commit 成功才删 spool。旧版按 50 只批量提交，任一只失败时
+    rollback 会连带回滚已经删掉 spool 的前几十只，造成静默丢数据。
+
+    remove_spool=False 用于盘中 checkpoint：只 upsert 不删文件，
+    收盘时仍会用完整 spool 重写一次（UPSERT 幂等，覆盖即修正）。
+
     symbols=None 时回落到全目录（--once-flush 补写老数据用）。
     常规调用必须传白名单，否则多市场实例会互相 flush。"""
     d = os.path.join(args.spool_dir, trade_date.isoformat())
@@ -650,15 +659,25 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
         logger.warning("无 spool 目录: %s", d)
         return 0, 0
     _spool_flush(trade_date)                  # 先把内存剩余写盘
-    conn = get_db_conn()
-    ok = fail = skip = 0
+
+    conn = None
+    if not args.dry_run:
+        conn = get_db_conn()
+        if conn is None:
+            logger.error("DB 不可用，放弃写入 —— spool 已保留，"
+                         "稍后用 --once-flush --flush-date %s 补写", trade_date)
+            return 0, 0
+
+    tag = 'flush' if remove_spool else 'checkpoint'
     all_files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
     if symbols is not None:
         want  = {f"{s}.ndjson" for s in symbols}
         files = [f for f in all_files if f in want]
     else:
         files = all_files
-    logger.info("[flush] %s 共 %d 个文件待处理", trade_date, len(files))
+
+    ok = fail = skip = 0
+    t0 = time.monotonic()
     for i, name in enumerate(files, 1):
         sym  = name[:-len('.ndjson')]
         path = os.path.join(d, name)
@@ -676,20 +695,21 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
                     trade_date, sym, meta['first_ms'], meta['last_ms'],
                     meta['tos_count'], meta['book_count'], meta['bar_count'],
                     psycopg2.Binary(gz), meta['bytes'], 1))
+            conn.commit()                      # ① 先落定
+            if remove_spool:
+                os.remove(path)                # ② 再删
             ok += 1
-            os.remove(path)                   # upsert 成功才删
-            if ok % 50 == 0:
-                conn.commit()                 # 分批提交
         except Exception as e:
-            conn.rollback()
+            try: conn.rollback()
+            except Exception: pass
             fail += 1
-            logger.error("[flush] %s 失败: %s", sym, e)
-        if i % 200 == 0:
-            logger.info("[flush] 进度 %d/%d（成功 %d / 跳过 %d / 失败 %d）",
-                        i, len(files), ok, skip, fail)
-    if not args.dry_run:
-        conn.commit()
-    logger.info("[flush] %s 完成: 成功 %d / 失败 %d", trade_date, ok, fail)
+            logger.error("[%s] %s 失败: %s（spool 保留，可重跑）", tag, sym, e)
+        if i % 100 == 0:
+            logger.info("[%s] 进度 %d/%d（成功 %d / 跳过 %d / 失败 %d）",
+                        tag, i, len(files), ok, skip, fail)
+
+    logger.info("[%s] %s 完成: 成功 %d / 跳过 %d / 失败 %d，耗时 %.1fs",
+                tag, trade_date, ok, skip, fail, time.monotonic() - t0)
     return ok, fail
 
 # ============================================================
@@ -734,6 +754,26 @@ def _scheduler_loop(symbols):
             did = True
         if did:
             _book_sig.clear(); _l1_last.clear()
+
+# ============================================================
+# 盘中 checkpoint
+# ============================================================
+
+def _checkpoint_loop(symbols):
+    if args.checkpoint_interval <= 0:
+        logger.info("盘中 checkpoint 已关闭")
+        return
+    logger.info("盘中 checkpoint 线程启动，每 %.0f 分钟一次", args.checkpoint_interval)
+    while not _stop.is_set():
+        if _stop.wait(args.checkpoint_interval * 60):
+            break                              # 退出信号：不做最后一次，交给退出逻辑
+        td = _current_trade_date()
+        if td in _closed:
+            continue                           # 已收盘 flush 过，不再回写
+        try:
+            flush_day(td, symbols, remove_spool=False)
+        except Exception as e:
+            logger.error("[checkpoint] 失败: %s", e)
 
 
 # ============================================================
@@ -825,6 +865,10 @@ def main():
     t_sched = threading.Thread(target=_scheduler_loop, args=(symbols,), daemon=True)
     t_sched.start()
 
+    # 盘中 checkpoint 线程
+    t_ckpt = threading.Thread(target=_checkpoint_loop, args=(symbols,), daemon=True)
+    t_ckpt.start()
+
     # 启动自检日志
     flush_target = _current_trade_date() + timedelta(days=args.flush_offset_days)
     logger.info("[启动] 白名单 %d 只 | trade_date=%s(%s) | flush 触发 %s(%s) | flush 目标 %s | spool=%s",
@@ -841,13 +885,15 @@ def main():
     except KeyboardInterrupt:          # 保险：信号以异常形式抵达时也能收口
         logger.info("KeyboardInterrupt，准备退出")
         _stop.set()
-    logger.info("退出中，flush 当日数据...")
-    try:
-        td = _current_trade_date()
-        for d in _pending_spool_dates(td):
+    logger.info("退出中...")
+    now_f = datetime.now(FLUSH_TZ)
+    if now_f >= _session_end_dt(now_f.date()):
+        target = datetime.now(TZ).date() + timedelta(days=args.flush_offset_days)
+        for d in _pending_spool_dates(target):
             flush_day(d, symbols)
-    except Exception as e:
-        logger.error("退出 flush 失败: %s（spool 已保留，可用 --once-flush 补写）", e)
+    else:
+        logger.info("盘中退出，保留 spool 不 flush（重启后继续追加，收盘时一次性组装）。"
+                     "checkpoint 已写入的行会在收盘 flush 时被完整数据覆盖")
     logger.info("退出完成")
 
 
