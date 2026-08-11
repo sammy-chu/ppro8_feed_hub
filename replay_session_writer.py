@@ -347,6 +347,7 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
                 try: return float(v) if v else None
                 except (ValueError, TypeError): return None
             book.update_l1(bid=_f('bid'), ask=_f('ask'), last=_f('last'))
+            _maybe_append_l1(sym, l1_raw)           # S6: L1 变化采样
 
         if bids_raw:
             book.replace_l2_side('B', _parse_l2_hash(bids_raw))
@@ -373,18 +374,57 @@ def _sync_from_redis_loop(symbols: list):
         elapsed = time.monotonic() - t0
         _stop.wait(max(0.0, args.sync_interval - elapsed))
 
-# --- 调试打印（S5 会替换为正式采样） ---
+# ============================================================
+# 盘口采样 + L1 采样
+# ============================================================
 
-def _debug_print_loop(symbols):
+_book_sig: Dict[str, tuple] = {}     # symbol -> 上一张快照签名
+_l1_last: Dict[str, tuple] = {}
+
+def _book_sample_loop(symbols):
+    """S5: 每 --book-interval 秒对每股 snapshot()，整张去重后写入 spool。"""
+    stat_sampled = stat_kept = 0
     while not _stop.is_set():
-        _stop.wait(5.0)
-        if not symbols:
-            continue
-        sym = symbols[0]
-        bids, asks = _get_book(sym).snapshot()
-        logger.info("%s bids=%s asks=%s", sym,
-                    [(p, v) for p, v, _mm in bids[:3]],
-                    [(p, v) for p, v, _mm in asks[:3]])
+        t0 = time.monotonic()
+        ts = int(time.time() * 1000)
+        for sym in symbols:
+            bids, asks = _get_book(sym).snapshot()
+            if not bids and not asks:
+                continue                       # 无锚点，不落
+            stat_sampled += 1
+            sig = (tuple((p, v) for p, v, _mm in bids),
+                   tuple((p, v) for p, v, _mm in asks))
+            if _book_sig.get(sym) == sig:
+                continue                       # 整张未变，整张丢弃
+            _book_sig[sym] = sig
+            stat_kept += 1
+            for lv, (price, vol, _mm) in enumerate(bids, start=1):
+                _buf_append(sym, 'b', [ts, 'bid', lv, price, vol])
+            for lv, (price, vol, _mm) in enumerate(asks, start=1):
+                _buf_append(sym, 'b', [ts, 'ask', lv, price, vol])
+        if stat_sampled and stat_sampled % 5000 < len(symbols):
+            logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
+                        stat_sampled, stat_kept,
+                        100.0 * (1 - stat_kept / stat_sampled) if stat_sampled else 0)
+        _stop.wait(max(0.0, args.book_interval - (time.monotonic() - t0)))
+
+def _maybe_append_l1(sym: str, l1_raw: dict):
+    """S6: L1 变化才落，缺失写 null 不写 0。在 _sync_one_batch 里顺路调用。"""
+    def _f(k):
+        v = l1_raw.get(k)
+        try:
+            return float(v) if v not in (None, '') else None
+        except (ValueError, TypeError):
+            return None
+    bid, ask = _f('bid'), _f('ask')
+    if bid is None and ask is None:
+        return
+    bsz, asz = _f('bid_size'), _f('ask_size')
+    cur = (bid, ask, bsz, asz)
+    if _l1_last.get(sym) == cur:
+        return                        # 未变不落
+    _l1_last[sym] = cur
+    _buf_append(sym, 'l', [int(time.time() * 1000), bid, ask, bsz, asz])
 
 # ============================================================
 # TOS Stream 消费
@@ -563,9 +603,9 @@ def main():
     t_spool = threading.Thread(target=_spool_loop, daemon=True)
     t_spool.start()
 
-    # 调试打印线程（S5 替换）
-    t_debug = threading.Thread(target=_debug_print_loop, args=(symbols,), daemon=True)
-    t_debug.start()
+    # 盘口采样线程（S5）
+    t_book = threading.Thread(target=_book_sample_loop, args=(symbols,), daemon=True)
+    t_book.start()
 
     logger.info("replay_session_writer 已就绪，等待退出信号...")
     _stop.wait()
