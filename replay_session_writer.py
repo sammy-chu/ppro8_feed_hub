@@ -15,7 +15,7 @@ replay_session_writer.py — 回放专用会话采集程序（Redis 消费版）
 payload 形状与 tr_replay/session_export.py 的 build_day() 严格一致（version=1）。
 """
 import os, sys, gzip, json, time, signal, logging, argparse, threading, bisect
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from typing import Optional, Dict, Tuple
 from collections import namedtuple
 
@@ -50,6 +50,8 @@ p.add_argument('--max-levels',     type=int,   default=10,   help='每侧保留�
 p.add_argument('--spool-dir',      type=str,   default='spool')
 p.add_argument('--once-flush',     action='store_true', help='只做一次 flush 后退出（手工补写）')
 p.add_argument('--flush-date',     type=str,   default=None, help='配合 --once-flush 指定日期')
+p.add_argument('--flush-tz',       type=str,   default=None, help='解释 --session-end 的时区，默认同 --tz。跨时区市场用（如美股在北京时间触发）')
+p.add_argument('--flush-offset-days', type=int, default=0, help='flush 目标 trade_date = 触发时刻 --tz 下的日期 + 本值。美股在北京 16:00 触发时应为 -1')
 p.add_argument('--dry-run',        action='store_true', help='不建表不写库')
 p.add_argument('--redis-host',     type=str,   default=os.getenv('REDIS_HOST', '127.0.0.1'))
 p.add_argument('--redis-port',     type=int,   default=int(os.getenv('REDIS_PORT', '6379')))
@@ -68,8 +70,10 @@ logger = logging.getLogger('replay_writer')
 
 PFX    = args.key_prefix
 TZ     = ZoneInfo(args.tz)
+FLUSH_TZ = ZoneInfo(args.flush_tz) if args.flush_tz else TZ
 BAR_MS = 60_000
 _stop  = threading.Event()
+_closed: set = set()    # 已 flush 完的 trade_date，之后不再累积
 
 DB_CONFIG = {
     'host':     os.getenv('DB_HOST', 'localhost'),
@@ -495,6 +499,12 @@ def _spool_path(trade_date: date, sym: str) -> str:
 
 def _spool_flush(trade_date: date) -> int:
     """把内存缓冲写进各自 spool 文件。每股 open 一次，追加后立即关闭。"""
+    if trade_date in _closed:
+        with _buf_lock:
+            n = sum(len(v) for v in _buf.values()); _buf.clear()
+        if n:
+            logger.warning("[spool] %s 已 flush，丢弃收盘后 %d 行", trade_date, n)
+        return 0
     with _buf_lock:
         pending, _buf_local = _buf, {}
         _buf.clear()
@@ -630,7 +640,9 @@ def build_payload(sym: str, trade_date: date, path: str):
     return gz, meta
 
 def flush_day(trade_date: date, symbols=None) -> tuple:
-    """逐股组装并 upsert。单股失败只记日志，不中断整批；成功才删 spool。"""
+    """逐股组装并 upsert。单股失败只记日志，不中断整批；成功才删 spool。
+    symbols=None 时回落到全目录（--once-flush 补写老数据用）。
+    常规调用必须传白名单，否则多市场实例会互相 flush。"""
     d = os.path.join(args.spool_dir, trade_date.isoformat())
     if not os.path.isdir(d):
         logger.warning("无 spool 目录: %s", d)
@@ -638,7 +650,12 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
     _spool_flush(trade_date)                  # 先把内存剩余写盘
     conn = get_db_conn()
     ok = fail = 0
-    files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
+    all_files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
+    if symbols is not None:
+        want  = {f"{s}.ndjson" for s in symbols}
+        files = [f for f in all_files if f in want]
+    else:
+        files = all_files
     for i, name in enumerate(files, 1):
         sym  = name[:-len('.ndjson')]
         path = os.path.join(d, name)
@@ -674,23 +691,44 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
 # 收盘调度
 # ============================================================
 
-def _session_end_dt(trade_date: date) -> datetime:
+def _session_end_dt(d: date) -> datetime:
+    """--session-end 按 --flush-tz 解释。"""
     hh, mm = (int(x) for x in args.session_end.split(':'))
-    return datetime.combine(trade_date, datetime.min.time(),
-                            tzinfo=TZ).replace(hour=hh, minute=mm)
+    return datetime.combine(d, datetime.min.time(),
+                            tzinfo=FLUSH_TZ).replace(hour=hh, minute=mm)
 
-def _scheduler_loop():
-    """到点 flush；同一交易日只 flush 一次；跨日自动重置。"""
-    flushed: set = set()
+def _pending_spool_dates(target: date) -> list:
+    """target 及所有更早的残留目录 —— 漏掉的日子（周末停机、崩溃）自动补写。"""
+    if not os.path.isdir(args.spool_dir):
+        return []
+    out = []
+    for name in os.listdir(args.spool_dir):
+        try:
+            d = date.fromisoformat(name)
+        except ValueError:
+            continue
+        if d <= target:
+            out.append(d)
+    return sorted(out)
+
+def _scheduler_loop(symbols):
     while not _stop.is_set():
         _stop.wait(20.0)
-        now = datetime.now(TZ)
-        td  = now.date()
-        if td not in flushed and now >= _session_end_dt(td):
-            logger.info("到达收盘时刻 %s，开始 flush", args.session_end)
-            flush_day(td)
-            flushed.add(td)
-            _book_sig.clear(); _l1_last.clear()      # 跨日状态重置
+        now_f = datetime.now(FLUSH_TZ)
+        if now_f < _session_end_dt(now_f.date()):
+            continue
+        target = datetime.now(TZ).date() + timedelta(days=args.flush_offset_days)
+        did = False
+        for d in _pending_spool_dates(target):
+            if d in _closed:
+                continue
+            logger.info("flush 触发（%s %s），目标 %s",
+                        args.session_end, args.flush_tz or args.tz, d)
+            flush_day(d, symbols)
+            _closed.add(d)
+            did = True
+        if did:
+            _book_sig.clear(); _l1_last.clear()
 
 
 # ============================================================
@@ -749,7 +787,7 @@ def main():
     if args.once_flush:
         td = (date.fromisoformat(args.flush_date) if args.flush_date
               else _current_trade_date())
-        flush_day(td)
+        flush_day(td, None)                     # 手工补写允许全目录
         return
 
     if args.dry_run:
@@ -777,14 +815,22 @@ def main():
     t_book.start()
 
     # 收盘调度线程
-    t_sched = threading.Thread(target=_scheduler_loop, daemon=True)
+    t_sched = threading.Thread(target=_scheduler_loop, args=(symbols,), daemon=True)
     t_sched.start()
 
+    # 启动自检日志
+    flush_target = _current_trade_date() + timedelta(days=args.flush_offset_days)
+    logger.info("[启动] 白名单 %d 只 | trade_date=%s(%s) | flush 触发 %s(%s) | flush 目标 %s | spool=%s",
+                len(symbols), _current_trade_date(), args.tz,
+                args.session_end, args.flush_tz or args.tz,
+                flush_target, args.spool_dir)
     logger.info("replay_session_writer 已就绪，等待退出信号...")
     _stop.wait()
     logger.info("退出中，flush 当日数据...")
     try:
-        flush_day(_current_trade_date())
+        td = _current_trade_date()
+        for d in _pending_spool_dates(td):
+            flush_day(d, symbols)
     except Exception as e:
         logger.error("退出 flush 失败: %s（spool 已保留，可用 --once-flush 补写）", e)
     logger.info("退出完成")
