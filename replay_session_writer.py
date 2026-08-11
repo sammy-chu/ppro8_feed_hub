@@ -409,11 +409,13 @@ def _tos_read_loop(symbols):
     keys = {f"{PFX}:tos:{s}": s for s in symbols}
     for k in keys:
         _tos_cursor[k] = '$'          # 只要新数据
+    loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
         try:
             streams = {k: _tos_cursor[k] for k in keys}
             resp = r.xread(streams, count=500, block=200)
+            total = 0
             for key, entries in (resp or []):
                 sym = keys[key]
                 for entry_id, f in entries:
@@ -424,18 +426,69 @@ def _tos_read_loop(symbols):
                     except (KeyError, ValueError, TypeError):
                         continue                       # 脏值跳过，不中断
                     _buf_append(sym, 't', row)         # S4 实现
+                    total += 1
             # 单轮读到上限告警
             if resp and any(len(entries) == 500 for _, entries in resp):
                 logger.warning("[TOS] 单轮达到 500 上限，可能滞后")
+            loop_n += 1
+            if loop_n % 100 == 0:
+                logger.info("[TOS] 循环 #%d, 本轮 %d 条", loop_n, total)
         except Exception as e:
             logger.error("[TOS] 读取失败: %s", e)
         _stop.wait(max(0.0, args.tos_interval - (time.monotonic() - t0)))
 
-# --- 缓冲层 stub（S4 实现） ---
+# ============================================================
+# Spool 缓冲落盘层
+# ============================================================
+
+_buf: Dict[str, list] = {}
+_buf_lock = threading.Lock()
 
 def _buf_append(sym: str, tag: str, row: list):
-    """临时 stub：直接打印日志。S4 替换为内存缓冲写入。"""
-    logger.info("[buf] %s %s %s", sym, tag, row)
+    with _buf_lock:
+        _buf.setdefault(sym, []).append([tag] + row)
+
+def _spool_path(trade_date: date, sym: str) -> str:
+    d = os.path.join(args.spool_dir, trade_date.isoformat())
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, f"{sym}.ndjson")
+
+def _spool_flush(trade_date: date) -> int:
+    """把内存缓冲写进各自 spool 文件。每股 open 一次，追加后立即关闭。"""
+    with _buf_lock:
+        pending, _buf_local = _buf, {}
+        _buf.clear()
+        pending = {k: v for k, v in pending.items() if v}
+    n = 0
+    for sym, rows in pending.items():
+        try:
+            with open(_spool_path(trade_date, sym), 'a', encoding='utf-8') as f:
+                for row in rows:
+                    f.write(json.dumps(row, ensure_ascii=False,
+                                       separators=(',', ':')) + '\n')
+            n += len(rows)
+        except Exception as e:
+            logger.error("[spool] 写入失败 %s: %s（%d 行丢弃）", sym, e, len(rows))
+    return n
+
+def _spool_loop():
+    while not _stop.is_set():
+        _stop.wait(args.spool_interval)
+        td = _current_trade_date()
+        n = _spool_flush(td)
+        if n > 0:
+            logger.info("[spool] 落盘 %d 行", n)
+
+def check_orphan_spool():
+    """前一天的 spool 还在 → 上次收盘 upsert 没成功。告警，不静默删。"""
+    if not os.path.isdir(args.spool_dir):
+        return
+    today = _current_trade_date().isoformat()
+    for name in sorted(os.listdir(args.spool_dir)):
+        if name < today:
+            logger.warning("发现遗留 spool 目录 %s —— 上次收盘可能未成功入库，"
+                           "可用 --once-flush --flush-date %s 手工补写", name, name)
+
 
 # ============================================================
 # 建表
@@ -488,6 +541,8 @@ def main():
     if not check_hub_alive():
         logger.warning("hub 无心跳 —— 可能未启动，数据将为空")
 
+    check_orphan_spool()
+
     if args.dry_run:
         logger.info("dry-run 模式，不建表不写库")
     else:
@@ -503,6 +558,10 @@ def main():
     # 启动 TOS 消费线程
     t_tos = threading.Thread(target=_tos_read_loop, args=(symbols,), daemon=True)
     t_tos.start()
+
+    # 启动 Spool 落盘线程
+    t_spool = threading.Thread(target=_spool_loop, daemon=True)
+    t_spool.start()
 
     # 调试打印线程（S5 替换）
     t_debug = threading.Thread(target=_debug_print_loop, args=(symbols,), daemon=True)
