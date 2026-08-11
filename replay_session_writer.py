@@ -670,6 +670,28 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
     logger.info("[flush] %s 完成: 成功 %d / 失败 %d", trade_date, ok, fail)
     return ok, fail
 
+# ============================================================
+# 收盘调度
+# ============================================================
+
+def _session_end_dt(trade_date: date) -> datetime:
+    hh, mm = (int(x) for x in args.session_end.split(':'))
+    return datetime.combine(trade_date, datetime.min.time(),
+                            tzinfo=TZ).replace(hour=hh, minute=mm)
+
+def _scheduler_loop():
+    """到点 flush；同一交易日只 flush 一次；跨日自动重置。"""
+    flushed: set = set()
+    while not _stop.is_set():
+        _stop.wait(20.0)
+        now = datetime.now(TZ)
+        td  = now.date()
+        if td not in flushed and now >= _session_end_dt(td):
+            logger.info("到达收盘时刻 %s，开始 flush", args.session_end)
+            flush_day(td)
+            flushed.add(td)
+            _book_sig.clear(); _l1_last.clear()      # 跨日状态重置
+
 
 # ============================================================
 # 建表
@@ -754,8 +776,17 @@ def main():
     t_book = threading.Thread(target=_book_sample_loop, args=(symbols,), daemon=True)
     t_book.start()
 
+    # 收盘调度线程
+    t_sched = threading.Thread(target=_scheduler_loop, daemon=True)
+    t_sched.start()
+
     logger.info("replay_session_writer 已就绪，等待退出信号...")
     _stop.wait()
+    logger.info("退出中，flush 当日数据...")
+    try:
+        flush_day(_current_trade_date())
+    except Exception as e:
+        logger.error("退出 flush 失败: %s（spool 已保留，可用 --once-flush 补写）", e)
     logger.info("退出完成")
 
 
