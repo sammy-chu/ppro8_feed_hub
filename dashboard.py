@@ -38,6 +38,7 @@ PROCESS_GROUPS: OrderedDict[str, list[tuple[str, list[str], bool]]] = OrderedDic
         ("ohlc_writer_hub",         ["ohlc_writer_hub.py",         "--file", "{file}"], True),
         ("minute_bars_recorder",    ["minute_bars_recorder.py",    "--file", "{file}"], True),
         ("l2_orderbook_writer",     ["l2_orderbook_writer.py",     "--file", "{file}"], True),
+        ("回放会话采集",           ["replay_session_writer.py",   "--file", "{file}"], True),
     ]),
     ("检测程序", [
         ("active_trading_detector", ["active_trading_detector.py", "--file", "{file}"], True),
