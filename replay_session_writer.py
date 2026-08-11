@@ -387,6 +387,57 @@ def _debug_print_loop(symbols):
                     [(p, v) for p, v, _mm in asks[:3]])
 
 # ============================================================
+# TOS Stream 消费
+# ============================================================
+
+def _to_ms(v) -> int:
+    """ts 单位兜底：10 位=秒，13 位=毫秒。S0 已确认 ts 是秒级（10位+小数）。"""
+    n = float(v)
+    return int(n * 1000) if n < 1e11 else int(n)
+
+_TOS_SIDE = {'B': 'B', 'S': 'S', 'BUY': 'B', 'SELL': 'S'}
+
+def _norm_tos_side(v) -> str:
+    if not v:
+        return ''
+    return _TOS_SIDE.get(str(v).strip().upper(), str(v).strip().upper())
+
+_tos_cursor: Dict[str, str] = {}     # symbol -> last stream id
+
+def _tos_read_loop(symbols):
+    r = get_redis()
+    keys = {f"{PFX}:tos:{s}": s for s in symbols}
+    for k in keys:
+        _tos_cursor[k] = '$'          # 只要新数据
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            streams = {k: _tos_cursor[k] for k in keys}
+            resp = r.xread(streams, count=500, block=200)
+            for key, entries in (resp or []):
+                sym = keys[key]
+                for entry_id, f in entries:
+                    _tos_cursor[key] = entry_id
+                    try:
+                        row = [_to_ms(f['ts']), float(f['price']),
+                               int(float(f['size'])), _norm_tos_side(f.get('side'))]
+                    except (KeyError, ValueError, TypeError):
+                        continue                       # 脏值跳过，不中断
+                    _buf_append(sym, 't', row)         # S4 实现
+            # 单轮读到上限告警
+            if resp and any(len(entries) == 500 for _, entries in resp):
+                logger.warning("[TOS] 单轮达到 500 上限，可能滞后")
+        except Exception as e:
+            logger.error("[TOS] 读取失败: %s", e)
+        _stop.wait(max(0.0, args.tos_interval - (time.monotonic() - t0)))
+
+# --- 缓冲层 stub（S4 实现） ---
+
+def _buf_append(sym: str, tag: str, row: list):
+    """临时 stub：直接打印日志。S4 替换为内存缓冲写入。"""
+    logger.info("[buf] %s %s %s", sym, tag, row)
+
+# ============================================================
 # 建表
 # ============================================================
 
@@ -448,6 +499,10 @@ def main():
     # 启动 Redis 同步线程（盘口镜像）
     t_sync = threading.Thread(target=_sync_from_redis_loop, args=(symbols,), daemon=True)
     t_sync.start()
+
+    # 启动 TOS 消费线程
+    t_tos = threading.Thread(target=_tos_read_loop, args=(symbols,), daemon=True)
+    t_tos.start()
 
     # 调试打印线程（S5 替换）
     t_debug = threading.Thread(target=_debug_print_loop, args=(symbols,), daemon=True)
