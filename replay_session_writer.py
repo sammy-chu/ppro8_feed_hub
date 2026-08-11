@@ -388,6 +388,7 @@ _l1_last: Dict[str, tuple] = {}
 def _book_sample_loop(symbols):
     """S5: 每 --book-interval 秒对每股 snapshot()，整张去重后写入 spool。"""
     stat_sampled = stat_kept = 0
+    loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
         ts = int(time.time() * 1000)
@@ -406,7 +407,8 @@ def _book_sample_loop(symbols):
                 _buf_append(sym, 'b', [ts, 'bid', lv, price, vol])
             for lv, (price, vol, _mm) in enumerate(asks, start=1):
                 _buf_append(sym, 'b', [ts, 'ask', lv, price, vol])
-        if stat_sampled and stat_sampled % 5000 < len(symbols):
+        loop_n += 1
+        if loop_n % 60 == 0:           # 每 60 轮≈每分钟打一次
             logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
                         stat_sampled, stat_kept,
                         100.0 * (1 - stat_kept / stat_sampled) if stat_sampled else 0)
@@ -649,24 +651,24 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
         return 0, 0
     _spool_flush(trade_date)                  # 先把内存剩余写盘
     conn = get_db_conn()
-    ok = fail = 0
+    ok = fail = skip = 0
     all_files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
     if symbols is not None:
         want  = {f"{s}.ndjson" for s in symbols}
         files = [f for f in all_files if f in want]
     else:
         files = all_files
+    logger.info("[flush] %s 共 %d 个文件待处理", trade_date, len(files))
     for i, name in enumerate(files, 1):
         sym  = name[:-len('.ndjson')]
         path = os.path.join(d, name)
         try:
             built = build_payload(sym, trade_date, path)
             if built is None:
-                logger.info("[flush] %s 无成交，跳过", sym)
+                skip += 1
                 continue
             gz, meta = built
             if args.dry_run:
-                logger.info("[flush][dry] %s bytes=%d %s", sym, meta['bytes'], meta)
                 ok += 1
                 continue
             with conn.cursor() as cur:
@@ -674,14 +676,17 @@ def flush_day(trade_date: date, symbols=None) -> tuple:
                     trade_date, sym, meta['first_ms'], meta['last_ms'],
                     meta['tos_count'], meta['book_count'], meta['bar_count'],
                     psycopg2.Binary(gz), meta['bytes'], 1))
-            if i % 50 == 0:
-                conn.commit()                 # 分批提交
             ok += 1
             os.remove(path)                   # upsert 成功才删
+            if ok % 50 == 0:
+                conn.commit()                 # 分批提交
         except Exception as e:
             conn.rollback()
             fail += 1
             logger.error("[flush] %s 失败: %s", sym, e)
+        if i % 200 == 0:
+            logger.info("[flush] 进度 %d/%d（成功 %d / 跳过 %d / 失败 %d）",
+                        i, len(files), ok, skip, fail)
     if not args.dry_run:
         conn.commit()
     logger.info("[flush] %s 完成: 成功 %d / 失败 %d", trade_date, ok, fail)
@@ -765,6 +770,8 @@ def _on_signal(signum, _frame):
 
 signal.signal(signal.SIGINT,  _on_signal)
 signal.signal(signal.SIGTERM, _on_signal)
+if hasattr(signal, 'SIGBREAK'):        # Windows Ctrl+Break
+    signal.signal(signal.SIGBREAK, _on_signal)
 
 # ============================================================
 # main
@@ -825,7 +832,15 @@ def main():
                 args.session_end, args.flush_tz or args.tz,
                 flush_target, args.spool_dir)
     logger.info("replay_session_writer 已就绪，等待退出信号...")
-    _stop.wait()
+    # Windows 上主线程阻塞在无超时的 Event.wait() 时，SIGINT
+    # 处理器得不到执行机会，Ctrl+C 完全没反应（CPython 在 Windows 的长期已知行为）。
+    # 用带超时的轮询，让主线程周期性回到解释器循环去执行信号处理器。
+    try:
+        while not _stop.wait(0.5):
+            pass
+    except KeyboardInterrupt:          # 保险：信号以异常形式抵达时也能收口
+        logger.info("KeyboardInterrupt，准备退出")
+        _stop.set()
     logger.info("退出中，flush 当日数据...")
     try:
         td = _current_trade_date()
