@@ -529,6 +529,39 @@ def check_orphan_spool():
             logger.warning("发现遗留 spool 目录 %s —— 上次收盘可能未成功入库，"
                            "可用 --once-flush --flush-date %s 手工补写", name, name)
 
+# ============================================================
+# Bars 现算（纯函数，不依赖 IO）
+# ============================================================
+
+def _bars_from_tos(trows):
+    """从 tos 行现算 1m K线（口径同 ReplayAggregator：ms 分钟界、pv/volume 出 vwap）。
+    trows: [(ts_ms, price, size, side), ...] 已按 ts 升序。
+
+    ⚠️ 按【连续段】分组，不是按 key 聚合 —— 输入必须严格 ts 升序，
+       否则同一分钟会被切成多根 bar。调用方负责排序。"""
+    out, cur = [], None
+    for ts, price, size, _side in trows:
+        k = (ts // BAR_MS) * BAR_MS
+        p, s = float(price), int(size)
+        if cur is None or cur["time"] != k:
+            if cur:
+                out.append(cur)
+            cur = {"time": k, "open": p, "high": p, "low": p, "close": p,
+                   "volume": 0, "trade_count": 0, "_pv": 0.0}
+        cur["high"] = max(cur["high"], p)
+        cur["low"]  = min(cur["low"], p)
+        cur["close"] = p
+        cur["volume"] += s
+        cur["trade_count"] += 1
+        cur["_pv"] += p * s
+    if cur:
+        out.append(cur)
+    for b in out:
+        pv = b.pop("_pv")
+        v  = b["volume"]
+        b["vwap"] = (pv / v) if v else None
+    return out
+
 
 # ============================================================
 # 建表
