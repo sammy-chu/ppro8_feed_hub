@@ -14,7 +14,7 @@ replay_session_writer.py — 回放专用会话采集程序（Redis 消费版）
 
 payload 形状与 tr_replay/session_export.py 的 build_day() 严格一致（version=1）。
 """
-import os, sys, json, time, signal, logging, argparse, threading
+import os, sys, json, time, signal, logging, argparse, threading, bisect
 from datetime import datetime, date
 from typing import Optional, Dict, Tuple
 from collections import namedtuple
@@ -173,6 +173,220 @@ def get_db_conn():
     return _conn
 
 # ============================================================
+# L2 盘口镜像（复制自 l2_orderbook_writer.py，改动：snapshot() 的 args.max_levels 指本程序参数）
+# ============================================================
+
+class PriceLevel:
+    __slots__ = ('volume', 'order_count', 'seq')
+
+    def __init__(self, volume: int, order_count: int, seq: int):
+        self.volume = volume
+        self.order_count = order_count
+        self.seq = seq
+
+class SortedPriceLevels:
+    """bisect 维护有序价格字典，O(logN) 插入/删除"""
+    __slots__ = ('_keys', '_data')
+
+    def __init__(self):
+        self._keys: list = []
+        self._data: dict = {}
+
+    def get(self, k):
+        return self._data.get(k)
+
+    def __contains__(self, k):
+        return k in self._data
+
+    def __setitem__(self, k, v):
+        if k not in self._data:
+            bisect.insort(self._keys, k)
+        self._data[k] = v
+
+    def __delitem__(self, k):
+        if k in self._data:
+            del self._data[k]
+            idx = bisect.bisect_left(self._keys, k)
+            if idx < len(self._keys) and self._keys[idx] == k:
+                self._keys.pop(idx)
+
+class OrderBook:
+    """
+    内存 L2 订单簿，跟 l2_alert_writer_hub.py 的实现一致。
+    bids: key = -price (升序存储，最优 bid 排首)
+    asks: key = +price (升序，最优 ask 排首)
+    snapshot()  返回聚合后的"订单簿视图"(±3%/$5内前max_levels档，按价位汇总)
+    raw_dump()  返回未经过滤/截断的全部原始档位(逐 mmid 一条)
+    """
+    __slots__ = ('symbol', 'asks', 'bids', '_lock', 'l1_bid', 'l1_ask', 'l1_last')
+
+    def __init__(self, symbol: str):
+        self.symbol   = symbol
+        self.asks     = SortedPriceLevels()
+        self.bids     = SortedPriceLevels()
+        self._lock    = threading.Lock()
+        self.l1_bid   = 0.0
+        self.l1_ask   = 0.0
+        self.l1_last  = 0.0
+
+    def update_l1(self, bid=None, ask=None, last=None):
+        with self._lock:
+            if bid  is not None: self.l1_bid  = bid
+            if ask  is not None: self.l1_ask  = ask
+            if last is not None: self.l1_last = last
+
+    def replace_l2_side(self, side: str, levels: Dict[str, Tuple[int, int]]):
+        """用 Redis 快照整体替换某一侧簿子(bids 或 asks)。"""
+        new_book = SortedPriceLevels()
+        for field, (volume, seq) in levels.items():
+            try:
+                price_s, mmid = field.split('|', 1)
+                price = float(price_s)
+            except ValueError:
+                continue
+            if volume <= 0:
+                continue
+            sk = price if side == 'A' else -price
+            if sk not in new_book:
+                new_book[sk] = {}
+            new_book.get(sk)[mmid] = PriceLevel(volume, 1, seq)
+        with self._lock:
+            if side == 'A':
+                self.asks = new_book
+            else:
+                self.bids = new_book
+
+    def snapshot(self) -> Tuple[list, list]:
+        """订单簿聚合视图: 以L1中间价为锚点，±3%/$5内取前max_levels档，每档汇总所有mmid的总量。"""
+        MAX_SP = 0.03; MAX_ABS = 5.0
+        N = args.max_levels
+        with self._lock:
+            if self.l1_bid > 0 and self.l1_ask > 0:
+                anchor = (self.l1_bid + self.l1_ask) / 2
+            elif self.l1_last > 0:
+                anchor = self.l1_last
+            else:
+                anchor = 0.0
+
+            if anchor <= 0:
+                return [], []
+
+            off = min(anchor * MAX_SP, MAX_ABS)
+            lo, hi = anchor - off, anchor + off
+            l1b, l1a = self.l1_bid, self.l1_ask
+            bids, asks = [], []
+
+            for k in self.bids._keys:
+                p = -k
+                if p > l1b > 0: continue
+                if p >= hi: continue
+                if p <= lo: break
+                md = self.bids.get(k)
+                if not md: continue
+                mm = {m: pl.volume for m, pl in md.items()}
+                bids.append([p, sum(mm.values()), mm])
+                if len(bids) >= N: break
+
+            for k in self.asks._keys:
+                p = k
+                if p <= lo: continue
+                if p >= hi: break
+                if l1a > 0 and p < l1a: continue
+                md = self.asks.get(k)
+                if not md: continue
+                mm = {m: pl.volume for m, pl in md.items()}
+                asks.append([p, sum(mm.values()), mm])
+                if len(asks) >= N: break
+
+            return bids, asks
+
+# --- 全局 OrderBook 仓库 ---
+_books: Dict[str, OrderBook] = {}
+_books_lock = threading.Lock()
+
+def _get_book(symbol: str) -> OrderBook:
+    b = _books.get(symbol)
+    if b:
+        return b
+    with _books_lock:
+        if symbol not in _books:
+            _books[symbol] = OrderBook(symbol)
+        return _books[symbol]
+
+# --- L2 解析与同步（复制自 l2_orderbook_writer.py） ---
+
+def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
+    """把 Redis HGETALL 返回的 {field: "volume,seq,localtime,markettime"} 转成 {field: (volume, seq)}。"""
+    out = {}
+    for field, val in raw.items():
+        try:
+            parts = val.split(',')
+            vol = int(parts[0])
+            seq = int(parts[1]) if len(parts) > 1 else 0
+            out[field] = (vol, seq)
+        except (ValueError, AttributeError, IndexError):
+            continue
+    return out
+
+def _sync_one_batch(r: 'redis.Redis', symbols: list):
+    """一次 pipeline 批量拉取这批股票的 l1 + l2:bids + l2:asks，同步进本地 OrderBook。"""
+    pipe = r.pipeline(transaction=False)
+    for sym in symbols:
+        pipe.hgetall(f"{PFX}:l1:{sym}")
+        pipe.hgetall(f"{PFX}:l2:{sym}:bids")
+        pipe.hgetall(f"{PFX}:l2:{sym}:asks")
+    results = pipe.execute()
+
+    for i, sym in enumerate(symbols):
+        l1_raw, bids_raw, asks_raw = results[i * 3], results[i * 3 + 1], results[i * 3 + 2]
+        book = _get_book(sym)
+
+        if l1_raw:
+            def _f(k):
+                v = l1_raw.get(k)
+                try: return float(v) if v else None
+                except (ValueError, TypeError): return None
+            book.update_l1(bid=_f('bid'), ask=_f('ask'), last=_f('last'))
+
+        if bids_raw:
+            book.replace_l2_side('B', _parse_l2_hash(bids_raw))
+        if asks_raw:
+            book.replace_l2_side('A', _parse_l2_hash(asks_raw))
+
+def _sync_from_redis_loop(symbols: list):
+    """后台线程：定时把 Redis 里 hub 写入的最新快照同步进本地 OrderBook。"""
+    r = get_redis()
+    if r is None:
+        logger.error("Redis 未连接，无法同步行情数据")
+        return
+    BATCH = 200
+    logger.info("Redis 同步线程启动，间隔 %.1fs，每批 %d 只", args.sync_interval, BATCH)
+    while not _stop.is_set():
+        t0 = time.monotonic()
+        try:
+            for i in range(0, len(symbols), BATCH):
+                if _stop.is_set():
+                    break
+                _sync_one_batch(r, symbols[i:i + BATCH])
+        except Exception as e:
+            logger.error("[Redis同步] 失败: %s", e)
+        elapsed = time.monotonic() - t0
+        _stop.wait(max(0.0, args.sync_interval - elapsed))
+
+# --- 调试打印（S5 会替换为正式采样） ---
+
+def _debug_print_loop(symbols):
+    while not _stop.is_set():
+        _stop.wait(5.0)
+        if not symbols:
+            continue
+        sym = symbols[0]
+        bids, asks = _get_book(sym).snapshot()
+        logger.info("%s bids=%s asks=%s", sym,
+                    [(p, v) for p, v, _mm in bids[:3]],
+                    [(p, v) for p, v, _mm in asks[:3]])
+
+# ============================================================
 # 建表
 # ============================================================
 
@@ -230,6 +444,14 @@ def main():
         if not ensure_table(conn):
             logger.error("建表失败，退出")
             sys.exit(1)
+
+    # 启动 Redis 同步线程（盘口镜像）
+    t_sync = threading.Thread(target=_sync_from_redis_loop, args=(symbols,), daemon=True)
+    t_sync.start()
+
+    # 调试打印线程（S5 替换）
+    t_debug = threading.Thread(target=_debug_print_loop, args=(symbols,), daemon=True)
+    t_debug.start()
 
     logger.info("replay_session_writer 已就绪，等待退出信号...")
     _stop.wait()
