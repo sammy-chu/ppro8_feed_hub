@@ -14,7 +14,7 @@ replay_session_writer.py — 回放专用会话采集程序（Redis 消费版）
 
 payload 形状与 tr_replay/session_export.py 的 build_day() 严格一致（version=1）。
 """
-import os, sys, json, time, signal, logging, argparse, threading, bisect
+import os, sys, gzip, json, time, signal, logging, argparse, threading, bisect
 from datetime import datetime, date
 from typing import Optional, Dict, Tuple
 from collections import namedtuple
@@ -562,6 +562,114 @@ def _bars_from_tos(trows):
         b["vwap"] = (pv / v) if v else None
     return out
 
+# ============================================================
+# Flush 组装 + gzip + UPSERT
+# ============================================================
+
+UPSERT_SQL = f"""
+INSERT INTO {args.table}
+    (trade_date, symbol, first_ms, last_ms, tos_count, book_count, bar_count,
+     payload, bytes, version, updated_at)
+VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW())
+ON CONFLICT (trade_date, symbol) DO UPDATE SET
+    first_ms   = EXCLUDED.first_ms,
+    last_ms    = EXCLUDED.last_ms,
+    tos_count  = EXCLUDED.tos_count,
+    book_count = EXCLUDED.book_count,
+    bar_count  = EXCLUDED.bar_count,
+    payload    = EXCLUDED.payload,
+    bytes      = EXCLUDED.bytes,
+    version    = EXCLUDED.version,
+    updated_at = NOW()
+"""
+
+def _read_spool(path):
+    tos, l1, book = [], [], []
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue                       # 半行（崩溃残留）跳过
+            tag = r[0]
+            if   tag == 't': tos.append(r[1:])
+            elif tag == 'b': book.append(r[1:])
+            elif tag == 'l': l1.append(r[1:])
+    return tos, l1, book
+
+def build_payload(sym: str, trade_date: date, path: str):
+    """返回 (payload_gz, meta) 或 None（无成交则不建行）。"""
+    tos, l1, book = _read_spool(path)
+    if not tos:
+        return None                            # 没有成交 = 不可回放，不占一行
+    tos.sort(key=lambda r: r[0])               # ❗ _bars_from_tos 的前提
+    bars = _bars_from_tos([(r[0], r[1], r[2], r[3]) for r in tos])
+    payload = {
+        "symbol":   sym,
+        "day":      trade_date.isoformat(),
+        "first_ms": tos[0][0],
+        "last_ms":  tos[-1][0],
+        "tos":      tos,
+        "l1":       l1,
+        "book":     book,
+        "bars":     bars,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+    gz  = gzip.compress(raw.encode('utf-8'), compresslevel=6)
+    meta = {
+        'first_ms':   payload['first_ms'],
+        'last_ms':    payload['last_ms'],
+        'tos_count':  len(tos),
+        'book_count': len({r[0] for r in book}),   # 去重后【快照张数】，不是展开行数
+        'bar_count':  len(bars),
+        'bytes':      len(gz),
+    }
+    return gz, meta
+
+def flush_day(trade_date: date, symbols=None) -> tuple:
+    """逐股组装并 upsert。单股失败只记日志，不中断整批；成功才删 spool。"""
+    d = os.path.join(args.spool_dir, trade_date.isoformat())
+    if not os.path.isdir(d):
+        logger.warning("无 spool 目录: %s", d)
+        return 0, 0
+    _spool_flush(trade_date)                  # 先把内存剩余写盘
+    conn = get_db_conn()
+    ok = fail = 0
+    files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
+    for i, name in enumerate(files, 1):
+        sym  = name[:-len('.ndjson')]
+        path = os.path.join(d, name)
+        try:
+            built = build_payload(sym, trade_date, path)
+            if built is None:
+                logger.info("[flush] %s 无成交，跳过", sym)
+                continue
+            gz, meta = built
+            if args.dry_run:
+                logger.info("[flush][dry] %s bytes=%d %s", sym, meta['bytes'], meta)
+                ok += 1
+                continue
+            with conn.cursor() as cur:
+                cur.execute(UPSERT_SQL, (
+                    trade_date, sym, meta['first_ms'], meta['last_ms'],
+                    meta['tos_count'], meta['book_count'], meta['bar_count'],
+                    psycopg2.Binary(gz), meta['bytes'], 1))
+            if i % 50 == 0:
+                conn.commit()                 # 分批提交
+            ok += 1
+            os.remove(path)                   # upsert 成功才删
+        except Exception as e:
+            conn.rollback()
+            fail += 1
+            logger.error("[flush] %s 失败: %s", sym, e)
+    if not args.dry_run:
+        conn.commit()
+    logger.info("[flush] %s 完成: 成功 %d / 失败 %d", trade_date, ok, fail)
+    return ok, fail
+
 
 # ============================================================
 # 建表
@@ -615,6 +723,12 @@ def main():
         logger.warning("hub 无心跳 —— 可能未启动，数据将为空")
 
     check_orphan_spool()
+
+    if args.once_flush:
+        td = (date.fromisoformat(args.flush_date) if args.flush_date
+              else _current_trade_date())
+        flush_day(td)
+        return
 
     if args.dry_run:
         logger.info("dry-run 模式，不建表不写库")
