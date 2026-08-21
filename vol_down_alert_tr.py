@@ -181,8 +181,8 @@ import psycopg2.extras
 
 INSERT_SQL = """
 INSERT INTO market_data.vol_down_alert_tr (
-    symbol, trade_date, bar_time, open, high, low, close,
-    volume, bar_range, amp_pct, chg_pct
+    symbol, trade_date, bar_time, direction, open, high, low, close,
+    volume, bar_range, retrace_pct, chg_pct
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 """
@@ -207,9 +207,9 @@ def _insert(hits):
         return
 
     values = [
-        (h['symbol'], h['trade_date'], h['bar_time'],
-         h['open'], h['high'], h['low'], h['close'],
-         h['volume'], h['range'], h['amp_pct'], h['chg_pct'])
+        (h['symbol'], h['trade_date'], h['bar_time'], h['direction'],
+         h['open'], h['high'], h['low'], h['close'], h['volume'],
+         h['range'], h['retrace_pct'], h['chg_pct'])
         for h in new_hits
     ]
     
@@ -222,10 +222,9 @@ def _insert(hits):
         
         for h in new_hits:
             _stats['alerts'] += 1
-            logger.warning("HIT %s | date=%s time=%s | vol=%s 振幅%.2f%% 跌幅%.2f%% | O=%.2f H=%.2f L=%.2f C=%.2f",
-                           h['symbol'], h['trade_date'], h['bar_time'],
-                           h['volume'], h['amp_pct'], h['chg_pct'],
-                           h['open'], h['high'], h['low'], h['close'])
+            logger.warning("HIT %s | date=%s time=%s | %s | vol=%s 回撤%.2f%% 跌幅%.2f%%",
+                           h['symbol'], h['trade_date'], h['bar_time'], h['direction'],
+                           h['volume'], h['retrace_pct'], h['chg_pct'])
     except Exception as e:
         logger.error("写入告警失败: %s", e)
         conn.rollback()
