@@ -145,25 +145,34 @@ def clear_table(conn):
     conn.commit()
     logger.info("表已清空 (truncate-on-start)")
 
-def _detect_latest(bar):
-    """对某只股票的最新一根bar做放量下跌大振幅判定。"""
-    if bar is None or bar['synthetic']:
+def _compute(bar):
+    """对一根已关账bar判定: 成交量>阈值 且 回撤>阈值, 命中返回方向与回撤指标。"""
+    if bar is None or bar.get('synthetic'):
         return None
     o, h, l, c, v = bar['open'], bar['high'], bar['low'], bar['close'], bar['volume']
-    if o is None or o <= 0:
+    if o is None or o <= 0 or h is None or l is None or c is None:
         return None
-    if v <= args.min_vol:                    # 条件1 放量
+    if v <= args.min_vol:                    # 条件1 成交量 > 阈值(默认100)
         return None
-    if c >= o:                               # 条件2 向下(阴线)
+    rng = h - l
+    if rng <= 0:
         return None
-    amp = (h - l) / o
-    if amp < args.amp_ratio:                 # 条件3 大振幅
+    if c > o:
+        direction = 'up'
+        retrace = (h - c) / rng              # 上影回撤
+    elif c < o:
+        direction = 'down'
+        retrace = (c - l) / rng              # 下影回撤
+    else:
+        return None                          # 平盘无方向
+    if retrace <= args.retrace_ratio:        # 条件2 回撤 > 1/3(默认0.333)
         return None
     return {
         'symbol': bar['symbol'], 'trade_date': bar['trade_date'], 'bar_time': bar['bar_time'],
+        'direction': direction,
         'open': o, 'high': h, 'low': l, 'close': c, 'volume': v,
-        'range': round(h - l, 6),
-        'amp_pct': round(amp * 100, 3),
+        'range': round(rng, 6),
+        'retrace_pct': round(retrace * 100, 3),
         'chg_pct': round((c - o) / o * 100, 3)
     }
 
