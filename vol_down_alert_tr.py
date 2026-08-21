@@ -13,11 +13,11 @@ except ImportError:
     print("错误: pip install redis")
     sys.exit(1)
 
-p = argparse.ArgumentParser(description='一分钟放量下跌大振幅检测')
+p = argparse.ArgumentParser(description='一分钟K线回撤指标落库(成交量>阈值 且 回撤>1/3)')
 p.add_argument('--file', type=str, required=True, help='白名单')
 p.add_argument('--interval', type=float, default=5.0, help='轮询间隔')
-p.add_argument('--min-vol', type=int, default=1000, help='最小成交量')
-p.add_argument('--amp-ratio', type=float, default=0, help='振幅比例(单分钟高低振幅/开盘价)')
+p.add_argument('--min-vol', type=int, default=100, help='最小成交量(命中需大于该值)')
+p.add_argument('--retrace-ratio', type=float, default=0.333, help='回撤比阈值(相对振幅, 默认1/3)')
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
 p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时')
 # Redis (分钟K线由 ppro8:tos:{symbol} 逐笔成交实时合成, 与 tos_trades_writer 同源)
@@ -265,9 +265,10 @@ def scan_once(symbols):
     _feed.poll()
     hits = []
     for sym in symbols:
-        hit = _detect_latest(_feed.latest_bar(sym, stale_secs=args.stale_secs))
-        if hit:
-            hits.append(hit)
+        for bar in _feed.get_closed_bars(sym):
+            hit = _compute(bar)
+            if hit:
+                hits.append(hit)
     _insert(hits)
 
 def main():
@@ -314,8 +315,8 @@ def main():
 
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     
-    logger.info("启动: min_vol=%d amp_ratio=%.3f  %.1fs 一轮 (数据源 ppro8:tos)",
-                args.min_vol, args.amp_ratio, args.interval)
+    logger.info("启动: min_vol=%d retrace_ratio=%.3f  %.1fs 一轮 (数据源 ppro8:tos)",
+                args.min_vol, args.retrace_ratio, args.interval)
                 
     while not _stop.is_set():
         t0 = time.monotonic()
