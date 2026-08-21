@@ -100,8 +100,9 @@ CREATE TABLE IF NOT EXISTS market_data.vol_down_alert_tr (
     symbol TEXT NOT NULL,
     trade_date DATE NOT NULL,
     bar_time TIMESTAMPTZ NOT NULL,
+    direction TEXT,
     open NUMERIC, high NUMERIC, low NUMERIC, close NUMERIC,
-    volume BIGINT, bar_range NUMERIC, amp_pct NUMERIC, chg_pct NUMERIC,
+    volume BIGINT, bar_range NUMERIC, amp_pct NUMERIC, retrace_pct NUMERIC, chg_pct NUMERIC,
     detected_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (symbol, trade_date, bar_time)
 );
@@ -124,10 +125,17 @@ BEGIN
 END $$;
 """
 
+# 新增列(幂等): 方向与回撤比
+ALTER_SQL = """
+ALTER TABLE market_data.vol_down_alert_tr ADD COLUMN IF NOT EXISTS direction TEXT;
+ALTER TABLE market_data.vol_down_alert_tr ADD COLUMN IF NOT EXISTS retrace_pct NUMERIC;
+"""
+
 def ensure_table_exists(conn):
     with conn.cursor() as c:
         c.execute(CREATE_SQL)
         c.execute(MIGRATE_SQL)
+        c.execute(ALTER_SQL)
     conn.commit()
     logger.info("目标表就绪: market_data.vol_down_alert_tr")
 
