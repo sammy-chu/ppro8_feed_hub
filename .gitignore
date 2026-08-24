@@ -16,7 +16,6 @@ dashboard/node_modules/
 # 市场数据文件
 # ========================
 *.csv
-BL.txt
 TR.txt
 csv_pool/
 
