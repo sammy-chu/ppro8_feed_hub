@@ -105,11 +105,42 @@ CREATE TABLE IF NOT EXISTS {args.table} (
     version     SMALLINT    NOT NULL DEFAULT 1,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (trade_date, symbol)
-);
+) PARTITION BY RANGE (trade_date);
 CREATE INDEX IF NOT EXISTS idx_replay_session_date
     ON {args.table} (trade_date, tos_count DESC);
 """
 ALTER_SQL = f"ALTER TABLE {args.table} ALTER COLUMN payload SET STORAGE EXTERNAL;"
+
+# --- 分区自动管理 ---
+def _partition_name(d: date) -> str:
+    """从表名 + 年月生成分区名，如 market_data_replay_session_bl_202608"""
+    tbl = args.table.replace('.', '_')
+    return f"{tbl}_{d.strftime('%Y%m')}"
+
+def _next_month_start(d: date) -> date:
+    if d.month == 12:
+        return date(d.year + 1, 1, 1)
+    return date(d.year, d.month + 1, 1)
+
+def _ensure_partition(conn, trade_date: date):
+    """确保 trade_date 所在月份的物理分区已存在（幂等）。非分区表自动跳过。"""
+    start = date(trade_date.year, trade_date.month, 1)
+    end   = _next_month_start(start)
+    part  = _partition_name(start)
+    sql = f"""
+    CREATE TABLE IF NOT EXISTS {part}
+        PARTITION OF {args.table}
+        FOR VALUES FROM ('{start}') TO ('{end}')
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+        conn.commit()
+        logger.info("分区已就绪: %s [%s, %s)", part, start, end)
+    except Exception as e:
+        conn.rollback()
+        # 非分区表（如旧 replay_session）执行 PARTITION OF 会报错，忽略
+        logger.debug("分区检查（非分区表可忽略）: %s", e)
 
 # ============================================================
 # 白名单加载（复制自 l1_quote_writer.py）
@@ -405,10 +436,10 @@ def _book_sample_loop(symbols):
                 continue                       # 整张未变，整张丢弃
             _book_sig[sym] = sig
             stat_kept += 1
-            for lv, (price, vol, _mm) in enumerate(bids, start=1):
-                _buf_append(sym, 'b', [ts, 'bid', lv, price, vol])
-            for lv, (price, vol, _mm) in enumerate(asks, start=1):
-                _buf_append(sym, 'b', [ts, 'ask', lv, price, vol])
+            for lv, (price, vol, mm) in enumerate(bids, start=1):
+                _buf_append(sym, 'b', [ts, 'bid', lv, price, vol, mm])
+            for lv, (price, vol, mm) in enumerate(asks, start=1):
+                _buf_append(sym, 'b', [ts, 'ask', lv, price, vol, mm])
         loop_n += 1
         if loop_n % 60 == 0:           # 每 60 轮≈每分钟打一次
             logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
@@ -455,8 +486,10 @@ _tos_cursor: Dict[str, str] = {}     # symbol -> last stream id
 def _tos_read_loop(symbols):
     r = get_redis()
     keys = {f"{PFX}:tos:{s}": s for s in symbols}
+    # 从 stream 开头('0')读，对齐 tos_trades_writer。游标推进到具体 ID 后，
+    # 失败重试不会漏读；启动时会回读 stream 里残留的历史条目（受 hub MAXLEN 限制，量小）。
     for k in keys:
-        _tos_cursor[k] = '$'          # 只要新数据
+        _tos_cursor[k] = '0'
     loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -503,16 +536,17 @@ def _spool_path(trade_date: date, sym: str) -> str:
 
 def _spool_flush(trade_date: date) -> int:
     """把内存缓冲写进各自 spool 文件。每股 open 一次，追加后立即关闭。"""
+    global _buf                      # 必须声明，否则 `_buf = {}` 只创建局部变量
     if trade_date in _closed:
         with _buf_lock:
-            n = sum(len(v) for v in _buf.values()); _buf.clear()
+            n = sum(len(v) for v in _buf.values()); _buf = {}
         if n:
             logger.warning("[spool] %s 已 flush，丢弃收盘后 %d 行", trade_date, n)
         return 0
     with _buf_lock:
-        pending, _buf_local = _buf, {}
-        _buf.clear()
-        pending = {k: v for k, v in pending.items() if v}
+        pending = _buf               # 整体换出：不能先绑别名再 clear
+        _buf = {}
+    pending = {k: v for k, v in pending.items() if v}
     n = 0
     for sym, rows in pending.items():
         try:
@@ -530,8 +564,7 @@ def _spool_loop():
         _stop.wait(args.spool_interval)
         td = _current_trade_date()
         n = _spool_flush(td)
-        if n > 0:
-            logger.info("[spool] 落盘 %d 行", n)
+        logger.info("[spool] 落盘 %d 行", n)
 
 def check_orphan_spool():
     """前一天的 spool 还在 → 上次收盘 upsert 没成功。告警，不静默删。"""
@@ -654,11 +687,12 @@ def flush_day(trade_date: date, symbols=None, remove_spool: bool = True) -> tupl
 
     symbols=None 时回落到全目录（--once-flush 补写老数据用）。
     常规调用必须传白名单，否则多市场实例会互相 flush。"""
+    _spool_flush(trade_date)                  # 先把内存缓冲落盘（顺带创建目录）
+
     d = os.path.join(args.spool_dir, trade_date.isoformat())
     if not os.path.isdir(d):
-        logger.warning("无 spool 目录: %s", d)
+        logger.warning("无 spool 目录: %s（本轮无数据）", d)
         return 0, 0
-    _spool_flush(trade_date)                  # 先把内存剩余写盘
 
     conn = None
     if not args.dry_run:
@@ -667,6 +701,7 @@ def flush_day(trade_date: date, symbols=None, remove_spool: bool = True) -> tupl
             logger.error("DB 不可用，放弃写入 —— spool 已保留，"
                          "稍后用 --once-flush --flush-date %s 补写", trade_date)
             return 0, 0
+        _ensure_partition(conn, trade_date)   # 确保目标月份分区已存在
 
     tag = 'flush' if remove_spool else 'checkpoint'
     all_files = sorted(f for f in os.listdir(d) if f.endswith('.ndjson'))
@@ -786,6 +821,10 @@ def ensure_table(conn) -> bool:
             cur.execute(DDL_SQL)
             cur.execute(ALTER_SQL)
         conn.commit()
+        # 预创建当前月 + 下月分区（幂等，非分区表自动跳过）
+        today = _current_trade_date()
+        for d in (today, _next_month_start(today)):
+            _ensure_partition(conn, d)
         logger.info("表已就绪: %s", args.table)
         return True
     except Exception as e:

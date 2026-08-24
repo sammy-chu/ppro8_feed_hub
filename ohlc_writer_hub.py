@@ -313,9 +313,9 @@ def get_db_conn():
     try:
         _db_conn = psycopg2.connect(**DB_CONFIG)
         _db_conn.autocommit = False
-        # 每条 SQL 最多等 15s，防止被其他进程的锁卡住整个主循环
+        # 每条 SQL 最多等 30s，防止被其他进程的锁卡住整个主循环
         with _db_conn.cursor() as cur:
-            cur.execute("SET statement_timeout = '15s'")
+            cur.execute("SET statement_timeout = '30s'")
         _db_conn.commit()
         print(f"{C.GREY}[{_ts()}] DB 连接成功: {DB_CONFIG['host']}:{DB_CONFIG['port']}/{DB_CONFIG['dbname']}{C.RESET}")
         return _db_conn
@@ -477,7 +477,10 @@ def write_intraday_vol(conn, results: list[dict]) -> int:
         conn.commit()
         return len(symbols)
     except Exception as e:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         print(f"{C.RED}[{_ts()}] 分时成交量写入失败: {e}{C.RESET}")
         return 0
 

@@ -205,25 +205,26 @@ def check_and_alert(features):
     delta = features['delta']
     ineff = features['inefficiency']
     
-    # 最简预测逻辑条件
-    # 1. 价格快速上涨 (> 0.2% in 10s)
-    if price_burst < 0.2: return
+    # 基础条件：成交量暴增 (> 2.5倍) 且 推盘极其吃力 (ineff > 1,000,000)
+    if vol_burst < 2.5 or ineff <= 1000000:
+        return
+        
+    dt_str = datetime.utcfromtimestamp(now_ts).strftime('%H:%M:%S')
     
-    # 2. 成交量暴增 (> 2.5倍)
-    if vol_burst < 2.5: return
-    
-    # 3. 主动买入大量增加 (Delta > 0)
-    if delta <= 0: return
-    
-    # 4. 价格推进效率极低 (需要极大资金才能推动价格)
-    # 假设 inefficiency > 1,000,000 表示推盘极其吃力
-    is_divergence = (ineff > 1000000) 
-    
-    if is_divergence:
+    # 1. 上涨射击星 (顶部吸收 / 假突破 / 做空机会)
+    if delta > 0 and price_burst > 0.2:
         _last_alert_ts[sym] = now_ts
-        dt_str = datetime.utcfromtimestamp(now_ts).strftime('%H:%M:%S')
         logger.warning(
-            f"PREDICT_SHOOTING_STAR {sym} {dt_str} | "
+            f"PREDICT_SHOOTING_STAR (TOP) {sym} {dt_str} | "
+            f"PriceBurst: {price_burst:.2f}% | VolBurst: {vol_burst:.1f}x | "
+            f"Delta: {delta} | Ineff: {ineff:,.0f}"
+        )
+        
+    # 2. 下跌反弹射击星 (底部承接 / 假跌破 / 做多机会)
+    elif delta < 0 and price_burst < -0.2:
+        _last_alert_ts[sym] = now_ts
+        logger.warning(
+            f"PREDICT_BOTTOM_REVERSAL (BOTTOM) {sym} {dt_str} | "
             f"PriceBurst: {price_burst:.2f}% | VolBurst: {vol_burst:.1f}x | "
             f"Delta: {delta} | Ineff: {ineff:,.0f}"
         )

@@ -18,7 +18,7 @@ L1 —— 这些只有 ppro8_feed_hub.py 一个进程会做(原因见该文件�
     bid / ask   = Redis ppro8:l1:{symbol} 的 bid/ask
     last        = 同上 Hash 的 last(hub 有写，顺手带上)
     bid_size / ask_size / volume / tick / market_time
-                = 当前 Redis 数据源没有这些字段，写 NULL
+                = 从 Redis 读取，若缺失则为 NULL
     received_at = 本程序写入时的当前时间(数据库 NOW())
 
 只有 Redis 里存在 bid 和 ask 都不为空的股票才会写入一行；缺失任一方的
@@ -165,7 +165,7 @@ _last_written_ts = {}
 def fetch_l1_batch(r: 'redis.Redis', symbols: list) -> list:
     """一次 pipeline 批量 HGETALL 所有股票的 l1 快照。
     只返回 bid 和 ask 都存在且能转成 float 的行，并且仅返回 ts 更新过的数据。
-    返回: [(symbol, bid, ask, last, ts), ...]
+    返回: [(sym, bid, ask, last, ts, bid_size, ask_size, volume, tick, market_time), ...]
     """
     try:
         pipe = r.pipeline(transaction=False)
@@ -199,7 +199,25 @@ def fetch_l1_batch(r: 'redis.Redis', symbols: list) -> list:
         except (ValueError, TypeError):
             last = None
             
-        rows.append((sym, bid, ask, last, ts_val))
+        try:
+            bid_size = int(float(raw.get('bid_size'))) if raw.get('bid_size') not in (None, '') else None
+        except (ValueError, TypeError):
+            bid_size = None
+            
+        try:
+            ask_size = int(float(raw.get('ask_size'))) if raw.get('ask_size') not in (None, '') else None
+        except (ValueError, TypeError):
+            ask_size = None
+            
+        try:
+            volume = int(float(raw.get('volume'))) if raw.get('volume') not in (None, '') else None
+        except (ValueError, TypeError):
+            volume = None
+            
+        tick = raw.get('tick') if raw.get('tick') not in (None, '') else None
+        market_time = raw.get('market_time') if raw.get('market_time') not in (None, '') else None
+
+        rows.append((sym, bid, ask, last, ts_val, bid_size, ask_size, volume, tick, market_time))
         # 更新内存中该股票的最后写入时间戳
         _last_written_ts[sym] = ts_val
         
@@ -282,8 +300,7 @@ VALUES %s
 """
 
 def write_rows(conn, rows: list) -> int:
-    """rows: [(symbol, bid, ask, last, ts), ...]
-    bid_size/ask_size/volume/tick/market_time 当前数据源没有，统一写 NULL。
+    """rows: [(sym, bid, ask, last, ts, bid_size, ask_size, volume, tick, market_time), ...]
     """
     if not rows:
         return 0
@@ -292,8 +309,8 @@ def write_rows(conn, rows: list) -> int:
     def _to_dt(ts: float) -> datetime.datetime:
         return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
         
-    values = [(sym, bid, ask, None, None, last, None, None, None, _to_dt(ts))
-              for sym, bid, ask, last, ts in rows]
+    values = [(sym, bid, ask, bid_size, ask_size, last, volume, tick, market_time, _to_dt(ts))
+              for sym, bid, ask, last, ts, bid_size, ask_size, volume, tick, market_time in rows]
     try:
         with conn.cursor() as cur:
             psycopg2.extras.execute_values(

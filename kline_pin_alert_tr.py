@@ -20,7 +20,8 @@ p.add_argument('--lookback', type=int, default=180, help='回看秒数(获取基
 p.add_argument('--min-baseline', type=int, default=1, help='最少需要几根历史K线')
 p.add_argument('--min-range', type=float, default=0, help='当前K线最小绝对振幅限制')
 p.add_argument('--range-mult', type=float, default=2.0, help='当前振幅是历史平均振幅的多少倍')
-p.add_argument('--shadow-ratio', type=float, default=0.7, help='单侧影线占整个振幅的比例阈值')
+p.add_argument('--shadow-ratio', type=float, default=0.45, help='单侧影线占整个振幅的比例阈值')
+p.add_argument('--body-ratio', type=float, default=0.55, help='实体占整个振幅的比例上限(超过则不视为针脚)')
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
 p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时')
 p.add_argument('--bar-secs', type=int, default=60, help='单根K线秒数(默认60=1分钟)')
@@ -182,7 +183,11 @@ def _detect_one(sym, bars):
     upper_ratio = upper / rng
     lower_ratio = lower / rng
     body_ratio  = body / rng
-    
+
+    # 实体过大则不视为针脚
+    if body_ratio >= args.body_ratio:
+        return None
+
     if lower_ratio >= args.shadow_ratio:
         pin = 'hammer'
     elif upper_ratio >= args.shadow_ratio:
@@ -250,10 +255,11 @@ def _insert(hits):
         for h in new_hits:
             _stats['alerts'] += 1
             vr = h['vol_ratio']
-            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 影线比例%.2f",
+            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 实体%.2f 影线比例%.2f",
                            h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
                            h['volume'], h['range_mult'],
                            ('%.1fx' % vr) if vr is not None else 'NA',
+                           h['body_ratio'],
                            h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'])
     except Exception as e:
         logger.error("写入告警失败: %s", e)
@@ -348,8 +354,8 @@ def main():
 
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
     
-    logger.info("启动: lookback=%d range_mult=%.1f shadow_ratio=%.2f  %.1fs 一轮 (数据源 ppro8:tos)",
-                args.lookback, args.range_mult, args.shadow_ratio, args.interval)
+    logger.info("启动: lookback=%d range_mult=%.1f shadow_ratio=%.2f body_ratio=%.2f  %.1fs 一轮 (数据源 ppro8:tos)",
+                args.lookback, args.range_mult, args.shadow_ratio, args.body_ratio, args.interval)
                 
     while not _stop.is_set():
         t0 = time.monotonic()

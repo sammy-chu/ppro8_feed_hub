@@ -358,12 +358,17 @@ def _flush_l2l1_buf(buf: list):
                 else:
                     pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime}")
             else:  # 'L1'
-                _, sym, bid, ask, last = item
+                _, sym, bid, ask, last, bid_size, ask_size, volume, tick, market_time = item
                 hkey = f"{PFX}:l1:{sym}"
                 fields = {'ts': time.time()}
                 if bid  is not None: fields['bid']  = bid
                 if ask  is not None: fields['ask']  = ask
                 if last is not None: fields['last'] = last
+                if bid_size is not None: fields['bid_size'] = bid_size
+                if ask_size is not None: fields['ask_size'] = ask_size
+                if volume is not None: fields['volume'] = volume
+                if tick is not None: fields['tick'] = tick
+                if market_time is not None: fields['market_time'] = market_time
                 pipe.hset(hkey, mapping=fields)
         pipe.execute()
     except Exception as e:
@@ -397,11 +402,22 @@ def _on_l2_l1(raw_text: str):
                 v = pairs.get(k)
                 try: return float(v) if v else None
                 except Exception: return None
+            def _int(k):
+                v = pairs.get(k)
+                try: return int(float(v)) if v else None
+                except Exception: return None
+            
             bid  = _fp('BidPrice')  or _fp('Bid')
             ask  = _fp('AskPrice')  or _fp('Ask')
             last = _fp('LastPrice') or _fp('Last')
+            bid_size = _int('BidSize')
+            ask_size = _int('AskSize')
+            volume = _int('Volume')
+            tick = pairs.get('Tick', '').strip() if 'Tick' in pairs else None
+            market_time = pairs.get('MarketTime', '').strip() if 'MarketTime' in pairs else None
+            
             if bid is not None or ask is not None or last is not None:
-                local_buf.append(('L1', sym, bid, ask, last))
+                local_buf.append(('L1', sym, bid, ask, last, bid_size, ask_size, volume, tick, market_time))
                 if sym not in _current_l1_state:
                     _current_l1_state[sym] = {'bid': 0.0, 'ask': 0.0}
                 if bid is not None:
