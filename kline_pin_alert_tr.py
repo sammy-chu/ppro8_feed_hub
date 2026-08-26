@@ -16,8 +16,8 @@ except ImportError:
 p = argparse.ArgumentParser(description='一分钟 K 线长影线形态检测')
 p.add_argument('--file', type=str, required=True, help='白名单')
 p.add_argument('--interval', type=float, default=5.0, help='轮询间隔')
-p.add_argument('--lookback', type=int, default=180, help='回看秒数(获取基准波动)')
-p.add_argument('--min-baseline', type=int, default=1, help='最少需要几根历史K线')
+p.add_argument('--lookback', type=int, default=300, help='回看秒数(获取基准波动)')
+p.add_argument('--min-baseline', type=int, default=3, help='最少需要几根历史K线')
 p.add_argument('--min-range', type=float, default=0, help='当前K线最小绝对振幅限制')
 p.add_argument('--range-mult', type=float, default=2.0, help='当前振幅是历史平均振幅的多少倍')
 p.add_argument('--shadow-ratio', type=float, default=0.45, help='单侧影线占整个振幅的比例阈值')
@@ -163,8 +163,11 @@ def _detect_one(sym, bars):
                    if (not b.get('synthetic', False)) and (b['high'] - b['low']) > 0]
     
     if len(prev_ranges) < args.min_baseline: return None
-    
-    avg_range = sum(prev_ranges) / len(prev_ranges)
+
+    # 中位数基准: 对单根脉冲免疫 (均值会被脉冲 bar 抬高, 导致紧随其后的 K 线漏检)
+    _ps = sorted(prev_ranges)
+    _n = len(_ps)
+    avg_range = _ps[_n // 2] if _n % 2 else (_ps[_n // 2 - 1] + _ps[_n // 2]) / 2.0
     if avg_range <= 0: return None
     
     range_mult = rng / avg_range
