@@ -377,6 +377,7 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
     for i, sym in enumerate(symbols):
         l1_raw, bids_raw, asks_raw = results[i * 3], results[i * 3 + 1], results[i * 3 + 2]
         book = _get_book(sym)
+        _book_ts[sym] = int(time.time() * 1000)      # S2: 记录该只读取快照的时刻
 
         if l1_raw:
             def _f(k):
@@ -417,6 +418,7 @@ def _sync_from_redis_loop(symbols: list):
 
 _book_sig: Dict[str, tuple] = {}     # symbol -> 上一张快照签名
 _l1_last: Dict[str, tuple] = {}
+_book_ts: Dict[str, int] = {}        # symbol -> 该只最近一次从 Redis 读到快照的时刻(ms)
 
 def _book_sample_loop(symbols):
     """S5: 每 --book-interval 秒对每股 snapshot()，整张去重后写入 spool。"""
@@ -424,9 +426,9 @@ def _book_sample_loop(symbols):
     loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
-        ts = int(time.time() * 1000)
         for sym in symbols:
             bids, asks = _get_book(sym).snapshot()
+            ts = _book_ts.get(sym) or int(time.time() * 1000)   # S2: 该只的读取时刻
             if not bids and not asks:
                 continue                       # 无锚点，不落
             stat_sampled += 1
