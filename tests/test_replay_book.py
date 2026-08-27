@@ -16,20 +16,25 @@ def _mk(bid=10.0, ask=10.02):
 def test_empty_side_clears_that_side():
     """夜盘单侧全撤：hash 变空必须清掉该侧，不能留旧档。"""
     b = _mk()
-    b.replace_l2_side('B', rsw._parse_l2_hash({'10.000000|MM1': '500,1,,'}))
-    b.replace_l2_side('A', rsw._parse_l2_hash({'10.020000|MM1': '300,1,,'}))
+    bids_lv, _ = rsw._parse_l2_hash({'10.000000|MM1': '500,1,,'})
+    asks_lv, _ = rsw._parse_l2_hash({'10.020000|MM1': '300,1,,'})
+    b.replace_l2_side('B', bids_lv)
+    b.replace_l2_side('A', asks_lv)
     bids, asks = b.snapshot()
     assert bids and asks
 
-    b.replace_l2_side('B', rsw._parse_l2_hash({}))       # 买侧全撤
+    bids_lv, _ = rsw._parse_l2_hash({})              # 买侧全撤
+    b.replace_l2_side('B', bids_lv)
     bids, asks = b.snapshot()
     assert bids == [] and asks, "买侧应被清空，卖侧应保留"
 
 
 def test_both_sides_empty():
     b = _mk()
-    b.replace_l2_side('B', rsw._parse_l2_hash({}))
-    b.replace_l2_side('A', rsw._parse_l2_hash({}))
+    bids_lv, _ = rsw._parse_l2_hash({})
+    asks_lv, _ = rsw._parse_l2_hash({})
+    b.replace_l2_side('B', bids_lv)
+    b.replace_l2_side('A', asks_lv)
     assert b.snapshot() == ([], [])
 
 
@@ -73,3 +78,31 @@ def test_l1_ts_fallback_counted():
     before = rsw._l1_ts_fallback[0]
     rsw._maybe_append_l1('T2', {'bid': '10.0', 'ask': '10.02'})
     assert rsw._l1_ts_fallback[0] == before + 1
+
+
+def test_parse_l2_hash_extracts_recv():
+    """S8: 第5段是 hub 收包 epoch, 应解析为 ms; 旧数据(无第5段)回落 0。"""
+    lv, recv = rsw._parse_l2_hash({'10.000000|MM1': '500,1,,,1787702331.211'})
+    assert lv == {'10.000000|MM1': (500, 1)}
+    assert recv == 1787702331211
+
+    lv, recv = rsw._parse_l2_hash({'10.000000|MM1': '500,1,,'})   # 旧格式
+    assert lv == {'10.000000|MM1': (500, 1)}
+    assert recv == 0
+
+
+def test_sync_one_batch_book_ts_uses_recv():
+    """S8: book ts 取两侧 max_recv 较大者; 无第5段回落读取时刻。"""
+    class _Pipe:
+        def __init__(self, res): self._res = res
+        def hgetall(self, k): pass
+        def execute(self): return self._res
+    class _R:
+        def __init__(self, res): self._res = res
+        def pipeline(self, transaction=False): return _Pipe(self._res)
+
+    rsw._book_ts.pop('T', None)
+    rsw._sync_one_batch(_R([{'bid': '10.0', 'ask': '10.02'},
+                            {'10.000000|MM1': '500,1,,,1787702331.211'},
+                            {'10.020000|MM1': '300,1,,,1787702331.611'}]), ['T'])
+    assert rsw._book_ts['T'] == 1787702331611      # 两侧较新的 recv

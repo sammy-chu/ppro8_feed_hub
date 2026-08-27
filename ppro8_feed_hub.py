@@ -22,8 +22,8 @@ PPro8 Feed Hub — 唯一的 PPro8 订阅/数据采集进程
 
 数据写入 Redis 的结构(见 REDIS KEY 设计 一节):
     ppro8:l1:{symbol}        Hash    {bid, ask, last, ts}
-    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq,localtime,markettime"
-    ppro8:l2:{symbol}:asks   Hash    同上
+    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq,localtime,markettime,recv"
+    ppro8:l2:{symbol}:asks   Hash    同上 (recv=hub收包epoch, 第5段)
     ppro8:lv1:{symbol}       Hash    {open,high,low,last,volume,ts} (GetLv1快照)
     ppro8:tos:{symbol}       Stream  每条 {price,size,ts,market_time,
                                      condition,tick,mmid,side}
@@ -356,13 +356,13 @@ def _flush_l2l1_buf(buf: list):
         pipe = r.pipeline(transaction=False)
         for item in buf:
             if item[0] == 'L2':
-                _, sym, side, mmid, price, volume, seq, ltime, mtime = item
+                _, sym, side, mmid, price, volume, seq, ltime, mtime, recv = item
                 hkey = f"{PFX}:l2:{sym}:{'bids' if side == 'B' else 'asks'}"
                 field = f"{price:.6f}|{mmid}"
                 if volume <= 0:
                     pipe.hdel(hkey, field)
                 else:
-                    pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime}")
+                    pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime},{recv}")
             else:  # 'L1'
                 _, sym, bid, ask, last, bid_size, ask_size, volume, tick, market_time = item
                 hkey = f"{PFX}:l1:{sym}"
@@ -400,6 +400,7 @@ def _on_l2_l1(raw_text: str):
                     float(pairs['Price']), int(pairs['Volume']),
                     int(pairs['SequenceNumber']),
                     pairs.get('LocalTime', ''), pairs.get('MarketTime', ''),
+                    time.time(),                 # S8: epoch 收包时刻, 追加为第5段
                 ))
             except (KeyError, ValueError):
                 pass

@@ -354,18 +354,21 @@ def _get_book(symbol: str) -> OrderBook:
 
 # --- L2 解析与同步（复制自 l2_orderbook_writer.py） ---
 
-def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
-    """把 Redis HGETALL 返回的 {field: "volume,seq,localtime,markettime"} 转成 {field: (volume, seq)}。"""
-    out = {}
+def _parse_l2_hash(raw: dict):
+    """{field: "volume,seq,localtime,markettime,recv"} → ({field:(volume,seq)}, max_recv_ms)
+    第 3/4 段是 PPro8 协议时间字符串，非 epoch，不参与计算；第 5 段是 hub 收包 epoch。"""
+    out, max_recv = {}, 0
     for field, val in raw.items():
         try:
             parts = val.split(',')
             vol = int(parts[0])
             seq = int(parts[1]) if len(parts) > 1 else 0
             out[field] = (vol, seq)
+            if len(parts) > 4 and parts[4]:
+                max_recv = max(max_recv, _to_ms(parts[4]))
         except (ValueError, AttributeError, IndexError):
             continue
-    return out
+    return out, max_recv
 
 def _sync_one_batch(r: 'redis.Redis', symbols: list):
     """一次 pipeline 批量拉取这批股票的 l1 + l2:bids + l2:asks，同步进本地 OrderBook。"""
@@ -379,7 +382,6 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
     for i, sym in enumerate(symbols):
         l1_raw, bids_raw, asks_raw = results[i * 3], results[i * 3 + 1], results[i * 3 + 2]
         book = _get_book(sym)
-        _book_ts[sym] = int(time.time() * 1000)      # S2: 记录该只读取快照的时刻
 
         if l1_raw:
             def _f(k):
@@ -391,8 +393,13 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
 
         # 无条件替换: hgetall 对不存在的 key 返回 {}, 空 dict 让 replace_l2_side
         # 构造空 new_book 整体替换 → 该侧正确清空 (夜盘单侧全撤不留幽灵档)
-        book.replace_l2_side('B', _parse_l2_hash(bids_raw or {}))
-        book.replace_l2_side('A', _parse_l2_hash(asks_raw or {}))
+        bids_lv, bids_recv = _parse_l2_hash(bids_raw or {})
+        asks_lv, asks_recv = _parse_l2_hash(asks_raw or {})
+        book.replace_l2_side('B', bids_lv)
+        book.replace_l2_side('A', asks_lv)
+        # S8: book 快照 ts 优先用 hub 收包时刻(第5段), 两侧取较新者;
+        #     为 0 时(旧数据无第5段)回落 S2 的读取时刻
+        _book_ts[sym] = max(bids_recv, asks_recv) or int(time.time() * 1000)
 
 def _sync_from_redis_loop(symbols: list):
     """后台线程：定时把 Redis 里 hub 写入的最新快照同步进本地 OrderBook。"""
