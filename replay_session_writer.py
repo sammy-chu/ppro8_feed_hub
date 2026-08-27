@@ -47,6 +47,8 @@ p.add_argument('--book-interval',  type=float, default=1.0,  help='盘口快照�
 p.add_argument('--tos-interval',   type=float, default=0.3,  help='TOS stream 轮询间隔秒')
 p.add_argument('--spool-interval', type=float, default=30.0, help='内存缓冲落 spool 间隔秒')
 p.add_argument('--max-levels',     type=int,   default=10,   help='每侧保留档数')
+p.add_argument('--tos-dedup',      type=str,   default='on', choices=['on', 'off', 'count'],
+               help='tos 去重：on=去重并记日志 / count=只统计不删 / off=关闭')
 p.add_argument('--spool-dir',      type=str,   default='spool')
 p.add_argument('--checkpoint-interval', type=float, default=30.0,
                help='盘中每 N 分钟把 spool 现状 upsert 一次（0=关闭）。不删 spool，收盘 flush 仍用完整 spool 重写')
@@ -681,12 +683,39 @@ def _read_spool(path):
             elif tag == 'l': l1.append(r[1:])
     return tos, l1, book
 
+def _dedup_tos(rows: list):
+    """按 (ts, price, size, mmid, condition) 去重，返回 (去重后列表, 重复数)。
+    rows 必须已按 ts 排序。刻意不含 src —— 双写者产生的重复正是要消除的目标。"""
+    out, seen, dup = [], set(), 0
+    for r in rows:
+        key = (r[0], r[1], r[2],
+               r[6] if len(r) > 6 else '',
+               r[7] if len(r) > 7 else '')
+        if key in seen:
+            dup += 1
+            continue
+        seen.add(key)
+        out.append(r)
+    return out, dup
+
 def build_payload(sym: str, trade_date: date, path: str):
     """返回 (payload_gz, meta) 或 None（无成交则不建行）。"""
     tos, l1, book = _read_spool(path)
     if not tos:
         return None                            # 没有成交 = 不可回放，不占一行
     tos.sort(key=lambda r: r[0])               # ❗ _bars_from_tos 的前提
+    if args.tos_dedup != 'off':
+        deduped, dup = _dedup_tos(tos)
+        if dup:
+            rate = 100.0 * dup / len(tos)
+            logger.info("[dedup] %s 重复 %d/%d (%.1f%%)%s",
+                        sym, dup, len(tos), rate,
+                        "" if args.tos_dedup == 'on' else " [仅统计]")
+            # 约 50% 说明是两个写入者成对重复；远低于此要警惕误删真实成交
+            if rate > 45.0:
+                logger.warning("[dedup] %s 去重率 %.1f%%，疑似双写入者", sym, rate)
+        if args.tos_dedup == 'on':
+            tos = deduped
     bars = _bars_from_tos([(r[0], r[1], r[2], r[3]) for r in tos])
     payload = {
         "symbol":   sym,

@@ -45,3 +45,31 @@ def test_quote_fields_carried():
 def test_dirty_row_returns_none():
     assert rsw._tos_row({'ts': 'x', 'price': '1', 'size': '1'}) is None
     assert rsw._tos_row({'price': '1', 'size': '1'}) is None
+
+
+def test_dedup_removes_exact_pairs():
+    r = rsw._tos_row(BASE)
+    out, dup = rsw._dedup_tos([list(r), list(r)])
+    assert len(out) == 1 and dup == 1
+
+
+def test_dedup_keeps_different_mmid():
+    a = rsw._tos_row(BASE)
+    b = rsw._tos_row({**BASE, 'mmid': 'NSDQ'})
+    out, dup = rsw._dedup_tos([a, b])
+    assert len(out) == 2 and dup == 0
+
+
+def test_dedup_keeps_different_size():
+    a = rsw._tos_row(BASE)
+    b = rsw._tos_row({**BASE, 'size': '200'})
+    out, dup = rsw._dedup_tos([a, b])
+    assert len(out) == 2
+
+
+def test_dedup_ignores_src():
+    """不同 src 的同一笔成交就是双写造成的重复，必须去掉。"""
+    a = rsw._tos_row({**BASE, 'src': 'hostA:111'})
+    b = rsw._tos_row({**BASE, 'src': 'hostA:222'})
+    out, dup = rsw._dedup_tos([a, b])
+    assert len(out) == 1 and dup == 1
