@@ -9,6 +9,18 @@
 
 时间基准: 分钟分桶与尾盘窗口一律用 TOS 的 market_time('HH:MM:SS.fff', 交易所
         本地时间), 零时区换算。缺失时回退本地墙钟经 --tz 换算, 并计数。
+
+阈值标定结论 (Step 5, 2026-08-27, 样本 ODINE 08-25 / PASEU 08-26 / PASEU 08-25):
+  - 定稿保持默认: --bar-ret-th 0.010 / --vol-rate-mult 2.0 / --delta-ratio 0.35
+    / --min-bar-trades 10 / --window-secs 10。三例全中, 三日总误报 4
+    (ODINE 1 + PASEU08-26 1 + PASEU08-25 2)。扫参表见 docs/尾盘拉升实时检测开发计划.md。
+  - --window-secs 保持 10s: 5~30s 网格中三样本提前量均不随窗长变化
+    (ODINE 31.8s / PASEU08-26 43.5s / PASEU08-25 8.9s), 10s 为误报最少点。
+    ODINE 的 20ms 脉冲与 PASEU 的 23s 阶梯对窗长要求相反, 但本实现以
+    "当根聚合"为主体, 短窗仅用于 delta_ratio/子类型判定, 故 10s 足矣。
+  - --require-breakout 默认 on: ODINE/PASEU08-26 均在创新高时命中;
+    PASEU08-25 尾盘拉升未突破当日 HOD, 需 --no-require-breakout 才命中
+    (其提前量仅 8.9s, 拉升集中在根末 30s) —— 线上接受此类漏报, 防误报优先。
 """
 import os, sys, time, signal, logging, argparse, threading
 from collections import defaultdict, deque
