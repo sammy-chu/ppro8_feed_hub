@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 ap = argparse.ArgumentParser()
 ap.add_argument('--tos', required=True)
 ap.add_argument('--l1', default=None, help='同日 l1 CSV, 用于 asof 补 bid/ask')
+ap.add_argument('--book', default=None, help='同日 book CSV, 用于 asof 补 L2 卖墙')
 ap.add_argument('--symbol', required=True)
 ap.add_argument('--tz', default='Europe/Istanbul')
 ap.add_argument('--eval-every', type=float, default=1.0, help='每多少秒评估一次')
@@ -44,37 +45,70 @@ def load_l1(path):
                 for r in csv.DictReader(f)]
 
 
+def load_book(path):
+    """book CSV -> [(ts_ms, [(level, (price, vol)), ...])], 只取 ask 侧。
+    表头 ts_ms,side,level,price,volume。"""
+    if not path:
+        return []
+    snap = {}
+    with open(path, newline='', encoding='utf-8') as f:
+        for r in csv.DictReader(f):
+            if (r.get('side') or '').strip().lower() != 'ask':
+                continue
+            try:
+                ts = int(r['ts_ms']); lv = int(r['level'])
+                p = float(r['price']); v = int(r['volume'])
+            except (ValueError, TypeError, KeyError):
+                continue
+            snap.setdefault(ts, {})[lv] = (p, v)
+    return [(ts, sorted(snap[ts].items())) for ts in sorted(snap)]
+
+
+def _book_wall(asks, last_price, levels):
+    """现价上方最近 levels 档累计卖压。
+    不以 level 序号为准(快照滞后时现价上方档可能是 level 8+),
+    而以价格为准: 筛出 price >= last_price 的档, 取最近 levels 档求和。"""
+    wall = 0.0
+    got = 0
+    for _lv, (p, v) in asks:            # asks 按 level 升序
+        if p < last_price:
+            continue
+        wall += v
+        got += 1
+        if got >= levels:
+            break
+    return wall
+
+
 _last_report = (0, 0, 0)        # (n_rows, n_asof, n_unknown)
 
 
-def run(tos_path, l1_path, symbol, eval_every=1.0, **override):
-    """回放 tos CSV (+ l1 asof 补 bid/ask), 返回全部命中列表。可被测试直接调用。
-    override: 临时覆盖被测模块阈值参数(如 require_breakout=False), 结束后恢复。
-    三份数据的共同事实:
-      - tos 表头 ts_ms,price,size,side, 无 bid/ask, side 全空 -> 用 l1 asof 补
-      - ts_ms 是 UTC epoch 毫秒 -> 换算成交易所日内秒数喂给 on_tick 的 mt
-      - l1 采样有滞后 -> 报告标注 asof 命中率与"价差内未知方向"占比
-    """
+def run(tos_path, l1_path, symbol, eval_every=1.0, book=None, **override):
+    """回放 tos CSV (+ l1 asof 补 bid/ask, + book asof 补 L2 卖墙)。
+    override: 临时覆盖被测模块阈值参数(如 require_breakout=False), 结束后恢复。"""
     saved = {}
     for k, v in override.items():
         saved[k] = getattr(tra.args, k)
         setattr(tra.args, k, v)
     try:
-        return _run_impl(tos_path, l1_path, symbol, eval_every)
+        return _run_impl(tos_path, l1_path, symbol, eval_every, book)
     finally:
         for k, v in saved.items():
             setattr(tra.args, k, v)
 
 
-def _run_impl(tos_path, l1_path, symbol, eval_every):
+def _run_impl(tos_path, l1_path, symbol, eval_every, book_path):
     # 重置被测模块状态, 保证多次调用互不污染
     tra._cur.clear(); tra._minbars.clear(); tra._hod.clear()
     tra._day.clear(); tra._ticks.clear(); tra._last_alert.clear()
     tra._prev_price.clear(); tra._stats.clear()
 
     l1 = load_l1(l1_path)
+    book = load_book(book_path)
     li = 0
+    bi = 0
     cur_l1 = (0, 0.0, 0.0, 0.0, 0.0)
+    cur_book = []
     sym = symbol.upper()
     prev_price = 0.0
     next_eval = None
@@ -92,6 +126,8 @@ def _run_impl(tos_path, l1_path, symbol, eval_every):
             n_rows += 1
             while li < len(l1) and l1[li][0] <= ts_ms:      # asof: 最后一条 <= 成交时刻
                 cur_l1 = l1[li]; li += 1
+            while bi < len(book) and book[bi][0] <= ts_ms:
+                cur_book = book[bi]; bi += 1
             bid, ask = cur_l1[1], cur_l1[2]
             if bid > 0 or ask > 0:
                 n_asof += 1
@@ -103,12 +139,14 @@ def _run_impl(tos_path, l1_path, symbol, eval_every):
             ts = ts_ms / 1000.0
             mt = mkt_secs(ts_ms)
             tra.on_tick(sym, ts, mt, price, size, d)
-            # 注入盘口给 THIN_SWEEP 判定
+            # 注入盘口给 THIN_SWEEP 判定 + L2 卖墙(只记录)
             l1d = {'bid': bid, 'ask': ask, 'bid_size': cur_l1[3], 'ask_size': cur_l1[4],
                    'spread_pct': ((ask - bid) / ((ask + bid) / 2)) if bid > 0 and ask > 0 else 0.0}
+            l2d = ({'l2_ask_wall': _book_wall(cur_book[1], price, tra.args.l2_wall_levels)}
+                   if cur_book else {})
             if next_eval is None or ts >= next_eval:
                 next_eval = ts + eval_every
-                h = tra.evaluate(sym, ts, l1=l1d)
+                h = tra.evaluate(sym, ts, l1=l1d, l2=l2d)
                 if h and tra.passes_cooldown(sym, ts):
                     hits.append(h)
     global _last_report
@@ -117,7 +155,7 @@ def _run_impl(tos_path, l1_path, symbol, eval_every):
 
 
 def main():
-    hits = run(bt.tos, bt.l1, bt.symbol, bt.eval_every)
+    hits = run(bt.tos, bt.l1, bt.symbol, bt.eval_every, book=bt.book)
     n_rows, n_asof, n_unknown = _last_report
     print(f"rows={n_rows:,}  asof命中={100.0 * n_asof / max(n_rows, 1):.1f}%  "
           f"方向未知={100.0 * n_unknown / max(n_rows, 1):.1f}%")

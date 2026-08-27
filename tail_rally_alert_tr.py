@@ -90,6 +90,11 @@ p.add_argument('--truncate-on-start', action='store_true')
 p.add_argument('--emit-redis', action='store_true', help='同时写 ppro8:tralert 存活态')
 p.add_argument('--redis-ttl', type=int, default=120, help='存活态 TTL 秒')
 p.add_argument('--dry-run', action='store_true', help='不建表不写库, 只打日志')
+# ── L1/L2 盘口增强 ──
+p.add_argument('--use-l1', dest='use_l1', action='store_true', default=True)
+p.add_argument('--no-use-l1', dest='use_l1', action='store_false')
+p.add_argument('--use-l2', action='store_true', help='读 L2 算卖墙(只记录+评分, 不设门槛)')
+p.add_argument('--l2-wall-levels', type=int, default=3, help='现价上方取几档算卖墙')
 args = p.parse_args()
 
 PFX = args.key_prefix
@@ -499,6 +504,62 @@ def passes_cooldown(sym, now_ts):
     return True
 
 # ══════════════════════════════════════════════
+# L1/L2 盘口 (只记录+评分, 不进硬门槛)
+# ══════════════════════════════════════════════
+def poll_l1(symbols):
+    """pipeline HGETALL ppro8:l1:{sym}。失败静默降级为 {}。"""
+    if not args.use_l1 or not symbols:
+        return {}
+    try:
+        r = get_redis(); pipe = r.pipeline(transaction=False)
+        for s in symbols:
+            pipe.hgetall(f"{PFX}:l1:{s}")
+        out = {}
+        for s, raw in zip(symbols, pipe.execute()):
+            if not raw:
+                continue
+            def _fx(k):
+                try: return float(raw.get(k, 0) or 0)
+                except (ValueError, TypeError): return 0.0
+            bid, ask = _fx('bid'), _fx('ask')
+            out[s] = {'bid': bid, 'ask': ask,
+                      'bid_size': _fx('bid_size'), 'ask_size': _fx('ask_size'),
+                      'spread_pct': ((ask - bid) / ((ask + bid) / 2)) if bid > 0 and ask > 0 else 0.0}
+        return out
+    except Exception as e:
+        logger.error("读取 L1 失败(降级): %s", e)
+        return {}
+
+def poll_l2_wall(symbols, last_prices):
+    """现价上方 N 档累计卖压。value 格式 'volume,seq,localtime,markettime[,recv]'
+    (实测 4 段, 无 recv), 只取第 1 段; field 格式 '{price:.6f}|{mmid}'。失败静默降级。"""
+    if not args.use_l2 or not symbols:
+        return {}
+    try:
+        r = get_redis(); pipe = r.pipeline(transaction=False)
+        for s in symbols:
+            pipe.hgetall(f"{PFX}:l2:{s}:asks")
+        out = {}
+        for s, raw in zip(symbols, pipe.execute()):
+            if not raw:
+                continue
+            lv = []
+            for field, val in raw.items():
+                try:
+                    price = float(field.split('|')[0])
+                    vol = int(val.split(',')[0])
+                except (ValueError, IndexError):
+                    continue
+                if vol > 0 and price >= last_prices.get(s, 0.0):
+                    lv.append((price, vol))
+            lv.sort()
+            out[s] = {'l2_ask_wall': sum(v for _p, v in lv[:args.l2_wall_levels])}
+        return out
+    except Exception as e:
+        logger.error("读取 L2 失败(降级): %s", e)
+        return {}
+
+# ══════════════════════════════════════════════
 # 落库 + 日志 + Redis 存活态
 # ══════════════════════════════════════════════
 def _bar_time_utc(h):
@@ -627,12 +688,19 @@ def load_symbols():
     sys.exit(1)
 
 def scan_once(symbols):
+    """两阶段: 先无盘口 evaluate 取候选(每轮零额外 Redis 往返);
+    只对候选股拉 L1/L2 再补 subtype 与落库字段。"""
     touched = poll_ticks(symbols)
     now = time.time()
+    cands = [s for s in touched if evaluate(s, now) is not None]
+    if not cands:
+        return
+    l1m = poll_l1(cands)
+    l2m = poll_l2_wall(cands, {s: _cur[s]['c'] for s in cands if s in _cur})
     hits = []
-    for sym in touched:                 # 只评估本轮有新成交的股票
-        h = evaluate(sym, now)
-        if h and passes_cooldown(sym, now):
+    for s in cands:
+        h = evaluate(s, now, l1=l1m.get(s), l2=l2m.get(s))
+        if h and passes_cooldown(s, now):
             hits.append(h)
     _insert(hits)
 

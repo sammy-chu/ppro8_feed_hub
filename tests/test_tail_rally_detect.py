@@ -265,3 +265,58 @@ def test_same_bar_only_one_row(monkeypatch):
     tra._insert([h2])
     assert len(calls) == 2
     assert calls[0][2] == calls[1][2], "同一根两次命中的 bar_time 必须一致"
+
+
+# ── Step 7: L1/L2 盘口增强 ──
+
+def test_l1_thin_ask_triggers_sweep():
+    """win_ret 不达标时, L1 薄卖一(ask_size<=100) 也能判定 THIN_SWEEP。"""
+    _reset()
+    _feed_baseline('T', vol_per_min=5500)
+    seq = [(S(17, 56, 0), 1820.0, 500, 1),
+           (S(17, 56, 1), 1890.0, 500, 1),
+           (S(17, 56, 5), 1895.0, 500, 1),
+           (S(17, 56, 8), 1900.0, 500, 1),
+           (S(17, 56, 12), 1905.0, 500, 1),
+           (S(17, 56, 16), 1908.0, 500, 1),
+           (S(17, 56, 20), 1910.0, 500, 1),
+           (S(17, 56, 24), 1912.0, 500, 1),
+           (S(17, 56, 26), 1914.0, 500, 1),
+           (S(17, 56, 27), 1915.0, 500, 1)]
+    _feed('T', seq)
+    l1d = {'bid': 1900.0, 'ask': 1995.0, 'bid_size': 300.0, 'ask_size': 27.0,
+           'spread_pct': 0.05}              # 卖一仅 27 手, 价差 5%
+    h = tra.evaluate('T', BASE_TS + S(17, 56, 27), l1=l1d)
+    assert h, "硬门槛应通过"
+    assert h['subtype'] == 'THIN_SWEEP'
+    assert h['l1']['ask_size'] == 27.0
+
+
+def test_l2_wall_recorded_not_gated():
+    """L2 卖墙只记录不设门槛: 有墙值不影响命中, 且不改变命中集合。"""
+    _reset()
+    _feed_baseline('T', vol_per_min=5000, price=234.0)
+    _feed('T', GOLDEN_THICK)
+    # 无 L2
+    h0 = tra.evaluate('T', BASE_TS + S(17, 58, 12))
+    assert h0 and h0['subtype'] == 'THICK_STEP'
+    assert h0['l2'] == {}
+    # 带 L2 卖墙
+    h1 = tra.evaluate('T', BASE_TS + S(17, 58, 12), l2={'l2_ask_wall': 9088.0})
+    assert h1, "L2 不应导致漏报"
+    assert h1['l2']['l2_ask_wall'] == 9088.0
+    assert h1['subtype'] == 'THICK_STEP'    # 命中集合不变
+
+
+def test_l1_failure_degrades_silently(monkeypatch):
+    """poll_l1 遇到 Redis 异常 -> 返回 {} 不报错; 无 l1 时 evaluate 仍能命中。"""
+    class _R:
+        def pipeline(self, transaction=False):
+            raise RuntimeError('redis down')
+    monkeypatch.setattr(tra, 'get_redis', lambda: _R())
+    assert tra.poll_l1(['T']) == {}
+    _reset()
+    _feed_baseline('T', vol_per_min=5500)
+    _feed('T', GOLDEN_THIN)
+    h = tra.evaluate('T', BASE_TS + S(17, 56, 27))
+    assert h and h['subtype'] == 'THIN_SWEEP'
