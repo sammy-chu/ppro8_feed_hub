@@ -47,6 +47,15 @@ p.add_argument('--redis-port', type=int, default=int(os.getenv('REDIS_PORT', '63
 p.add_argument('--redis-db', type=int, default=0)
 p.add_argument('--redis-password', type=str, default=os.getenv('REDIS_PASSWORD', None))
 p.add_argument('--key-prefix', type=str, default='ppro8', help='Redis key 前缀')
+# ── 短窗与分钟基线 ──
+p.add_argument('--window-secs', type=float, default=10.0, help='短窗秒(默认10)')
+p.add_argument('--baseline-mins', type=int, default=20, help='分钟均量基线根数(默认20)')
+p.add_argument('--min-baseline-mins', type=int, default=5, help='基线最少已收线分钟数')
+p.add_argument('--big-lot', type=int, default=2000, help='THICK_STEP: 大单单笔股数门槛')
+p.add_argument('--replay-today', action='store_true', help='从流头回放当日全部逐笔(调试)')
+p.add_argument('--debug-symbol', type=str, default=None, help='每轮打印该股 bar-so-far 快照')
+p.add_argument('--batch-size', type=int, default=500)
+p.add_argument('--xrange-count', type=int, default=5000)
 args = p.parse_args()
 
 PFX = args.key_prefix
@@ -160,6 +169,185 @@ def in_tail_window(mt_secs: float, now_ts: float) -> bool:
     return TAIL_FROM <= market_secs(mt_secs, now_ts) <= TAIL_TO
 
 # ══════════════════════════════════════════════
+# 逐笔缓冲 + 分钟聚合
+# ══════════════════════════════════════════════
+# 逐笔 deque 只留短窗(TICK_RETENTION), 分钟基线走独立的 _minbars:
+# price_spike 的 maxlen=50000 撑不住 20 分钟 x 高频股(PASEU 一分钟就 1000 笔)。
+TICK_RETENTION = args.window_secs + 90.0
+
+_ticks   = defaultdict(lambda: deque(maxlen=20000))   # (ts, mt, price, size, dir)
+_minbars = defaultdict(lambda: deque(maxlen=args.baseline_mins + 5))
+_cur     = {}          # sym -> 当根 dict(未收线)
+_hod     = {}          # sym -> 当日最高价(仅已收线分钟, 不含当根)
+_day     = {}          # sym -> 当前交易日(跨日重置)
+_cursor  = {}
+_last_alert = {}
+_prev_price = {}
+
+def init_cursors(symbols):
+    """--replay-today 时从流头读; 否则回补 TICK_RETENTION + 基线分钟数。
+    刻意不用 tr_alert_engine 的 xrevrange 定位流末尾式 —— 重启后无基线,
+    尾盘场景不可接受。"""
+    lookback = TICK_RETENTION + (args.baseline_mins + 1) * 60.0
+    for s in symbols:
+        if s in _cursor:
+            continue
+        _cursor[s] = '0' if args.replay_today else \
+                     f"{max(int((time.time() - lookback) * 1000), 0)}-0"
+
+def _classify(price, bid, ask, side, tick, prev_price):
+    """逐笔主动买卖。side 在 PPro8 TOS 中永远为空, 实际靠 hub 附带的
+    成交瞬间 bid/ask; 都缺失时最后退化为 tick rule(离线 CSV 场景)。"""
+    if side == 'B': return 1
+    if side == 'S': return -1
+    if ask > 0 and price >= ask: return 1
+    if bid > 0 and price <= bid: return -1
+    if bid > 0 and ask > 0:
+        mid = (bid + ask) / 2.0
+        if price > mid: return 1
+        if price < mid: return -1
+    if tick == 'U': return 1
+    if tick == 'D': return -1
+    if prev_price > 0:                      # tick rule 兜底
+        if price > prev_price: return 1
+        if price < prev_price: return -1
+    return 0
+
+def _new_bar(minute, price, size, d):
+    return {'minute': minute, 'o': price, 'h': price, 'l': price, 'c': price,
+            'vol': size, 'cnt': 1, 'notional': price * size,
+            'buy': size if d > 0 else 0, 'sell': size if d < 0 else 0,
+            'big_vol': size if size >= args.big_lot else 0,
+            'mt_last': None}
+
+def _close_bar(sym):
+    """把当根推进 _minbars 并更新 HOD。"""
+    b = _cur.pop(sym, None)
+    if b is None:
+        return
+    _minbars[sym].append(b)
+    _hod[sym] = max(_hod.get(sym, 0.0), b['h'])
+
+def on_tick(sym, ts, mt, price, size, d):
+    """单笔入账。纯内存, 无 I/O, 可被离线 runner 直接调用。"""
+    # 跨日重置
+    td = date.fromtimestamp(ts)
+    if _day.get(sym) != td:
+        _day[sym] = td
+        _minbars[sym].clear(); _ticks[sym].clear()
+        _cur.pop(sym, None); _hod.pop(sym, None)
+
+    minute = int(market_secs(mt, ts) // 60)
+    b = _cur.get(sym)
+    if b is None:
+        _cur[sym] = b = _new_bar(minute, price, size, d)
+    elif minute > b['minute']:
+        _close_bar(sym)
+        _cur[sym] = b = _new_bar(minute, price, size, d)
+    elif minute < b['minute']:
+        _stats['late'] += 1                 # 迟到 tick, 丢弃
+        return
+    else:
+        b['h'] = max(b['h'], price); b['l'] = min(b['l'], price)
+        b['c'] = price; b['vol'] += size; b['cnt'] += 1
+        b['notional'] += price * size
+        if d > 0: b['buy'] += size
+        elif d < 0: b['sell'] += size
+        if size >= args.big_lot: b['big_vol'] += size
+    b['mt_last'] = market_secs(mt, ts)
+
+    dq = _ticks[sym]
+    dq.append((ts, mt, price, size, d))
+    floor = ts - TICK_RETENTION
+    while dq and dq[0][0] < floor:
+        dq.popleft()
+
+def poll_ticks(symbols):
+    r = get_redis()
+    touched = set()
+    for i in range(0, len(symbols), args.batch_size):
+        chunk = symbols[i:i + args.batch_size]
+        pipe = r.pipeline(transaction=False)
+        for s in chunk:
+            last = _cursor[s]
+            pipe.xrange(f"{PFX}:tos:{s}",
+                        min=('0' if last == '0' else f"({last}"),
+                        max='+', count=args.xrange_count)
+        try:
+            results = pipe.execute()
+        except Exception as e:
+            logger.error("读取 TOS 失败: %s", e); continue
+        for s, entries in zip(chunk, results):
+            if not entries: continue
+            for _eid, f in entries:
+                def _fx(k):
+                    try: return float(f.get(k, 0) or 0)
+                    except (ValueError, TypeError): return 0.0
+                price = _fx('price')
+                if price <= 0: continue
+                size = int(_fx('size'))
+                ts = _fx('ts') or time.time()
+                mt = parse_mt_secs((f.get('market_time') or '').strip())
+                d = _classify(price, _fx('bid'), _fx('ask'),
+                              (f.get('side') or '').strip().upper(),
+                              (f.get('tick') or '').strip().upper(),
+                              _prev_price.get(s, 0.0))
+                _prev_price[s] = price
+                on_tick(s, ts, mt, price, size, d)
+                _stats['entries'] += 1
+            _cursor[s] = entries[-1][0]
+            touched.add(s)
+    return touched
+
+def compute_bar_so_far(sym, now_ts):
+    """当根未收线 K 线快照。数据不足返回 None。"""
+    b = _cur.get(sym)
+    if b is None or b['vol'] <= 0:
+        return None
+    elapsed = max((b['mt_last'] or 0.0) - b['minute'] * 60.0, 1.0)
+    rng = b['h'] - b['l']
+    return {
+        'minute': b['minute'], 'mt_last': b['mt_last'], 'elapsed': elapsed,
+        'open': b['o'], 'high': b['h'], 'low': b['l'], 'last': b['c'],
+        'vol': b['vol'], 'cnt': b['cnt'],
+        'vwap': b['notional'] / b['vol'],
+        'bar_ret': (b['c'] - b['o']) / b['o'] if b['o'] > 0 else 0.0,
+        'body_ratio': (abs(b['c'] - b['o']) / rng) if rng > 0 else 0.0,
+        'lower_shadow': ((b['o'] - b['l']) / b['o']) if b['o'] > 0 else 0.0,
+        'big_lot_ratio': (b['big_vol'] / b['vol']) if b['vol'] > 0 else 0.0,
+    }
+
+def compute_baseline(sym):
+    """前 N 根已收线分钟的均量 + 当日最高价(不含当根)。不足返回 None。"""
+    mb = _minbars[sym]
+    if len(mb) < args.min_baseline_mins:
+        return None
+    recent = list(mb)[-args.baseline_mins:]
+    return {'base_min_vol': sum(x['vol'] for x in recent) / len(recent),
+            'base_min_cnt': sum(x['cnt'] for x in recent) / len(recent),
+            'n_base': len(recent),
+            'hod_prev': _hod.get(sym, 0.0)}
+
+def _minute_hhmm(minute: int) -> str:
+    minute = minute % (24 * 60)
+    return f"{minute // 60:02d}:{minute % 60:02d}"
+
+def _print_debug(sym):
+    """每轮打印该股 bar-so-far 快照(DoD 验证用)。"""
+    b = compute_bar_so_far(sym, time.time())
+    base = compute_baseline(sym)
+    if b is None:
+        logger.info("[debug] %s: 无当根数据", sym)
+        return
+    line = (f"[debug] {sym} 分钟{_minute_hhmm(b['minute'])} "
+            f"O={b['open']:.2f} H={b['high']:.2f} L={b['low']:.2f} C={b['last']:.2f} "
+            f"Vol={b['vol']} Cnt={b['cnt']} VWAP={b['vwap']:.2f} "
+            f"elapsed={b['elapsed']:.1f}s HOD={_hod.get(sym, 0.0):.2f}")
+    if base:
+        line += f" base_min_vol={base['base_min_vol']:.0f}"
+    logger.info(line)
+
+# ══════════════════════════════════════════════
 # 统计与心跳
 # ══════════════════════════════════════════════
 _stats = defaultdict(int)
@@ -193,6 +381,7 @@ def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
     symbols = load_symbols()
+    init_cursors(symbols)
     try:
         get_redis().ping()
     except Exception as e:
@@ -208,13 +397,19 @@ def main():
         for k, v in sorted(vars(args).items()):
             if 'password' not in k:
                 logger.info("  %-22s = %s", k, v)
+    # 启动回补: 先拉一轮历史逐笔建立分钟基线
+    poll_ticks(symbols)
+    logger.info("逐笔回补完成: 累计%d条", _stats['entries'])
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
-    logger.info("启动: 尾盘窗口 %s ~ %s (收盘 %s) | %.1fs一轮",
-                datetime.fromtimestamp(0, TZ).strftime('%H:%M:%S') and _secs_to_hhmm(TAIL_FROM),
-                _secs_to_hhmm(TAIL_TO), args.session_close, args.interval)
+    logger.info("启动: 尾盘窗口 %s ~ %s (收盘 %s) | 短窗%.0fs 基线%d分钟 | %.1fs一轮",
+                _secs_to_hhmm(TAIL_FROM), _secs_to_hhmm(TAIL_TO),
+                args.session_close, args.window_secs, args.baseline_mins, args.interval)
     while not _stop.is_set():
         t0 = time.monotonic()
         try:
+            poll_ticks(symbols)
+            if args.debug_symbol:
+                _print_debug(args.debug_symbol)
             logger.info("尾盘窗口内=%s (交易所时间 %s)",
                         in_tail_window(-1.0, time.time()),
                         datetime.now(TZ).strftime('%H:%M:%S'))
