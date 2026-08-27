@@ -386,10 +386,10 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
             book.update_l1(bid=_f('bid'), ask=_f('ask'), last=_f('last'))
             _maybe_append_l1(sym, l1_raw)           # S6: L1 变化采样
 
-        if bids_raw:
-            book.replace_l2_side('B', _parse_l2_hash(bids_raw))
-        if asks_raw:
-            book.replace_l2_side('A', _parse_l2_hash(asks_raw))
+        # 无条件替换: hgetall 对不存在的 key 返回 {}, 空 dict 让 replace_l2_side
+        # 构造空 new_book 整体替换 → 该侧正确清空 (夜盘单侧全撤不留幽灵档)
+        book.replace_l2_side('B', _parse_l2_hash(bids_raw or {}))
+        book.replace_l2_side('A', _parse_l2_hash(asks_raw or {}))
 
 def _sync_from_redis_loop(symbols: list):
     """后台线程：定时把 Redis 里 hub 写入的最新快照同步进本地 OrderBook。"""
