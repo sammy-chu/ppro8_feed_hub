@@ -54,3 +54,22 @@ def test_sync_one_batch_clears_side(monkeypatch):
                             {},
                             {'10.020000|MM1': '300,1,,'}]), ['T'])
     assert rsw._get_book('T').snapshot()[0] == []
+
+
+def test_l1_uses_hub_ts():
+    rsw._l1_last.clear()
+    rsw._buf.clear()
+    rsw._maybe_append_l1('T', {'bid': '10.0', 'ask': '10.02', 'bid_size': '5',
+                               'ask_size': '3', 'ts': '1787702331.211',
+                               'market_time': '09:30:01.123'})
+    row = rsw._buf['T'][0]
+    assert row[0] == 'l' and row[1] == 1787702331211
+    assert row[6] == '09:30:01.123'
+
+
+def test_l1_ts_fallback_counted():
+    rsw._l1_last.clear()
+    rsw._buf.clear()
+    before = rsw._l1_ts_fallback[0]
+    rsw._maybe_append_l1('T2', {'bid': '10.0', 'ask': '10.02'})
+    assert rsw._l1_ts_fallback[0] == before + 1

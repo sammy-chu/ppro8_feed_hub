@@ -420,6 +420,7 @@ def _sync_from_redis_loop(symbols: list):
 
 _book_sig: Dict[str, tuple] = {}     # symbol -> 上一张快照签名
 _l1_last: Dict[str, tuple] = {}
+_l1_ts_fallback = [0]                # hub ts 缺失、回落本地时钟的次数
 _book_ts: Dict[str, int] = {}        # symbol -> 该只最近一次从 Redis 读到快照的时刻(ms)
 
 def _book_sample_loop(symbols):
@@ -449,6 +450,8 @@ def _book_sample_loop(symbols):
             logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
                         stat_sampled, stat_kept,
                         100.0 * (1 - stat_kept / stat_sampled) if stat_sampled else 0)
+            if _l1_ts_fallback[0]:
+                logger.warning("[l1] ts 回落本地时钟 %d 次", _l1_ts_fallback[0])
         _stop.wait(max(0.0, args.book_interval - (time.monotonic() - t0)))
 
 def _maybe_append_l1(sym: str, l1_raw: dict):
@@ -467,7 +470,18 @@ def _maybe_append_l1(sym: str, l1_raw: dict):
     if _l1_last.get(sym) == cur:
         return                        # 未变不落
     _l1_last[sym] = cur
-    _buf_append(sym, 'l', [int(time.time() * 1000), bid, ask, bsz, asz])
+    ts_raw = l1_raw.get('ts')
+    ts = None
+    if ts_raw:
+        try:
+            ts = _to_ms(ts_raw)          # hub 写的 epoch 秒，统一参考系
+        except (ValueError, TypeError):
+            ts = None
+    if ts is None:
+        ts = int(time.time() * 1000)     # 兜底：不静默降级，计数以便发现
+        _l1_ts_fallback[0] += 1
+    _buf_append(sym, 'l', [ts, bid, ask, bsz, asz,
+                           (l1_raw.get('market_time') or '').strip()])
 
 # ============================================================
 # TOS Stream 消费
