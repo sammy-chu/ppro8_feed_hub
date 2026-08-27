@@ -44,6 +44,7 @@ import sys
 import time
 import math
 import signal
+import socket
 import logging
 import argparse
 import threading
@@ -235,6 +236,11 @@ def get_client() -> 'PPro8Client':
 _TOS_BUF_SIZE   = 50
 _TOS_FLUSH_SECS = 0.5
 
+# 进程级来源标识: 用于诊断同一 stream 是否被多个写入者写入。
+# 同一笔成交出现两个不同 src → 两个 hub 进程（部署问题）
+# 同一笔成交出现两次相同 src → 同进程内回调重复注册或 buf 重复 flush（代码问题）
+_SRC = f"{socket.gethostname()}:{os.getpid()}"
+
 _tos_buf: list = []          # [(sym, ts, price, size), ...]
 _tos_buf_lock = threading.Lock()
 _tos_last_flush = [time.monotonic()]
@@ -255,7 +261,7 @@ def _flush_tos_buf(buf: list):
                 'price': price, 'size': size, 'ts': ts,
                 'market_time': market_time, 'condition': condition,
                 'tick': tick, 'mmid': mmid, 'side': side,
-                'bid': bid, 'ask': ask
+                'bid': bid, 'ask': ask, 'src': _SRC
             }, maxlen=args.tos_stream_max, approximate=True)
         pipe.execute()
     except Exception as e:
@@ -699,6 +705,7 @@ def main():
         logger.error("无法连接 PPro8 (%s)，请确认 PPro8 已启动", BASE_URL)
         sys.exit(1)
     logger.info("PPro8 连接成功")
+    logger.info("[启动] TOS 来源标识 src=%s", _SRC)
 
     threads = [
         threading.Thread(target=subscribe_tos, args=(symbols,), daemon=True, name='SubTOS'),
