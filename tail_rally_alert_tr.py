@@ -24,7 +24,7 @@
 """
 import os, sys, time, signal, logging, argparse, threading
 from collections import defaultdict, deque
-from datetime import datetime, date
+from datetime import datetime, date, timedelta, timezone
 
 try:
     from zoneinfo import ZoneInfo
@@ -85,6 +85,11 @@ p.add_argument('--sweep-ret', type=float, default=0.015, help='THIN_SWEEP: 短�
 p.add_argument('--spread-blowout', type=float, default=0.02, help='THIN_SWEEP: 价差爆开阈值')
 p.add_argument('--thin-ask-size', type=float, default=100.0, help='THIN_SWEEP: 卖一挂量抽空阈值')
 p.add_argument('--big-lot-ratio', type=float, default=0.30, help='THICK_STEP: 大单量占当根比例')
+# ── 落库 / 输出 ──
+p.add_argument('--truncate-on-start', action='store_true')
+p.add_argument('--emit-redis', action='store_true', help='同时写 ppro8:tralert 存活态')
+p.add_argument('--redis-ttl', type=int, default=120, help='存活态 TTL 秒')
+p.add_argument('--dry-run', action='store_true', help='不建表不写库, 只打日志')
 args = p.parse_args()
 
 PFX = args.key_prefix
@@ -135,6 +140,62 @@ def get_db_conn():
         except Exception as e:
             logger.error("DB 连接失败: %s", e)
             return None
+
+CREATE_SQL = """
+CREATE SCHEMA IF NOT EXISTS market_data;
+CREATE TABLE IF NOT EXISTS market_data.tail_rally_alert_tr (
+    symbol TEXT NOT NULL,
+    trade_date DATE NOT NULL,
+    bar_time TIMESTAMPTZ NOT NULL,          -- 当根分钟起点(交易所时间对应的 UTC 时刻)
+    alert_time TIMESTAMPTZ NOT NULL,        -- 首次命中时刻
+    subtype TEXT NOT NULL,                  -- THIN_SWEEP / THICK_STEP / GENERIC
+    secs_to_close NUMERIC,                  -- 距收线剩余秒数(提前量, 核心KPI)
+    bar_open NUMERIC, bar_high NUMERIC, bar_low NUMERIC, bar_last NUMERIC,
+    bar_ret_pct NUMERIC, body_ratio NUMERIC, lower_shadow_pct NUMERIC,
+    bar_vol BIGINT, bar_cnt INT, bar_vwap NUMERIC, elapsed_secs NUMERIC,
+    base_min_vol NUMERIC, n_base INT, vol_mult NUMERIC, vol_rate_mult NUMERIC,
+    win_ret_pct NUMERIC, win_vol BIGINT, win_cnt INT, delta_ratio NUMERIC,
+    big_lot_ratio NUMERIC,
+    spread_pct NUMERIC, bid_size NUMERIC, ask_size NUMERIC,
+    l2_ask_wall NUMERIC,
+    hod_prev NUMERIC, breakout BOOLEAN,
+    score NUMERIC,
+    detected_at TIMESTAMPTZ DEFAULT NOW(),
+    PRIMARY KEY (symbol, bar_time)
+);
+CREATE INDEX IF NOT EXISTS idx_tail_rally_date
+    ON market_data.tail_rally_alert_tr (trade_date, score DESC);
+"""
+
+INSERT_SQL = """
+INSERT INTO market_data.tail_rally_alert_tr (
+    symbol, trade_date, bar_time, alert_time, subtype, secs_to_close,
+    bar_open, bar_high, bar_low, bar_last, bar_ret_pct, body_ratio,
+    lower_shadow_pct, bar_vol, bar_cnt, bar_vwap, elapsed_secs,
+    base_min_vol, n_base, vol_mult, vol_rate_mult,
+    win_ret_pct, win_vol, win_cnt, delta_ratio, big_lot_ratio,
+    spread_pct, bid_size, ask_size, l2_ask_wall,
+    hod_prev, breakout, score
+) VALUES %s
+ON CONFLICT (symbol, bar_time) DO UPDATE SET
+    subtype = EXCLUDED.subtype, score = EXCLUDED.score,
+    bar_high = EXCLUDED.bar_high, bar_last = EXCLUDED.bar_last,
+    bar_ret_pct = EXCLUDED.bar_ret_pct, bar_vol = EXCLUDED.bar_vol,
+    bar_cnt = EXCLUDED.bar_cnt, vol_mult = EXCLUDED.vol_mult
+WHERE EXCLUDED.score > market_data.tail_rally_alert_tr.score
+"""
+
+def ensure_table_exists(conn):
+    with conn.cursor() as c:
+        c.execute(CREATE_SQL)
+    conn.commit()
+    logger.info("目标表就绪: market_data.tail_rally_alert_tr")
+
+def clear_table(conn):
+    with conn.cursor() as c:
+        c.execute("TRUNCATE TABLE market_data.tail_rally_alert_tr")
+    conn.commit()
+    logger.info("表已清空 (truncate-on-start)")
 
 # ══════════════════════════════════════════════
 # Redis
@@ -437,6 +498,85 @@ def passes_cooldown(sym, now_ts):
     _last_alert[sym] = now_ts
     return True
 
+# ══════════════════════════════════════════════
+# 落库 + 日志 + Redis 存活态
+# ══════════════════════════════════════════════
+def _bar_time_utc(h):
+    """当根分钟起点(交易所日内秒数) -> tz-aware datetime。
+    bar['minute'] 基于 market_secs(交易所时间), 用 now_ts 的 Istanbul 日期拼当天 00:00。"""
+    d = datetime.fromtimestamp(h['now_ts'], TZ)
+    base = datetime(d.year, d.month, d.day, tzinfo=TZ)
+    return base + timedelta(seconds=h['bar']['minute'] * 60.0)
+
+def _insert(hits):
+    if not hits or args.dry_run:
+        for h in hits:
+            _log_hit(h)
+        return
+    values = []
+    for h in hits:
+        b, u, base = h['bar'], h['burst'], h['base']
+        l1 = h.get('l1') or {}
+        l2 = h.get('l2') or {}
+        td = datetime.fromtimestamp(h['now_ts'], TZ).date()
+        values.append((
+            h['symbol'], td, _bar_time_utc(h),
+            datetime.fromtimestamp(h['now_ts'], timezone.utc), h['subtype'],
+            round(h['secs_to_close'], 1),
+            round(b['open'], 6), round(b['high'], 6), round(b['low'], 6), round(b['last'], 6),
+            round(b['bar_ret'] * 100, 4), round(b['body_ratio'], 4), round(b['lower_shadow'] * 100, 4),
+            int(b['vol']), int(b['cnt']), round(b['vwap'], 6), round(b['elapsed'], 2),
+            round(base['base_min_vol'], 2), int(base['n_base']),
+            round(b['vol_mult'], 3), round(b['vol_rate_mult'], 3),
+            round(u['win_ret'] * 100, 4), int(u['win_vol']), int(u['win_cnt']),
+            round(u['delta_ratio'], 4), round(b['big_lot_ratio'], 4),
+            round(l1.get('spread_pct', 0.0), 6),
+            round(l1.get('bid_size', 0.0), 2), round(l1.get('ask_size', 0.0), 2),
+            round(l2.get('l2_ask_wall', 0.0), 2),
+            round(base['hod_prev'], 6), h['breakout'], round(h['score'], 2),
+        ))
+    conn = get_db_conn()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, INSERT_SQL, values, page_size=100)
+        conn.commit()
+        for h in hits:
+            _stats['alerts'] += 1
+            _log_hit(h)
+            if args.emit_redis:
+                _emit_redis(h)
+    except Exception as e:
+        logger.error("写入告警失败: %s", e)
+        conn.rollback()
+
+def _log_hit(h):
+    b, u = h['bar'], h['burst']
+    logger.warning("HIT %s | %s | 当根%+.2f%% 量速%.1fx 量比%.1fx ΔR%+.2f 笔%d "
+                   "实体%.0f%% 大单%.0f%% | score=%.0f | %.3f->%.3f | 收线前%.1fs",
+                   h['symbol'], h['subtype'], b['bar_ret'] * 100, b['vol_rate_mult'],
+                   b['vol_mult'], u['delta_ratio'], b['cnt'], b['body_ratio'] * 100,
+                   b['big_lot_ratio'] * 100, h['score'], b['open'], b['last'],
+                   h['secs_to_close'])
+
+def _emit_redis(h):
+    """存活态双写, 字段约定沿用 tr_alert_engine._write_redis_state。"""
+    try:
+        r = get_redis()
+        key = f"{PFX}:tralert:tail_rally:{h['symbol']}"
+        payload = {'alert_type': 'tail_rally', 'symbol': h['symbol'],
+                   'subtype': h['subtype'], 'score': round(h['score'], 2),
+                   'last_price': round(h['bar']['last'], 6),
+                   'secs_to_close': round(h['secs_to_close'], 1),
+                   'ts': round(h['now_ts'], 3)}
+        pipe = r.pipeline(transaction=False)
+        pipe.hset(key, mapping={k: ('' if v is None else str(v)) for k, v in payload.items()})
+        pipe.expire(key, args.redis_ttl)
+        pipe.execute()
+    except Exception as e:
+        logger.error("写 Redis 存活态失败 %s: %s", h['symbol'], e)
+
 def _minute_hhmm(minute: int) -> str:
     minute = minute % (24 * 60)
     return f"{minute // 60:02d}:{minute % 60:02d}"
@@ -486,9 +626,27 @@ def load_symbols():
     logger.error("无法识别白名单文件编码: %s", args.file)
     sys.exit(1)
 
+def scan_once(symbols):
+    touched = poll_ticks(symbols)
+    now = time.time()
+    hits = []
+    for sym in touched:                 # 只评估本轮有新成交的股票
+        h = evaluate(sym, now)
+        if h and passes_cooldown(sym, now):
+            hits.append(h)
+    _insert(hits)
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
+    if not args.dry_run:
+        try:
+            ensure_table_exists(conn)
+        except Exception as e:
+            logger.error("建表失败: %s", e)
+            sys.exit(1)
+        if args.truncate_on_start:
+            clear_table(conn)
     symbols = load_symbols()
     init_cursors(symbols)
     try:
@@ -510,13 +668,14 @@ def main():
     poll_ticks(symbols)
     logger.info("逐笔回补完成: 累计%d条", _stats['entries'])
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
-    logger.info("启动: 尾盘窗口 %s ~ %s (收盘 %s) | 短窗%.0fs 基线%d分钟 | %.1fs一轮",
+    logger.info("启动: 尾盘窗口 %s ~ %s (收盘 %s) | 短窗%.0fs 基线%d分钟 | %.1fs一轮%s",
                 _secs_to_hhmm(TAIL_FROM), _secs_to_hhmm(TAIL_TO),
-                args.session_close, args.window_secs, args.baseline_mins, args.interval)
+                args.session_close, args.window_secs, args.baseline_mins, args.interval,
+                " [DRY-RUN]" if args.dry_run else "")
     while not _stop.is_set():
         t0 = time.monotonic()
         try:
-            poll_ticks(symbols)
+            scan_once(symbols)
             if args.debug_symbol:
                 _print_debug(args.debug_symbol)
             logger.info("尾盘窗口内=%s (交易所时间 %s)",

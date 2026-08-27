@@ -183,3 +183,85 @@ def test_cooldown():
     assert tra.evaluate('T', ts) is not None
     assert tra.passes_cooldown('T', ts) is True     # 第一次通过
     assert tra.passes_cooldown('T', ts) is False    # 同刻第二次被拦
+
+
+# ── Step 6: 落库 + Redis 存活态 ──
+
+class _FakeCur:
+    def __init__(self):
+        self.values = None
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+
+
+class _FakeConn:
+    def __init__(self):
+        self.cur = _FakeCur()
+    def cursor(self): return self.cur
+    def commit(self): pass
+    def rollback(self): pass
+
+
+def _golden_hit(ts=None):
+    _reset()
+    _feed_baseline('T', vol_per_min=5500)
+    _feed('T', GOLDEN_THIN)
+    return tra.evaluate('T', ts or (BASE_TS + S(17, 56, 27)))
+
+
+def test_insert_values_shape(monkeypatch):
+    """execute_values 收到的元组列数必须与 INSERT 列数(33)一致。"""
+    h = _golden_hit()
+    assert h, "黄金样本应先命中"
+    conn = _FakeConn()
+    monkeypatch.setattr(tra, 'get_db_conn', lambda: conn)
+    calls = []
+    monkeypatch.setattr(tra.psycopg2.extras, 'execute_values',
+                        lambda cur, sql, values, page_size=100: calls.append(values))
+    tra._insert([h])
+    assert len(calls) == 1 and len(calls[0]) == 1
+    assert len(calls[0][0]) == 33, f"列数 {len(calls[0][0])} != 33"
+    # spot-check: bar_time 是 tz-aware datetime, subtype/score 类型正确
+    row = calls[0][0]
+    assert row[4] == 'THIN_SWEEP'
+    assert row[31] in (True, False)         # breakout 布尔
+    assert row[32] > 0                      # score
+
+
+def test_emit_redis_fields(monkeypatch):
+    """HSET 字段全为 str(含 None -> ''), 且调用了 EXPIRE。"""
+    h = _golden_hit()
+    assert h
+    class _Pipe:
+        def __init__(self):
+            self.mapping = None; self.ttl = None
+        def hset(self, key, mapping): self.mapping = mapping
+        def expire(self, key, ttl): self.ttl = ttl
+        def execute(self): pass
+    class _R:
+        def __init__(self):
+            self.pipe = _Pipe()
+        def pipeline(self, transaction=False): return self.pipe
+    fake = _R()
+    monkeypatch.setattr(tra, 'get_redis', lambda: fake)
+    tra._emit_redis(h)
+    assert fake.pipe.mapping, "应有 HSET mapping"
+    assert all(isinstance(v, str) for v in fake.pipe.mapping.values()), "字段必须全 str"
+    assert fake.pipe.ttl == tra.args.redis_ttl
+    assert fake.pipe.mapping['subtype'] == 'THIN_SWEEP'
+
+
+def test_same_bar_only_one_row(monkeypatch):
+    """同一 bar_time 两次命中 -> 落库的 bar_time 相同(靠 DDL 主键保证唯一)。"""
+    h1 = _golden_hit(BASE_TS + S(17, 56, 27))
+    h2 = _golden_hit(BASE_TS + S(17, 56, 28))
+    assert h1 and h2
+    conn = _FakeConn()
+    monkeypatch.setattr(tra, 'get_db_conn', lambda: conn)
+    calls = []
+    monkeypatch.setattr(tra.psycopg2.extras, 'execute_values',
+                        lambda cur, sql, values, page_size=100: calls.append(values[0]))
+    tra._insert([h1])
+    tra._insert([h2])
+    assert len(calls) == 2
+    assert calls[0][2] == calls[1][2], "同一根两次命中的 bar_time 必须一致"
