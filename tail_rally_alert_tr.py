@@ -56,6 +56,23 @@ p.add_argument('--replay-today', action='store_true', help='从流头回放当�
 p.add_argument('--debug-symbol', type=str, default=None, help='每轮打印该股 bar-so-far 快照')
 p.add_argument('--batch-size', type=int, default=500)
 p.add_argument('--xrange-count', type=int, default=5000)
+# ── 检测硬门槛 ──
+p.add_argument('--bar-ret-th', type=float, default=0.010, help='当根实体涨幅阈值(默认1.0%%)')
+p.add_argument('--vwap-margin', type=float, default=0.0, help='现价须 >= 当根VWAP*(1+该值)')
+p.add_argument('--max-lower-shadow', type=float, default=0.006, help='下影相对开盘的上限(默认0.6%%)')
+p.add_argument('--vol-rate-mult', type=float, default=2.0, help='量速率倍数阈值(默认2)')
+p.add_argument('--vol-mult-min', type=float, default=0.8, help='当根累计量倍数下限(防早触发)')
+p.add_argument('--min-bar-trades', type=int, default=10, help='当根最少成交笔数')
+p.add_argument('--delta-ratio', type=float, default=0.35, help='短窗主动买占比阈值')
+p.add_argument('--require-breakout', dest='require_breakout', action='store_true', default=True)
+p.add_argument('--no-require-breakout', dest='require_breakout', action='store_false')
+p.add_argument('--breakout-eps', type=float, default=0.0, help='突破容差(相对HOD)')
+p.add_argument('--cooldown-secs', type=float, default=20.0)
+# ── 子类型 ──
+p.add_argument('--sweep-ret', type=float, default=0.015, help='THIN_SWEEP: 短窗涨幅阈值')
+p.add_argument('--spread-blowout', type=float, default=0.02, help='THIN_SWEEP: 价差爆开阈值')
+p.add_argument('--thin-ask-size', type=float, default=100.0, help='THIN_SWEEP: 卖一挂量抽空阈值')
+p.add_argument('--big-lot-ratio', type=float, default=0.30, help='THICK_STEP: 大单量占当根比例')
 args = p.parse_args()
 
 PFX = args.key_prefix
@@ -327,6 +344,86 @@ def compute_baseline(sym):
             'base_min_cnt': sum(x['cnt'] for x in recent) / len(recent),
             'n_base': len(recent),
             'hod_prev': _hod.get(sym, 0.0)}
+
+def compute_burst(sym, now_ts):
+    """短窗指标: ret / delta_ratio / 笔数。单遍扫 _ticks。"""
+    dq = _ticks[sym]
+    if not dq:
+        return None
+    w_start = dq[-1][0] - args.window_secs
+    ref = None; buy = sell = cnt = 0; vol = 0
+    for ts, mt, price, size, d in dq:
+        if ts < w_start:
+            ref = price
+        else:
+            cnt += 1; vol += size
+            if d > 0: buy += size
+            elif d < 0: sell += size
+    last = dq[-1][2]
+    if ref is None or ref <= 0:
+        ref = dq[0][2]
+    denom = buy + sell
+    return {'win_ret': (last - ref) / ref if ref > 0 else 0.0,
+            'win_vol': vol, 'win_cnt': cnt,
+            'delta_ratio': ((buy - sell) / denom) if denom > 0 else 0.0}
+
+def classify_subtype(bar, burst, l1):
+    """THIN_SWEEP(薄盘真空扫单) / THICK_STEP(厚盘阶梯推升) / GENERIC。
+    L2/L1 只参与形态区分, 不进硬门槛(缺失/延迟不应导致漏报)。"""
+    thin = (burst['win_ret'] >= args.sweep_ret
+            or (l1 and l1.get('spread_pct', 0.0) >= args.spread_blowout)
+            or (l1 and 0 < l1.get('ask_size', 1e18) <= args.thin_ask_size))
+    thick = bar['big_lot_ratio'] >= args.big_lot_ratio
+    if thin and not thick: return 'THIN_SWEEP'
+    if thick and not thin: return 'THICK_STEP'
+    if thin and thick:                       # 都命中: 按单位量价格冲击裁决
+        return 'THIN_SWEEP' if burst['win_ret'] >= args.sweep_ret else 'THICK_STEP'
+    return 'GENERIC'
+
+def score(bar, burst, base, breakout):
+    """0~100, 权重 35/25/20/10/10, 阈值2倍=满分线性归一(沿用模板惯例)。"""
+    c = lambda x: 0.0 if x < 0 else (1.0 if x > 1 else x)
+    return 100.0 * (
+        0.35 * c(bar['bar_ret'] / (args.bar_ret_th * 2)) +
+        0.25 * c(bar['vol_rate_mult'] / (args.vol_rate_mult * 2)) +
+        0.20 * c(abs(burst['delta_ratio'])) +
+        0.10 * c(bar['body_ratio']) +
+        0.10 * (1.0 if breakout else 0.0))
+
+def evaluate(sym, now_ts, l1=None, l2=None):
+    """硬门槛链。命中返回 dict, 否则 None。纯函数, 无 I/O。"""
+    bar = compute_bar_so_far(sym, now_ts)
+    if bar is None: return None
+    if not in_tail_window(bar['mt_last'], now_ts): return None
+    base = compute_baseline(sym)
+    if base is None or base['base_min_vol'] <= 0: return None
+    burst = compute_burst(sym, now_ts)
+    if burst is None: return None
+
+    bar['vol_mult'] = bar['vol'] / base['base_min_vol']
+    bar['vol_rate_mult'] = (bar['vol'] / bar['elapsed'] * 60.0) / base['base_min_vol']
+    breakout = bar['last'] >= base['hod_prev'] * (1.0 - args.breakout_eps)
+
+    if bar['bar_ret']       < args.bar_ret_th:            return None
+    if bar['last']          < bar['vwap'] * (1 + args.vwap_margin): return None
+    if bar['lower_shadow']  > args.max_lower_shadow:      return None
+    if bar['vol_rate_mult'] < args.vol_rate_mult:         return None
+    if bar['vol_mult']      < args.vol_mult_min:          return None
+    if bar['cnt']           < args.min_bar_trades:        return None
+    if burst['delta_ratio'] < args.delta_ratio:           return None
+    if args.require_breakout and not breakout:            return None
+
+    return {'symbol': sym, 'now_ts': now_ts, 'bar': bar, 'burst': burst,
+            'base': base, 'breakout': breakout, 'l1': l1 or {}, 'l2': l2 or {},
+            'subtype': classify_subtype(bar, burst, l1),
+            'score': score(bar, burst, base, breakout),
+            'secs_to_close': (bar['minute'] + 1) * 60.0 - bar['mt_last']}
+
+def passes_cooldown(sym, now_ts):
+    if now_ts - _last_alert.get(sym, 0.0) < args.cooldown_secs:
+        return False
+    _last_alert[sym] = now_ts
+    return True
 
 def _minute_hhmm(minute: int) -> str:
     minute = minute % (24 * 60)
