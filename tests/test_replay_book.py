@@ -106,3 +106,32 @@ def test_sync_one_batch_book_ts_uses_recv():
                             {'10.000000|MM1': '500,1,,,1787702331.211'},
                             {'10.020000|MM1': '300,1,,,1787702331.611'}]), ['T'])
     assert rsw._book_ts['T'] == 1787702331611      # 两侧较新的 recv
+
+
+def test_l2_hard_filter_counted():
+    """S9: 穿越 L1 的 L2 档被硬过滤时只计数不改变行为。"""
+    rsw._l2_filtered[:] = [0, 0]
+    b = rsw.OrderBook('T')
+    b.update_l1(bid=10.00, ask=10.02)
+    # 买侧最优档 10.05 高于 l1_bid=10.00 → 穿越，应计数；卖侧 10.01 低于 l1_ask=10.02 → 也应计数
+    bids_lv, _ = rsw._parse_l2_hash({'10.050000|MM1': '500,1,,'})
+    asks_lv, _ = rsw._parse_l2_hash({'10.010000|MM1': '300,1,,'})
+    b.replace_l2_side('B', bids_lv)
+    b.replace_l2_side('A', asks_lv)
+    bids, asks = b.snapshot()
+    assert bids == [] and asks == []               # 行为不变：两侧仍被丢弃
+    assert rsw._l2_filtered == [1, 1]              # 计数 +1/+1
+
+
+def test_l2_hard_filter_keeps_valid_levels():
+    """S9: 在价差内的正常档位不该被计数。"""
+    rsw._l2_filtered[:] = [0, 0]
+    b = rsw.OrderBook('T')
+    b.update_l1(bid=10.00, ask=10.02)
+    bids_lv, _ = rsw._parse_l2_hash({'10.000000|MM1': '500,1,,'})
+    asks_lv, _ = rsw._parse_l2_hash({'10.020000|MM1': '300,1,,'})
+    b.replace_l2_side('B', bids_lv)
+    b.replace_l2_side('A', asks_lv)
+    bids, asks = b.snapshot()
+    assert bids and asks                           # 正常档位保留
+    assert rsw._l2_filtered == [0, 0]              # 无过滤

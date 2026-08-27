@@ -317,7 +317,9 @@ class OrderBook:
 
             for k in self.bids._keys:
                 p = -k
-                if p > l1b > 0: continue
+                if p > l1b > 0:
+                    _l2_filtered[0] += 1        # S9: 只统计不丢弃(暂)
+                    continue
                 if p >= hi: continue
                 if p <= lo: break
                 md = self.bids.get(k)
@@ -330,7 +332,9 @@ class OrderBook:
                 p = k
                 if p <= lo: continue
                 if p >= hi: break
-                if l1a > 0 and p < l1a: continue
+                if l1a > 0 and p < l1a:
+                    _l2_filtered[1] += 1        # S9: 只统计不丢弃(暂)
+                    continue
                 md = self.asks.get(k)
                 if not md: continue
                 mm = {m: pl.volume for m, pl in md.items()}
@@ -429,6 +433,7 @@ _book_sig: Dict[str, tuple] = {}     # symbol -> 上一张快照签名
 _l1_last: Dict[str, tuple] = {}
 _l1_ts_fallback = [0]                # hub ts 缺失、回落本地时钟的次数
 _book_ts: Dict[str, int] = {}        # symbol -> 该只最近一次从 Redis 读到快照的时刻(ms)
+_l2_filtered = [0, 0]                # S9: [bid侧被L1硬过滤档数, ask侧被L1硬过滤档数]
 
 def _book_sample_loop(symbols):
     """S5: 每 --book-interval 秒对每股 snapshot()，整张去重后写入 spool。"""
@@ -457,6 +462,8 @@ def _book_sample_loop(symbols):
             logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
                         stat_sampled, stat_kept,
                         100.0 * (1 - stat_kept / stat_sampled) if stat_sampled else 0)
+            logger.info("[book] L1 硬过滤 %d bid 档 / %d ask 档",
+                        _l2_filtered[0], _l2_filtered[1])
             if _l1_ts_fallback[0]:
                 logger.warning("[l1] ts 回落本地时钟 %d 次", _l1_ts_fallback[0])
         _stop.wait(max(0.0, args.book_interval - (time.monotonic() - t0)))
