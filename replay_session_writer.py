@@ -483,6 +483,40 @@ def _norm_tos_side(v) -> str:
         return ''
     return _TOS_SIDE.get(str(v).strip().upper(), str(v).strip().upper())
 
+def _derive_side(price: float, bid: float, ask: float) -> str:
+    """PPro8 的 TOS 消息没有 Side 字段，用成交价与成交瞬间的 L1 报价推导。
+    price>=ask → 主动买(B)；price<=bid → 主动卖(S)；落在价差内 → 未知('')。"""
+    if ask > 0 and price >= ask:
+        return 'B'
+    if bid > 0 and price <= bid:
+        return 'S'
+    return ''
+
+def _tos_row(f: dict):
+    """构造一行 tos spool 记录，脏值返回 None。
+    前四位 [ts, price, size, side] 顺序固定，新字段只能追加在尾部。"""
+    try:
+        ts    = _to_ms(f['ts'])
+        price = float(f['price'])
+        size  = int(float(f['size']))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+    def _fl(k):
+        try:
+            v = float(f.get(k) or 0)
+            return v if v > 0 else None
+        except (ValueError, TypeError):
+            return None
+
+    bid, ask = _fl('bid'), _fl('ask')
+    side = _norm_tos_side(f.get('side')) or _derive_side(price, bid or 0.0, ask or 0.0)
+    return [ts, price, size, side, bid, ask,
+            (f.get('mmid')        or '').strip(),
+            (f.get('condition')   or '').strip(),
+            (f.get('market_time') or '').strip(),
+            (f.get('src')         or '').strip()]   # src 在 Step 6 才由 hub 写入
+
 _tos_cursor: Dict[str, str] = {}     # symbol -> last stream id
 
 def _tos_read_loop(symbols):
@@ -503,10 +537,8 @@ def _tos_read_loop(symbols):
                 sym = keys[key]
                 for entry_id, f in entries:
                     _tos_cursor[key] = entry_id
-                    try:
-                        row = [_to_ms(f['ts']), float(f['price']),
-                               int(float(f['size'])), _norm_tos_side(f.get('side'))]
-                    except (KeyError, ValueError, TypeError):
+                    row = _tos_row(f)
+                    if row is None:
                         continue                       # 脏值跳过，不中断
                     _buf_append(sym, 't', row)         # S4 实现
                     total += 1
