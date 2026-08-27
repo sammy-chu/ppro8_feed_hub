@@ -10,6 +10,27 @@
 时间基准: 分钟分桶与尾盘窗口一律用 TOS 的 market_time('HH:MM:SS.fff', 交易所
         本地时间), 零时区换算。缺失时回退本地墙钟经 --tz 换算, 并计数。
 
+核心模型 (Step 3, 硬门槛链 + 评分 + 子类型):
+  当根(未收线)K线聚合指标:
+    bar_ret        (c-o)/o 当根实体涨幅          >= --bar-ret-th
+    last vs vwap   现价不得低于当根 VWAP         >= VWAP*(1+--vwap-margin)
+    lower_shadow   (o-l)/o 下影上限               <= --max-lower-shadow
+    vol_rate_mult  当根量折算分钟 / 前N分钟均量    >= --vol-rate-mult
+    vol_mult       当根累计量 / 前N分钟均量        >= --vol-mult-min (防早触发)
+    cnt            当根成交笔数                    >= --min-bar-trades
+    delta_ratio    短窗(10s)主动买占比             >= --delta-ratio
+    breakout       现价 >= 前收线分钟最高价        (--require-breakout, 可关)
+  全部满足才告警; 冷却 --cooldown-secs; 落库 (symbol, bar_time) 主键,
+  同一根只保留 score 最高的一条。
+  子类型 (仅形态区分, 不进硬门槛): THIN_SWEEP(薄盘真空扫单, 短窗涨幅>=--sweep-ret
+  或价差爆开/卖一抽空) / THICK_STEP(厚盘阶梯推升, 大单量占当根>=--big-lot-ratio)
+  / GENERIC。L1/L2 缺失或延迟不导致漏报, 只影响 subtype 与落库字段。
+
+与 price_spike_alert_tr.py 的分工:
+  price_spike 全时段通用短时脉冲(5s窗急涨急跌, 收线后级延迟);
+  本程序限定尾盘时段, 以"当根未收线阳线"为主体, 目标是在分钟收线前告警
+  (提前量 >=20s)。两者互补, 各自独立, 互不修改。
+
 阈值标定结论 (Step 5, 2026-08-27, 样本 ODINE 08-25 / PASEU 08-26 / PASEU 08-25):
   - 定稿保持默认: --bar-ret-th 0.010 / --vol-rate-mult 2.0 / --delta-ratio 0.35
     / --min-bar-trades 10 / --window-secs 10。三例全中, 三日总误报 4

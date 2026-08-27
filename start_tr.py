@@ -87,6 +87,11 @@ PROCESSES = [
         [sys.executable, "vol_down_alert_tr.py", "--file", "TR.txt"],
         "缩量下跌预警"
     ),
+    (
+        "tail_rally_alert",
+        [sys.executable, "tail_rally_alert_tr.py", "--file", "TR.txt", "--interval", "1"],
+        "尾盘拉升实时检测 (收线前触发)"
+    ),
 ]
 
 # ──────────────────────────────────────────────────
