@@ -521,13 +521,41 @@ def _tos_row(f: dict):
 
 _tos_cursor: Dict[str, str] = {}     # symbol -> last stream id
 
+# --- TOS 游标持久化: 重启从断点续读, 不回读 stream 残留历史 ---
+_CURSOR_FILE = '.tos_cursor.json'
+
+def _cursor_path(td: date) -> str:
+    d = os.path.join(args.spool_dir, td.isoformat())
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, _CURSOR_FILE)
+
+def _load_cursor(td: date) -> dict:
+    try:
+        with open(_cursor_path(td), 'r', encoding='utf-8') as f:
+            c = json.load(f)
+            return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}                       # 首次运行或文件损坏：从 '0' 起
+
+def _save_cursor(td: date, cur: dict):
+    p = _cursor_path(td)
+    tmp = p + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cur, f)
+        os.replace(tmp, p)              # 原子替换，避免崩溃留半个文件
+    except OSError as e:
+        logger.error("[TOS] 游标保存失败: %s", e)
+
 def _tos_read_loop(symbols):
     r = get_redis()
     keys = {f"{PFX}:tos:{s}": s for s in symbols}
-    # 从 stream 开头('0')读，对齐 tos_trades_writer。游标推进到具体 ID 后，
-    # 失败重试不会漏读；启动时会回读 stream 里残留的历史条目（受 hub MAXLEN 限制，量小）。
+    td = _current_trade_date()
+    saved = _load_cursor(td)
     for k in keys:
-        _tos_cursor[k] = '0'
+        _tos_cursor[k] = saved.get(k, '0')
+    n_resumed = sum(1 for k in keys if _tos_cursor[k] != '0')
+    logger.info("[TOS] 游标载入：%d/%d 只从断点续读", n_resumed, len(keys))
     loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -550,9 +578,11 @@ def _tos_read_loop(symbols):
             loop_n += 1
             if loop_n % 100 == 0:
                 logger.info("[TOS] 循环 #%d, 本轮 %d 条", loop_n, total)
+                _save_cursor(td, dict(_tos_cursor))      # S5: 定期持久化游标
         except Exception as e:
             logger.error("[TOS] 读取失败: %s", e)
         _stop.wait(max(0.0, args.tos_interval - (time.monotonic() - t0)))
+    _save_cursor(td, dict(_tos_cursor))     # S5: 退出前保存一次
 
 # ============================================================
 # Spool 缓冲落盘层
