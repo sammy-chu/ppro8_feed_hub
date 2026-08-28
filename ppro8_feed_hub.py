@@ -22,8 +22,8 @@ PPro8 Feed Hub — 唯一的 PPro8 订阅/数据采集进程
 
 数据写入 Redis 的结构(见 REDIS KEY 设计 一节):
     ppro8:l1:{symbol}        Hash    {bid, ask, last, ts}
-    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq,localtime,markettime"
-    ppro8:l2:{symbol}:asks   Hash    同上
+    ppro8:l2:{symbol}:bids   Hash    {price}|{mmid} -> "volume,seq,localtime,markettime,recv"
+    ppro8:l2:{symbol}:asks   Hash    同上 (recv=hub收包epoch, 第5段)
     ppro8:lv1:{symbol}       Hash    {open,high,low,last,volume,ts} (GetLv1快照)
     ppro8:tos:{symbol}       Stream  每条 {price,size,ts,market_time,
                                      condition,tick,mmid,side}
@@ -44,6 +44,7 @@ import sys
 import time
 import math
 import signal
+import socket
 import logging
 import argparse
 import threading
@@ -235,6 +236,11 @@ def get_client() -> 'PPro8Client':
 _TOS_BUF_SIZE   = 50
 _TOS_FLUSH_SECS = 0.5
 
+# 进程级来源标识: 用于诊断同一 stream 是否被多个写入者写入。
+# 同一笔成交出现两个不同 src → 两个 hub 进程（部署问题）
+# 同一笔成交出现两次相同 src → 同进程内回调重复注册或 buf 重复 flush（代码问题）
+_SRC = f"{socket.gethostname()}:{os.getpid()}"
+
 _tos_buf: list = []          # [(sym, ts, price, size), ...]
 _tos_buf_lock = threading.Lock()
 _tos_last_flush = [time.monotonic()]
@@ -255,7 +261,7 @@ def _flush_tos_buf(buf: list):
                 'price': price, 'size': size, 'ts': ts,
                 'market_time': market_time, 'condition': condition,
                 'tick': tick, 'mmid': mmid, 'side': side,
-                'bid': bid, 'ask': ask
+                'bid': bid, 'ask': ask, 'src': _SRC
             }, maxlen=args.tos_stream_max, approximate=True)
         pipe.execute()
     except Exception as e:
@@ -350,13 +356,13 @@ def _flush_l2l1_buf(buf: list):
         pipe = r.pipeline(transaction=False)
         for item in buf:
             if item[0] == 'L2':
-                _, sym, side, mmid, price, volume, seq, ltime, mtime = item
+                _, sym, side, mmid, price, volume, seq, ltime, mtime, recv = item
                 hkey = f"{PFX}:l2:{sym}:{'bids' if side == 'B' else 'asks'}"
                 field = f"{price:.6f}|{mmid}"
                 if volume <= 0:
                     pipe.hdel(hkey, field)
                 else:
-                    pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime}")
+                    pipe.hset(hkey, field, f"{volume},{seq},{ltime},{mtime},{recv}")
             else:  # 'L1'
                 _, sym, bid, ask, last, bid_size, ask_size, volume, tick, market_time = item
                 hkey = f"{PFX}:l1:{sym}"
@@ -394,6 +400,7 @@ def _on_l2_l1(raw_text: str):
                     float(pairs['Price']), int(pairs['Volume']),
                     int(pairs['SequenceNumber']),
                     pairs.get('LocalTime', ''), pairs.get('MarketTime', ''),
+                    time.time(),                 # S8: epoch 收包时刻, 追加为第5段
                 ))
             except (KeyError, ValueError):
                 pass
@@ -699,6 +706,7 @@ def main():
         logger.error("无法连接 PPro8 (%s)，请确认 PPro8 已启动", BASE_URL)
         sys.exit(1)
     logger.info("PPro8 连接成功")
+    logger.info("[启动] TOS 来源标识 src=%s", _SRC)
 
     threads = [
         threading.Thread(target=subscribe_tos, args=(symbols,), daemon=True, name='SubTOS'),

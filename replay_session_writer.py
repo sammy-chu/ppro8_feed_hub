@@ -47,6 +47,8 @@ p.add_argument('--book-interval',  type=float, default=1.0,  help='盘口快照�
 p.add_argument('--tos-interval',   type=float, default=0.3,  help='TOS stream 轮询间隔秒')
 p.add_argument('--spool-interval', type=float, default=30.0, help='内存缓冲落 spool 间隔秒')
 p.add_argument('--max-levels',     type=int,   default=10,   help='每侧保留档数')
+p.add_argument('--tos-dedup',      type=str,   default='on', choices=['on', 'off', 'count'],
+               help='tos 去重：on=去重并记日志 / count=只统计不删 / off=关闭')
 p.add_argument('--spool-dir',      type=str,   default='spool')
 p.add_argument('--checkpoint-interval', type=float, default=30.0,
                help='盘中每 N 分钟把 spool 现状 upsert 一次（0=关闭）。不删 spool，收盘 flush 仍用完整 spool 重写')
@@ -315,7 +317,9 @@ class OrderBook:
 
             for k in self.bids._keys:
                 p = -k
-                if p > l1b > 0: continue
+                if p > l1b > 0:
+                    _l2_filtered[0] += 1        # S9: 只统计不丢弃(暂)
+                    continue
                 if p >= hi: continue
                 if p <= lo: break
                 md = self.bids.get(k)
@@ -328,7 +332,9 @@ class OrderBook:
                 p = k
                 if p <= lo: continue
                 if p >= hi: break
-                if l1a > 0 and p < l1a: continue
+                if l1a > 0 and p < l1a:
+                    _l2_filtered[1] += 1        # S9: 只统计不丢弃(暂)
+                    continue
                 md = self.asks.get(k)
                 if not md: continue
                 mm = {m: pl.volume for m, pl in md.items()}
@@ -352,18 +358,21 @@ def _get_book(symbol: str) -> OrderBook:
 
 # --- L2 解析与同步（复制自 l2_orderbook_writer.py） ---
 
-def _parse_l2_hash(raw: dict) -> Dict[str, Tuple[int, int]]:
-    """把 Redis HGETALL 返回的 {field: "volume,seq,localtime,markettime"} 转成 {field: (volume, seq)}。"""
-    out = {}
+def _parse_l2_hash(raw: dict):
+    """{field: "volume,seq,localtime,markettime,recv"} → ({field:(volume,seq)}, max_recv_ms)
+    第 3/4 段是 PPro8 协议时间字符串，非 epoch，不参与计算；第 5 段是 hub 收包 epoch。"""
+    out, max_recv = {}, 0
     for field, val in raw.items():
         try:
             parts = val.split(',')
             vol = int(parts[0])
             seq = int(parts[1]) if len(parts) > 1 else 0
             out[field] = (vol, seq)
+            if len(parts) > 4 and parts[4]:
+                max_recv = max(max_recv, _to_ms(parts[4]))
         except (ValueError, AttributeError, IndexError):
             continue
-    return out
+    return out, max_recv
 
 def _sync_one_batch(r: 'redis.Redis', symbols: list):
     """一次 pipeline 批量拉取这批股票的 l1 + l2:bids + l2:asks，同步进本地 OrderBook。"""
@@ -386,10 +395,15 @@ def _sync_one_batch(r: 'redis.Redis', symbols: list):
             book.update_l1(bid=_f('bid'), ask=_f('ask'), last=_f('last'))
             _maybe_append_l1(sym, l1_raw)           # S6: L1 变化采样
 
-        if bids_raw:
-            book.replace_l2_side('B', _parse_l2_hash(bids_raw))
-        if asks_raw:
-            book.replace_l2_side('A', _parse_l2_hash(asks_raw))
+        # 无条件替换: hgetall 对不存在的 key 返回 {}, 空 dict 让 replace_l2_side
+        # 构造空 new_book 整体替换 → 该侧正确清空 (夜盘单侧全撤不留幽灵档)
+        bids_lv, bids_recv = _parse_l2_hash(bids_raw or {})
+        asks_lv, asks_recv = _parse_l2_hash(asks_raw or {})
+        book.replace_l2_side('B', bids_lv)
+        book.replace_l2_side('A', asks_lv)
+        # S8: book 快照 ts 优先用 hub 收包时刻(第5段), 两侧取较新者;
+        #     为 0 时(旧数据无第5段)回落 S2 的读取时刻
+        _book_ts[sym] = max(bids_recv, asks_recv) or int(time.time() * 1000)
 
 def _sync_from_redis_loop(symbols: list):
     """后台线程：定时把 Redis 里 hub 写入的最新快照同步进本地 OrderBook。"""
@@ -417,6 +431,9 @@ def _sync_from_redis_loop(symbols: list):
 
 _book_sig: Dict[str, tuple] = {}     # symbol -> 上一张快照签名
 _l1_last: Dict[str, tuple] = {}
+_l1_ts_fallback = [0]                # hub ts 缺失、回落本地时钟的次数
+_book_ts: Dict[str, int] = {}        # symbol -> 该只最近一次从 Redis 读到快照的时刻(ms)
+_l2_filtered = [0, 0]                # S9: [bid侧被L1硬过滤档数, ask侧被L1硬过滤档数]
 
 def _book_sample_loop(symbols):
     """S5: 每 --book-interval 秒对每股 snapshot()，整张去重后写入 spool。"""
@@ -424,9 +441,9 @@ def _book_sample_loop(symbols):
     loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
-        ts = int(time.time() * 1000)
         for sym in symbols:
             bids, asks = _get_book(sym).snapshot()
+            ts = _book_ts.get(sym) or int(time.time() * 1000)   # S2: 该只的读取时刻
             if not bids and not asks:
                 continue                       # 无锚点，不落
             stat_sampled += 1
@@ -445,6 +462,10 @@ def _book_sample_loop(symbols):
             logger.info("[book] 采样 %d 张 / 落盘 %d 张 / 去重率 %.1f%%",
                         stat_sampled, stat_kept,
                         100.0 * (1 - stat_kept / stat_sampled) if stat_sampled else 0)
+            logger.info("[book] L1 硬过滤 %d bid 档 / %d ask 档",
+                        _l2_filtered[0], _l2_filtered[1])
+            if _l1_ts_fallback[0]:
+                logger.warning("[l1] ts 回落本地时钟 %d 次", _l1_ts_fallback[0])
         _stop.wait(max(0.0, args.book_interval - (time.monotonic() - t0)))
 
 def _maybe_append_l1(sym: str, l1_raw: dict):
@@ -463,7 +484,18 @@ def _maybe_append_l1(sym: str, l1_raw: dict):
     if _l1_last.get(sym) == cur:
         return                        # 未变不落
     _l1_last[sym] = cur
-    _buf_append(sym, 'l', [int(time.time() * 1000), bid, ask, bsz, asz])
+    ts_raw = l1_raw.get('ts')
+    ts = None
+    if ts_raw:
+        try:
+            ts = _to_ms(ts_raw)          # hub 写的 epoch 秒，统一参考系
+        except (ValueError, TypeError):
+            ts = None
+    if ts is None:
+        ts = int(time.time() * 1000)     # 兜底：不静默降级，计数以便发现
+        _l1_ts_fallback[0] += 1
+    _buf_append(sym, 'l', [ts, bid, ask, bsz, asz,
+                           (l1_raw.get('market_time') or '').strip()])
 
 # ============================================================
 # TOS Stream 消费
@@ -481,15 +513,77 @@ def _norm_tos_side(v) -> str:
         return ''
     return _TOS_SIDE.get(str(v).strip().upper(), str(v).strip().upper())
 
+def _derive_side(price: float, bid: float, ask: float) -> str:
+    """PPro8 的 TOS 消息没有 Side 字段，用成交价与成交瞬间的 L1 报价推导。
+    price>=ask → 主动买(B)；price<=bid → 主动卖(S)；落在价差内 → 未知('')。"""
+    if ask > 0 and price >= ask:
+        return 'B'
+    if bid > 0 and price <= bid:
+        return 'S'
+    return ''
+
+def _tos_row(f: dict):
+    """构造一行 tos spool 记录，脏值返回 None。
+    前四位 [ts, price, size, side] 顺序固定，新字段只能追加在尾部。"""
+    try:
+        ts    = _to_ms(f['ts'])
+        price = float(f['price'])
+        size  = int(float(f['size']))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+    def _fl(k):
+        try:
+            v = float(f.get(k) or 0)
+            return v if v > 0 else None
+        except (ValueError, TypeError):
+            return None
+
+    bid, ask = _fl('bid'), _fl('ask')
+    side = _norm_tos_side(f.get('side')) or _derive_side(price, bid or 0.0, ask or 0.0)
+    return [ts, price, size, side, bid, ask,
+            (f.get('mmid')        or '').strip(),
+            (f.get('condition')   or '').strip(),
+            (f.get('market_time') or '').strip(),
+            (f.get('src')         or '').strip()]   # src 在 Step 6 才由 hub 写入
+
 _tos_cursor: Dict[str, str] = {}     # symbol -> last stream id
+
+# --- TOS 游标持久化: 重启从断点续读, 不回读 stream 残留历史 ---
+_CURSOR_FILE = '.tos_cursor.json'
+
+def _cursor_path(td: date) -> str:
+    d = os.path.join(args.spool_dir, td.isoformat())
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, _CURSOR_FILE)
+
+def _load_cursor(td: date) -> dict:
+    try:
+        with open(_cursor_path(td), 'r', encoding='utf-8') as f:
+            c = json.load(f)
+            return c if isinstance(c, dict) else {}
+    except (OSError, ValueError):
+        return {}                       # 首次运行或文件损坏：从 '0' 起
+
+def _save_cursor(td: date, cur: dict):
+    p = _cursor_path(td)
+    tmp = p + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cur, f)
+        os.replace(tmp, p)              # 原子替换，避免崩溃留半个文件
+    except OSError as e:
+        logger.error("[TOS] 游标保存失败: %s", e)
 
 def _tos_read_loop(symbols):
     r = get_redis()
     keys = {f"{PFX}:tos:{s}": s for s in symbols}
-    # 从 stream 开头('0')读，对齐 tos_trades_writer。游标推进到具体 ID 后，
-    # 失败重试不会漏读；启动时会回读 stream 里残留的历史条目（受 hub MAXLEN 限制，量小）。
+    td = _current_trade_date()
+    saved = _load_cursor(td)
     for k in keys:
-        _tos_cursor[k] = '0'
+        _tos_cursor[k] = saved.get(k, '0')
+    n_resumed = sum(1 for k in keys if _tos_cursor[k] != '0')
+    logger.info("[TOS] 游标载入：%d/%d 只从断点续读", n_resumed, len(keys))
     loop_n = 0
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -501,10 +595,8 @@ def _tos_read_loop(symbols):
                 sym = keys[key]
                 for entry_id, f in entries:
                     _tos_cursor[key] = entry_id
-                    try:
-                        row = [_to_ms(f['ts']), float(f['price']),
-                               int(float(f['size'])), _norm_tos_side(f.get('side'))]
-                    except (KeyError, ValueError, TypeError):
+                    row = _tos_row(f)
+                    if row is None:
                         continue                       # 脏值跳过，不中断
                     _buf_append(sym, 't', row)         # S4 实现
                     total += 1
@@ -514,9 +606,11 @@ def _tos_read_loop(symbols):
             loop_n += 1
             if loop_n % 100 == 0:
                 logger.info("[TOS] 循环 #%d, 本轮 %d 条", loop_n, total)
+                _save_cursor(td, dict(_tos_cursor))      # S5: 定期持久化游标
         except Exception as e:
             logger.error("[TOS] 读取失败: %s", e)
         _stop.wait(max(0.0, args.tos_interval - (time.monotonic() - t0)))
+    _save_cursor(td, dict(_tos_cursor))     # S5: 退出前保存一次
 
 # ============================================================
 # Spool 缓冲落盘层
@@ -647,12 +741,39 @@ def _read_spool(path):
             elif tag == 'l': l1.append(r[1:])
     return tos, l1, book
 
+def _dedup_tos(rows: list):
+    """按 (ts, price, size, mmid, condition) 去重，返回 (去重后列表, 重复数)。
+    rows 必须已按 ts 排序。刻意不含 src —— 双写者产生的重复正是要消除的目标。"""
+    out, seen, dup = [], set(), 0
+    for r in rows:
+        key = (r[0], r[1], r[2],
+               r[6] if len(r) > 6 else '',
+               r[7] if len(r) > 7 else '')
+        if key in seen:
+            dup += 1
+            continue
+        seen.add(key)
+        out.append(r)
+    return out, dup
+
 def build_payload(sym: str, trade_date: date, path: str):
     """返回 (payload_gz, meta) 或 None（无成交则不建行）。"""
     tos, l1, book = _read_spool(path)
     if not tos:
         return None                            # 没有成交 = 不可回放，不占一行
     tos.sort(key=lambda r: r[0])               # ❗ _bars_from_tos 的前提
+    if args.tos_dedup != 'off':
+        deduped, dup = _dedup_tos(tos)
+        if dup:
+            rate = 100.0 * dup / len(tos)
+            logger.info("[dedup] %s 重复 %d/%d (%.1f%%)%s",
+                        sym, dup, len(tos), rate,
+                        "" if args.tos_dedup == 'on' else " [仅统计]")
+            # 约 50% 说明是两个写入者成对重复；远低于此要警惕误删真实成交
+            if rate > 45.0:
+                logger.warning("[dedup] %s 去重率 %.1f%%，疑似双写入者", sym, rate)
+        if args.tos_dedup == 'on':
+            tos = deduped
     bars = _bars_from_tos([(r[0], r[1], r[2], r[3]) for r in tos])
     payload = {
         "symbol":   sym,

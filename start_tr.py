@@ -92,6 +92,16 @@ PROCESSES = [
         [sys.executable, "spike_retrace_alert_tr.py", "--file", "TR.txt", "--interval", "1"],
         "急涨急跌回撤实时预警"
     ),
+    (
+        "tail_rally_alert",
+        [sys.executable, "tail_rally_alert_tr.py", "--file", "TR.txt", "--interval", "1"],
+        "尾盘拉升实时检测 (收线前触发)"
+    ),
+    (
+        "tail_bar_writer",
+        [sys.executable, "tail_rally_alert_tr.py", "--file", "TR.txt", "--interval", "1"],
+        "尾盘 K 线全量落库 (高表)"
+    ),
 ]
 
 # ──────────────────────────────────────────────────
