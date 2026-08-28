@@ -14,6 +14,7 @@ S = lambda h, m, s: h * 3600 + m * 60 + s
 def _reset():
     tra._cur.clear(); tra._minbars.clear(); tra._hod.clear()
     tra._day.clear(); tra._stats['late'] = 0
+    tra._just_closed.clear()
 
 
 def _feed(sym, seq):
@@ -83,3 +84,44 @@ def test_day_rollover_resets():
                 S(17, 56, 0), 101.0, 20, 1)
     assert len(tra._minbars['T']) == 0          # 已清空
     assert 'T' not in tra._hod
+
+
+# ── Step 3: 新高标注 ──
+
+def test_new_high_detected():
+    """hod_prev=100 时, 当根突破 100 应标注 is_new_high, nh_vol>0"""
+    _reset()
+    tra._hod['T'] = 100.0
+    # 当根: 102→103→104, 全部 > hod_prev=100
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 0), S(17, 55, 0), 102.0, 10, 1)
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 5), S(17, 55, 5), 103.0, 20, 1)
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 10), S(17, 55, 10), 104.0, 30, 1)
+    cur = tra.compute_bar_so_far('T', 0)
+    assert cur['is_new_high'] == True
+    assert cur['hod_prev'] == 100.0
+    assert cur['nh_vol'] == 60  # 10+20+30
+    assert abs(cur['nh_vol_ratio'] - 1.0) < 1e-9
+
+
+def test_first_bar_no_new_high():
+    """当日第一根, hod_prev=0, 三项全为 None"""
+    _reset()
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 0), S(17, 55, 0), 200.0, 10, 1)
+    cur = tra.compute_bar_so_far('T', 0)
+    assert cur['is_new_high'] is None
+    assert cur['hod_prev'] is None
+    assert cur['nh_vol_ratio'] == 0.0  # 分母>0 但分子=0
+
+
+def test_thin_new_high_ozgyo():
+    """薄成交假突破: hod_prev=100, 价格微超但量极小, nh_vol_ratio 很低"""
+    _reset()
+    tra._hod['T'] = 100.0
+    # 大部分成交在 hod_prev 以下, 只有最后一笔微超
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 0), S(17, 55, 0), 98.0, 1000, 1)
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 5), S(17, 55, 5), 99.0, 2000, 1)
+    tra.on_tick('T', 1787727000.0 + S(17, 55, 10), S(17, 55, 10), 100.5, 5, 1)  # 微超
+    cur = tra.compute_bar_so_far('T', 0)
+    assert cur['is_new_high'] == True       # 确实突破了
+    assert cur['nh_vol'] == 5               # 只有最后一笔算新高量
+    assert cur['nh_vol_ratio'] < 0.01       # 比例极低 < 1%

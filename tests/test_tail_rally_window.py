@@ -19,14 +19,13 @@ def test_parse_mt_secs():
 
 def test_tail_window_boundaries():
     S = lambda h, m, s=0: h * 3600 + m * 60 + s
-    assert not tra.in_tail_window(S(17, 29, 59), 0)   # 差 1 秒
-    assert tra.in_tail_window(S(17, 30, 0), 0)        # 下边界闭
-    assert tra.in_tail_window(S(17, 56, 25), 0)       # ODINE 样本
-    assert tra.in_tail_window(S(17, 58, 0), 0)        # PASEU 样本
+    assert not tra.in_tail_window(S(17, 54, 59), 0)   # 差 1 秒
+    assert tra.in_tail_window(S(17, 55, 0), 0)        # 下边界闭
+    assert tra.in_tail_window(S(17, 58, 0), 0)
     assert tra.in_tail_window(S(18, 0, 0), 0)         # 收盘瞬间
     assert tra.in_tail_window(S(18, 5, 0), 0)         # grace 内
     assert not tra.in_tail_window(S(18, 5, 1), 0)     # grace 外
-    assert not tra.in_tail_window(S(10, 0, 0), 0)     # 早盘
+    assert not tra.in_tail_window(S(17, 40, 0), 0)    # 原窗口内, 现在应排除
 
 
 def test_mt_missing_falls_back_and_counts():

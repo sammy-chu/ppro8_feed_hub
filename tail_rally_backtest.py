@@ -1,10 +1,11 @@
-"""尾盘拉升离线回测: 用 data/*_tos.csv (+ *_l1.csv) 验证收线前触发。
+"""尾盘离线回测: 用 data/*_tos.csv 快照全量 K 线指标, 不做门槛过滤。
+输出逐分钟指标表(终端 + CSV 可选)。
+
 用法:
-  python tail_rally_backtest.py --tos data/ODINE.TR_2026-08-25_tos.csv \
-      --l1 data/ODINE.TR_2026-08-25_l1.csv --symbol ODINE.TR
+  python tail_rally_backtest.py --tos data/PASEU.TR_2026-08-27_tos.csv \
+      --l1 data/PASEU.TR_2026-08-27_l1.csv --symbol PASEU.TR --csv output.csv
 """
 import csv, sys, argparse, importlib.util, pathlib
-from zoneinfo import ZoneInfo
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--tos', required=True)
@@ -12,21 +13,22 @@ ap.add_argument('--l1', default=None, help='同日 l1 CSV, 用于 asof 补 bid/a
 ap.add_argument('--book', default=None, help='同日 book CSV, 用于 asof 补 L2 卖墙')
 ap.add_argument('--symbol', required=True)
 ap.add_argument('--tz', default='Europe/Istanbul')
-ap.add_argument('--eval-every', type=float, default=1.0, help='每多少秒评估一次')
-ap.add_argument('--all-hits', action='store_true', help='列出全部命中(默认只首次+统计)')
+ap.add_argument('--csv', default=None, help='输出 CSV 路径(可选)')
+ap.add_argument('--every', type=float, default=5.0, help='每多少秒 snapshot 一次(默认5)')
 bt, passthru = ap.parse_known_args()
 
-# 用伪造 argv 加载被测模块, 剩余参数原样透传给它的 argparse(阈值扫参靠这个)
+# 用伪造 argv 加载被测模块
 sys.argv = ['tail_rally_alert_tr.py', '--file', 'TR.txt'] + passthru
 spec = importlib.util.spec_from_file_location(
     'tra', pathlib.Path(__file__).resolve().parent / 'tail_rally_alert_tr.py')
-tra = importlib.util.module_from_spec(spec); spec.loader.exec_module(tra)
+tra = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tra)
 
+from zoneinfo import ZoneInfo
 TZ = ZoneInfo(bt.tz)
 
 
 def mkt_secs(ts_ms):
-    """UTC epoch 毫秒 -> 交易所(伊斯坦布尔)日内秒数。"""
     d = tra.datetime.fromtimestamp(ts_ms / 1000.0, TZ)
     return d.hour * 3600 + d.minute * 60 + d.second + d.microsecond / 1e6
 
@@ -34,6 +36,11 @@ def mkt_secs(ts_ms):
 def _hhmmss(s):
     s = int(s) % 86400
     return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _minute_hhmm(minute: int) -> str:
+    minute = minute % (24 * 60)
+    return f"{minute // 60:02d}:{minute % 60:02d}"
 
 
 def load_l1(path):
@@ -46,8 +53,6 @@ def load_l1(path):
 
 
 def load_book(path):
-    """book CSV -> [(ts_ms, [(level, (price, vol)), ...])], 只取 ask 侧。
-    表头 ts_ms,side,level,price,volume。"""
     if not path:
         return []
     snap = {}
@@ -65,12 +70,9 @@ def load_book(path):
 
 
 def _book_wall(asks, last_price, levels):
-    """现价上方最近 levels 档累计卖压。
-    不以 level 序号为准(快照滞后时现价上方档可能是 level 8+),
-    而以价格为准: 筛出 price >= last_price 的档, 取最近 levels 档求和。"""
     wall = 0.0
     got = 0
-    for _lv, (p, v) in asks:            # asks 按 level 升序
+    for _lv, (p, v) in asks:
         if p < last_price:
             continue
         wall += v
@@ -80,27 +82,23 @@ def _book_wall(asks, last_price, levels):
     return wall
 
 
-_last_report = (0, 0, 0)        # (n_rows, n_asof, n_unknown)
-
-
-def run(tos_path, l1_path, symbol, eval_every=1.0, book=None, **override):
-    """回放 tos CSV (+ l1 asof 补 bid/ask, + book asof 补 L2 卖墙)。
-    override: 临时覆盖被测模块阈值参数(如 require_breakout=False), 结束后恢复。"""
+def run(tos_path, l1_path, symbol, every=5.0, book=None, **override):
+    """回放 tos CSV, 每 every 秒 snapshot 一次全量指标。
+    override: 临时覆盖被测模块参数, 结束后恢复。"""
     saved = {}
     for k, v in override.items():
         saved[k] = getattr(tra.args, k)
         setattr(tra.args, k, v)
     try:
-        return _run_impl(tos_path, l1_path, symbol, eval_every, book)
+        return _run_impl(tos_path, l1_path, symbol, every, book)
     finally:
         for k, v in saved.items():
             setattr(tra.args, k, v)
 
 
-def _run_impl(tos_path, l1_path, symbol, eval_every, book_path):
-    # 重置被测模块状态, 保证多次调用互不污染
+def _run_impl(tos_path, l1_path, symbol, every, book_path):
     tra._cur.clear(); tra._minbars.clear(); tra._hod.clear()
-    tra._day.clear(); tra._ticks.clear(); tra._last_alert.clear()
+    tra._day.clear(); tra._ticks.clear(); tra._just_closed.clear()
     tra._prev_price.clear(); tra._stats.clear()
 
     l1 = load_l1(l1_path)
@@ -111,8 +109,8 @@ def _run_impl(tos_path, l1_path, symbol, eval_every, book_path):
     cur_book = []
     sym = symbol.upper()
     prev_price = 0.0
-    next_eval = None
-    hits = []
+    next_snap = None
+    snapshots = []
     n_rows = n_asof = n_unknown = 0
 
     with open(tos_path, newline='', encoding='utf-8') as f:
@@ -124,7 +122,7 @@ def _run_impl(tos_path, l1_path, symbol, eval_every, book_path):
             if price <= 0:
                 continue
             n_rows += 1
-            while li < len(l1) and l1[li][0] <= ts_ms:      # asof: 最后一条 <= 成交时刻
+            while li < len(l1) and l1[li][0] <= ts_ms:
                 cur_l1 = l1[li]; li += 1
             while bi < len(book) and book[bi][0] <= ts_ms:
                 cur_book = book[bi]; bi += 1
@@ -139,35 +137,53 @@ def _run_impl(tos_path, l1_path, symbol, eval_every, book_path):
             ts = ts_ms / 1000.0
             mt = mkt_secs(ts_ms)
             tra.on_tick(sym, ts, mt, price, size, d)
-            # 注入盘口给 THIN_SWEEP 判定 + L2 卖墙(只记录)
+            # 盘口
+            spread = ((ask - bid) / ((ask + bid) / 2)) if bid > 0 and ask > 0 else None
             l1d = {'bid': bid, 'ask': ask, 'bid_size': cur_l1[3], 'ask_size': cur_l1[4],
-                   'spread_pct': ((ask - bid) / ((ask + bid) / 2)) if bid > 0 and ask > 0 else 0.0}
+                   'spread_pct': spread}
             l2d = ({'l2_ask_wall': _book_wall(cur_book[1], price, tra.args.l2_wall_levels)}
                    if cur_book else {})
-            if next_eval is None or ts >= next_eval:
-                next_eval = ts + eval_every
-                h = tra.evaluate(sym, ts, l1=l1d, l2=l2d)
-                if h and tra.passes_cooldown(sym, ts):
-                    hits.append(h)
-    global _last_report
-    _last_report = (n_rows, n_asof, n_unknown)
-    return hits
+            if next_snap is None or ts >= next_snap:
+                next_snap = ts + every
+                h = tra.snapshot(sym, ts, l1=l1d, l2=l2d)
+                if h:
+                    snapshots.append(h)
+    return snapshots, n_rows, n_asof, n_unknown
 
 
 def main():
-    hits = run(bt.tos, bt.l1, bt.symbol, bt.eval_every, book=bt.book)
-    n_rows, n_asof, n_unknown = _last_report
-    print(f"rows={n_rows:,}  asof命中={100.0 * n_asof / max(n_rows, 1):.1f}%  "
-          f"方向未知={100.0 * n_unknown / max(n_rows, 1):.1f}%")
-    for h in (hits if bt.all_hits else hits[:1]):
-        b, u = h['bar'], h['burst']
-        print(f"HIT {_hhmmss(b['mt_last'])}  {h['subtype']:<11} score={h['score']:.0f}  "
-              f"ret={b['bar_ret'] * 100:+.2f}%  volrate={b['vol_rate_mult']:.1f}x  "
-              f"volmult={b['vol_mult']:.1f}x  ΔR={u['delta_ratio']:+.2f}  "
-              f"cnt={b['cnt']}  body={b['body_ratio'] * 100:.0f}%  "
-              f"bigR={b['big_lot_ratio'] * 100:.0f}%  "
-              f"收线前 {h['secs_to_close']:.1f}s")
-    print(f"总命中 {len(hits)} 次")
+    snaps, n_rows, n_asof, n_unknown = run(bt.tos, bt.l1, bt.symbol, bt.every, book=bt.book)
+    print(f"逐笔 {n_rows:,}  asof命中 {100.0 * n_asof / max(n_rows, 1):.1f}%  "
+          f"方向未知 {100.0 * n_unknown / max(n_rows, 1):.1f}%")
+    print(f"快照 {len(snaps)} 条")
+    print()
+    # 表头
+    hdr = f"{'分钟':>5} {'状态':>6} {'O':>9} {'H':>9} {'L':>9} {'C':>9} " \
+          f"{'涨跌幅':>7} {'量':>8} {'量倍':>5} {'评分':>5}"
+    print(hdr)
+    print('-' * len(hdr))
+    for h in snaps:
+        b = h['bar']
+        vm = b.get('vol_mult')
+        vol_mult_str = 'NA' if vm is None else f'{vm:.1f}x'
+        print(f"{_minute_hhmm(b['minute']):>5} {h['status']:>6} "
+              f"{b['open']:>9.2f} {b['high']:>9.2f} {b['low']:>9.2f} {b['last']:>9.2f} "
+              f"{b['bar_ret'] * 100:>+6.2f}% {b['vol']:>8} "
+              f"{vol_mult_str:>5} "
+              f"{h['score']:>5.0f}")
+    if bt.csv:
+        with open(bt.csv, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['minute', 'status', 'open', 'high', 'low', 'close',
+                        'ret_pct', 'vol', 'vol_mult', 'score'])
+            for h in snaps:
+                b = h['bar']
+                w.writerow([_minute_hhmm(b['minute']), h['status'],
+                           round(b['open'], 4), round(b['high'], 4),
+                           round(b['low'], 4), round(b['last'], 4),
+                           round(b['bar_ret'] * 100, 2), b['vol'],
+                           b.get('vol_mult'), round(h['score'], 2)])
+        print(f"\nCSV 已写入 {bt.csv}")
 
 
 if __name__ == '__main__':
