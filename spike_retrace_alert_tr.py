@@ -265,6 +265,29 @@ def _window_stats(dq, now_ts):
         start_price = first_in_win       # 窗口前无成交 -> 回退窗内首笔
     return {'vol': vol, 'cnt': cnt, 'high': hi, 'low': lo, 'start_price': start_price}
 
+def _eval_trigger(dq, now_ts):
+    """触发窗判定。不满足返回 None。"""
+    st = _window_stats(dq, now_ts)
+    if st is None:
+        return None
+    if st['vol'] < args.min_vol:
+        return None
+    rng = st['high'] - st['low']
+    if rng < args.move_abs:
+        return None
+    up_move = st['high'] - st['start_price']
+    down_move = st['start_price'] - st['low']
+    if up_move <= 0 and down_move <= 0:
+        return None
+    if up_move >= down_move:
+        direction, anchor = 'up', st['high']
+    else:
+        direction, anchor = 'down', st['low']
+    return {'direction': direction, 'anchor': anchor,
+            'start_price': st['start_price'],
+            'win_high': st['high'], 'win_low': st['low'], 'win_range': rng,
+            'win_vol': st['vol'], 'win_trades': st['cnt']}
+
 def _debug_dump(sym, now_ts):
     st = _window_stats(_ticks[sym], now_ts)
     if st is None:
