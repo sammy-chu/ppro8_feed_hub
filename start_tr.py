@@ -87,6 +87,11 @@ PROCESSES = [
         [sys.executable, "vol_down_alert_tr.py", "--file", "TR.txt"],
         "缩量下跌预警"
     ),
+    (
+        "spike_retrace_alert",
+        [sys.executable, "spike_retrace_alert_tr.py", "--file", "TR.txt", "--interval", "1"],
+        "急涨急跌回撤实时预警"
+    ),
 ]
 
 # ──────────────────────────────────────────────────

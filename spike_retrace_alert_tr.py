@@ -424,8 +424,14 @@ def _insert(hits):
         conn.rollback()
 
 # ══════════════════════════════════════════════
-# 主函数
+# 主循环
 # ══════════════════════════════════════════════
+def scan_once(symbols):
+    hits = poll_ticks(symbols, detect=True)
+    if args.debug_symbol:
+        _debug_dump(args.debug_symbol, time.time())
+    _insert(hits)
+
 def main():
     conn = get_db_conn()
     if conn is None: sys.exit(1)
@@ -468,11 +474,9 @@ def main():
         t0 = time.monotonic()
         if market_open():
             try:
-                poll_ticks(symbols, detect=False)
-                if args.debug_symbol:
-                    _debug_dump(args.debug_symbol, time.time())
+                scan_once(symbols)
             except Exception as e:
-                logger.error("poll_ticks 异常: %s", e)
+                logger.error("scan_once 异常: %s", e)
         _stop.wait(max(0.0, args.interval - (time.monotonic() - t0)))
 
     logger.info("已停止。")
