@@ -175,6 +175,8 @@ def get_redis():
 _ticks = defaultdict(lambda: deque(maxlen=50000))
 _cursor = {}
 _stats = defaultdict(int)
+_state = {}                       # sym -> 进行中的监管期
+_block_until = defaultdict(float) # sym -> 该时刻前不再评估新触发
 
 def _init_cursor(sym):
     if sym not in _cursor:
@@ -191,8 +193,51 @@ def _add_tick(sym, ts, price, size):
     return dq
 
 def on_tick(sym, ts, price, size):
-    """Step 2 占位: 只缓冲, 不判定。"""
-    _add_tick(sym, ts, price, size)
+    """单笔驱动。命中返回 hit dict, 否则 None。"""
+    dq = _add_tick(sym, ts, price, size)
+
+    st = _state.get(sym)
+    if st is not None:
+        if ts > st['deadline']:                     # 监管期超时, 不预警
+            _state.pop(sym, None)
+            _stats['expired'] += 1
+            _block_until[sym] = ts + args.rearm_secs
+        else:
+            if st['direction'] == 'up':
+                if price > st['anchor']: st['anchor'] = price
+                retrace = st['anchor'] - price
+            else:
+                if price < st['anchor']: st['anchor'] = price
+                retrace = price - st['anchor']
+            move = abs(st['anchor'] - st['start_price'])
+            th = move * args.retrace_ratio
+            if move > 0 and retrace >= th:
+                _state.pop(sym, None)
+                _block_until[sym] = ts + args.cooldown_secs
+                _stats['hits'] += 1
+                return {
+                    'symbol': sym, 'spike_ts': st['spike_ts'], 'alert_ts': ts,
+                    'direction': st['direction'],
+                    'win_start_price': st['start_price'],
+                    'win_high': st['win_high'], 'win_low': st['win_low'],
+                    'win_range': st['win_range'], 'win_vol': st['win_vol'],
+                    'win_trades': st['win_trades'],
+                    'anchor_price': st['anchor'], 'alert_price': price,
+                    'move_abs': move, 'retrace_abs': retrace, 'retrace_th': th,
+                    'retrace_ratio': retrace / move,
+                    'watch_elapsed_secs': ts - st['spike_ts'],
+                }
+            return None                              # 监管期内不评估新触发
+
+    if ts < _block_until[sym]:
+        return None
+    trg = _eval_trigger(dq, ts)
+    if trg is None:
+        return None
+    trg['spike_ts'] = ts
+    trg['deadline'] = ts + args.watch_secs
+    _state[sym] = trg
+    _stats['triggers'] += 1
     return None
 
 def poll_ticks(symbols, detect=True):
