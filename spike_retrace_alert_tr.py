@@ -372,6 +372,58 @@ def _heartbeat():
                         _stats['hits'], _stats['expired'])
 
 # ══════════════════════════════════════════════
+# 命中落库
+# ══════════════════════════════════════════════
+INSERT_SQL = """
+INSERT INTO market_data.spike_retrace_alert_tr (
+    symbol, trade_date, spike_time, alert_time, direction,
+    win_start_price, win_high, win_low, win_range, win_vol, win_trades,
+    anchor_price, alert_price, move_abs, retrace_abs, retrace_th, retrace_ratio,
+    watch_elapsed_secs
+) VALUES %s
+ON CONFLICT (symbol, spike_time) DO NOTHING
+"""
+
+def _log_hit(h):
+    logger.warning("HIT %s | %s | 窗量%d 窗幅%.4f 起始%.4f 锚%.4f -> 现价%.4f | "
+                   "回撤%.4f/门槛%.4f (%.1f%%) | 用时%.2fs",
+                   h['symbol'], h['direction'], h['win_vol'], h['win_range'],
+                   h['win_start_price'], h['anchor_price'], h['alert_price'],
+                   h['retrace_abs'], h['retrace_th'], h['retrace_ratio'] * 100,
+                   h['watch_elapsed_secs'])
+
+def _insert(hits):
+    if not hits:
+        return
+    if args.dry_run:
+        for h in hits: _log_hit(h)
+        return
+    values = []
+    for h in hits:
+        st = datetime.fromtimestamp(h['spike_ts'])
+        at = datetime.fromtimestamp(h['alert_ts'])
+        values.append((
+            h['symbol'], at.date(), st, at, h['direction'],
+            round(h['win_start_price'], 6), round(h['win_high'], 6), round(h['win_low'], 6),
+            round(h['win_range'], 6), int(h['win_vol']), int(h['win_trades']),
+            round(h['anchor_price'], 6), round(h['alert_price'], 6),
+            round(h['move_abs'], 6), round(h['retrace_abs'], 6),
+            round(h['retrace_th'], 6), round(h['retrace_ratio'], 6),
+            round(h['watch_elapsed_secs'], 3),
+        ))
+    conn = get_db_conn()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            psycopg2.extras.execute_values(cur, INSERT_SQL, values, page_size=100)
+        conn.commit()
+        for h in hits: _log_hit(h)
+    except Exception as e:
+        logger.error("写入告警失败: %s", e)
+        conn.rollback()
+
+# ══════════════════════════════════════════════
 # 主函数
 # ══════════════════════════════════════════════
 def main():
