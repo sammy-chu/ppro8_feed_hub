@@ -242,6 +242,38 @@ def poll_ticks(symbols, detect=True):
     return hits
 
 # ══════════════════════════════════════════════
+# 窗口统计与调试
+# ══════════════════════════════════════════════
+def _window_stats(dq, now_ts):
+    """(now-trigger_secs, now] 窗口聚合。窗内无成交返回 None。"""
+    w_start = now_ts - args.trigger_secs
+    vol = cnt = 0
+    hi = lo = None
+    start_price = None
+    first_in_win = None
+    for ts, price, size in reversed(dq):
+        if ts <= w_start:
+            start_price = price          # 窗口起点前最近一笔
+            break
+        vol += size; cnt += 1
+        if hi is None or price > hi: hi = price
+        if lo is None or price < lo: lo = price
+        first_in_win = price
+    if hi is None:
+        return None
+    if start_price is None:
+        start_price = first_in_win       # 窗口前无成交 -> 回退窗内首笔
+    return {'vol': vol, 'cnt': cnt, 'high': hi, 'low': lo, 'start_price': start_price}
+
+def _debug_dump(sym, now_ts):
+    st = _window_stats(_ticks[sym], now_ts)
+    if st is None:
+        logger.info("DBG %s 窗内无成交", sym); return
+    logger.info("DBG %s vol=%d cnt=%d high=%.4f low=%.4f range=%.4f start=%.4f",
+                sym, st['vol'], st['cnt'], st['high'], st['low'],
+                st['high'] - st['low'], st['start_price'])
+
+# ══════════════════════════════════════════════
 # 辅助函数
 # ══════════════════════════════════════════════
 def load_symbols():
@@ -306,10 +338,22 @@ def main():
     if args.print_thresholds:
         _print_thresholds()
 
+    # 预热: 先拉一轮历史逐笔建立缓冲(不判定)
+    poll_ticks(symbols, detect=False)
+    logger.info("逐笔预热完成: 累计%d条", _stats['entries'])
+
     threading.Thread(target=_heartbeat, daemon=True, name='HB').start()
 
     while not _stop.is_set():
-        _stop.wait(args.interval)
+        t0 = time.monotonic()
+        if market_open():
+            try:
+                poll_ticks(symbols, detect=False)
+                if args.debug_symbol:
+                    _debug_dump(args.debug_symbol, time.time())
+            except Exception as e:
+                logger.error("poll_ticks 异常: %s", e)
+        _stop.wait(max(0.0, args.interval - (time.monotonic() - t0)))
 
     logger.info("已停止。")
 
