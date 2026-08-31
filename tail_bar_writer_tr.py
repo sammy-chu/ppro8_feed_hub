@@ -57,7 +57,7 @@ p.add_argument('--interval', type=float, default=1.0, help='轮询间隔秒(默�
 # ── 尾盘时段 ──
 p.add_argument('--tz', type=str, default='Europe/Istanbul', help='市场本地时区(仅 market_time 缺失时用)')
 p.add_argument('--session-close', type=str, default='18:00', help='连续竞价收盘 HH:MM(交易所时间)')
-p.add_argument('--tail-start-min', type=float, default=5.0, help='收盘前多少分钟开始落库(默认5)')
+p.add_argument('--tail-start-min', type=float, default=10.0, help='收盘前多少分钟开始落库(默认5)')
 p.add_argument('--tail-grace-min', type=float, default=5.0, help='收盘后宽限分钟(容忍时钟/延迟)')
 p.add_argument('--print-thresholds', action='store_true', help='打印全部生效参数后继续')
 # Redis
