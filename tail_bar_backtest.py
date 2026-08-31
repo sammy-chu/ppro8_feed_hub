@@ -2,7 +2,7 @@
 输出逐分钟指标表(终端 + CSV 可选)。
 
 用法:
-  python tail_rally_backtest.py --tos data/PASEU.TR_2026-08-27_tos.csv \
+  python tail_bar_backtest.py --tos data/PASEU.TR_2026-08-27_tos.csv \
       --l1 data/PASEU.TR_2026-08-27_l1.csv --symbol PASEU.TR --csv output.csv
 """
 import csv, sys, argparse, importlib.util, pathlib
@@ -18,9 +18,9 @@ ap.add_argument('--every', type=float, default=5.0, help='每多少秒 snapshot 
 bt, passthru = ap.parse_known_args()
 
 # 用伪造 argv 加载被测模块
-sys.argv = ['tail_rally_alert_tr.py', '--file', 'TR.txt'] + passthru
+sys.argv = ['tail_bar_writer_tr.py', '--file', 'TR.txt'] + passthru
 spec = importlib.util.spec_from_file_location(
-    'tra', pathlib.Path(__file__).resolve().parent / 'tail_rally_alert_tr.py')
+    'tra', pathlib.Path(__file__).resolve().parent / 'tail_bar_writer_tr.py')
 tra = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tra)
 

@@ -2,9 +2,9 @@
 按既有范式: importlib 加载 + 伪造 argv。"""
 import importlib.util, sys, pathlib
 
-sys.argv = ['tail_rally_alert_tr.py', '--file', 'TR.txt']
+sys.argv = ['tail_bar_writer_tr.py', '--file', 'TR.txt']
 spec = importlib.util.spec_from_file_location(
-    'tra', pathlib.Path(__file__).resolve().parents[1] / 'tail_rally_alert_tr.py')
+    'tra', pathlib.Path(__file__).resolve().parents[1] / 'tail_bar_writer_tr.py')
 tra = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tra)
 

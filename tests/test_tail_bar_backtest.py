@@ -1,10 +1,10 @@
-"""Step 7 测试: 离线 CSV 回测 runner (tail_rally_backtest.py)。
+"""Step 7 测试: 离线 CSV 回测 runner (tail_bar_backtest.py)。
 按既有范式: importlib 加载 + 伪造 argv。用 08-27 数据验证 snapshot 非空。"""
 import importlib.util, sys, pathlib
 
-sys.argv = ['tail_rally_backtest.py', '--tos', 'x.csv', '--symbol', 'x']
+sys.argv = ['tail_bar_backtest.py', '--tos', 'x.csv', '--symbol', 'x']
 spec = importlib.util.spec_from_file_location(
-    'btr', pathlib.Path(__file__).resolve().parents[1] / 'tail_rally_backtest.py')
+    'btr', pathlib.Path(__file__).resolve().parents[1] / 'tail_bar_backtest.py')
 btr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(btr)
 
