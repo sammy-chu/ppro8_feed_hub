@@ -28,6 +28,8 @@ csv_pool/
 logs/
 spool/
 spool_tr/
+spool_bl/
+spool_bg/
 
 # ========================
 # 临时/调试脚本 (_ 前缀)
