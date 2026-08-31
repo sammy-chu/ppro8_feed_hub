@@ -320,3 +320,27 @@ def test_l1_failure_degrades_silently(monkeypatch):
     _feed('T', GOLDEN_THIN)
     h = tra.evaluate('T', BASE_TS + S(17, 56, 27))
     assert h and h['subtype'] == 'THIN_SWEEP'
+
+
+# ── Step 7: 修 subtype 误判 (08-27 LIDER 缺陷回归) ──
+
+def test_lider_thin_ask_wins_over_big_lot():
+    """08-27 LIDER: 卖一 1 手 + 大单占比高 -> 应判 THIN_SWEEP, 不是 THICK_STEP。"""
+    bar = {'big_lot_ratio': 0.9}
+    burst = {'win_ret': 0.001}
+    l1 = {'ask_size': 1.0, 'spread_pct': 0.001}
+    assert tra.classify_subtype(bar, burst, l1) == 'THIN_SWEEP'
+
+
+def test_thick_step_still_works():
+    """卖一充裕 + 大单占比高 -> 仍是 THICK_STEP。"""
+    assert tra.classify_subtype({'big_lot_ratio': 0.9}, {'win_ret': 0.001},
+                                {'ask_size': 9000.0, 'spread_pct': 0.001}) == 'THICK_STEP'
+
+
+def test_spread_none_handled():
+    """spread_pct 为 None(无报价) 时不触发 THIN_SWEEP, 走 thin/thick 正常裁决。"""
+    bar = {'big_lot_ratio': 0.1}
+    burst = {'win_ret': 0.001}
+    l1 = {'ask_size': 9000.0, 'spread_pct': None}
+    assert tra.classify_subtype(bar, burst, l1) == 'GENERIC'

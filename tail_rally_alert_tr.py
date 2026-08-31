@@ -475,10 +475,13 @@ def compute_burst(sym, now_ts):
 
 def classify_subtype(bar, burst, l1):
     """THIN_SWEEP(薄盘真空扫单) / THICK_STEP(厚盘阶梯推升) / GENERIC。
-    L2/L1 只参与形态区分, 不进硬门槛(缺失/延迟不应导致漏报)。"""
+    L2/L1 只参与形态区分, 不进硬门槛(缺失/延迟不应导致漏报)。
+    盘口优先: 卖一已抽空是物理事实, 不该被 big_lot_ratio 翻盘(08-27 LIDER 缺陷)。"""
+    ask_size = (l1 or {}).get('ask_size')
+    if ask_size is not None and 0 < ask_size <= args.thin_ask_size:
+        return 'THIN_SWEEP'
     thin = (burst['win_ret'] >= args.sweep_ret
-            or (l1 and l1.get('spread_pct', 0.0) >= args.spread_blowout)
-            or (l1 and 0 < l1.get('ask_size', 1e18) <= args.thin_ask_size))
+            or (l1 and (l1.get('spread_pct') or 0.0) >= args.spread_blowout))
     thick = bar['big_lot_ratio'] >= args.big_lot_ratio
     if thin and not thick: return 'THIN_SWEEP'
     if thick and not thin: return 'THICK_STEP'
