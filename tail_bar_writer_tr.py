@@ -109,7 +109,7 @@ DB_CONFIG = {
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                     format='%(asctime)s [%(threadName)s] [%(levelname)s] %(message)s')
-logger = logging.getLogger('tail_rally_alert')
+logger = logging.getLogger('tail_bar_writer')
 
 _stop = threading.Event()
 def _sig(s, _f):
