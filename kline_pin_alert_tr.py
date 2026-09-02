@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS market_data.kline_pin_alert_tr (
     body_ratio NUMERIC, upper_ratio NUMERIC, lower_ratio NUMERIC,
     range_mult NUMERIC, avg_prev_range NUMERIC,
     vol_ratio NUMERIC, avg_prev_vol NUMERIC,
+    prev_close NUMERIC, shadow_pct NUMERIC,
     detected_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (symbol, trade_date, bar_time)
 );
@@ -122,6 +123,8 @@ CREATE TABLE IF NOT EXISTS market_data.kline_pin_alert_tr (
 ALTER_SQL = """
 ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS vol_ratio NUMERIC;
 ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS avg_prev_vol NUMERIC;
+ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS prev_close NUMERIC;
+ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS shadow_pct NUMERIC;
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM information_schema.columns
