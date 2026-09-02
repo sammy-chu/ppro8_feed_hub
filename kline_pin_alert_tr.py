@@ -16,7 +16,7 @@ except ImportError:
 p = argparse.ArgumentParser(description='一分钟 K 线长影线形态检测')
 p.add_argument('--file', type=str, required=True, help='白名单')
 p.add_argument('--interval', type=float, default=5.0, help='轮询间隔')
-p.add_argument('--lookback', type=int, default=300, help='回看秒数(获取基准波动)')
+p.add_argument('--lookback', type=int, default=1200, help='回看秒数(获取基准波动)')
 p.add_argument('--min-baseline', type=int, default=3, help='最少需要几根历史K线')
 p.add_argument('--min-range', type=float, default=0, help='当前K线最小绝对振幅限制')
 p.add_argument('--range-mult', type=float, default=2.0, help='当前振幅是历史平均振幅的多少倍')
