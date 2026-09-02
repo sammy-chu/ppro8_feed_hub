@@ -150,7 +150,7 @@ def clear_table(conn):
     conn.commit()
     logger.info("表已清空 (truncate-on-start)")
 
-def _detect_one(sym, bars):
+def _detect_one(sym, bars, full_bars=None):
     if len(bars) < 2: return None
     cur = bars[-1]
     if cur.get('synthetic', False): return None
@@ -161,6 +161,16 @@ def _detect_one(sym, bars):
     
     prev_ranges = [(b['high'] - b['low']) for b in bars[:-1]
                    if (not b.get('synthetic', False)) and (b['high'] - b['low']) > 0]
+
+    # 兜底: 窗口内非零振幅bar不足 min_baseline 时, 向更早的已关账bar扩容
+    # (窗口边缘bar会随 lookback 窗口滚动被挤出, 平静期易凑不满基准)
+    if len(prev_ranges) < args.min_baseline and full_bars:
+        seen = {b['_bs'] for b in bars}
+        for b in full_bars:
+            if (b['_bs'] not in seen and not b.get('synthetic', False)
+                    and (b['high'] - b['low']) > 0):
+                prev_ranges.append(b['high'] - b['low'])
+                seen.add(b['_bs'])
     
     if len(prev_ranges) < args.min_baseline: return None
 
@@ -305,9 +315,10 @@ def scan_once(symbols):
     hits = []
     for sym in symbols:
         bars = _feed.recent_bars(sym, within_secs=WINDOW_SECS)
+        full = _feed.get_closed_bars(sym)
         if len(bars) < 2:
             continue
-        hit = _detect_one(sym, bars)
+        hit = _detect_one(sym, bars, full)
         if hit:
             hits.append(hit)
     _insert(hits)
