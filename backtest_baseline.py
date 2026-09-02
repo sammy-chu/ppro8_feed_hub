@@ -87,8 +87,12 @@ def detect_one(bars, st, range_mult_thr):
     else:
         return None
 
+    prev_close = bars[-2]['close']
+    long_shadow = lower if pin == 'hammer' else upper
+    shadow_pct = round(long_shadow / prev_close * 100, 4) if prev_close > 0 else None
     return {'pin_type': pin, 'range_mult': range_mult, 'body_ratio': body_ratio,
-            'upper_ratio': upper_ratio, 'lower_ratio': lower_ratio}
+            'upper_ratio': upper_ratio, 'lower_ratio': lower_ratio,
+            'prev_close': prev_close, 'shadow_pct': shadow_pct}
 
 
 def sh_time(ts):
