@@ -203,10 +203,16 @@ def _detect_one(sym, bars, full_bars=None):
 
     if lower_ratio >= args.shadow_ratio:
         pin = 'hammer'
+        long_shadow = lower          # 锤子线取下影线
     elif upper_ratio >= args.shadow_ratio:
         pin = 'shooting_star'
+        long_shadow = upper          # 射击之星取上影线
     else:
         return None
+
+    # 相对前一根收盘价的影线幅度 (只记录, 不参与过滤)
+    prev_close = bars[-2]['close']
+    shadow_pct = round(long_shadow / prev_close * 100, 4) if prev_close > 0 else None
         
     return {
         'symbol': sym, 'trade_date': cur['trade_date'], 'bar_time': cur['bar_time'],
@@ -217,7 +223,9 @@ def _detect_one(sym, bars, full_bars=None):
         'lower_ratio': round(lower_ratio, 4), 'range_mult': round(range_mult, 3),
         'avg_prev_range': round(avg_range, 6),
         'vol_ratio': round(vol_ratio, 3) if vol_ratio is not None else None,
-        'avg_prev_vol': round(avg_prev_vol, 2)
+        'avg_prev_vol': round(avg_prev_vol, 2),
+        'prev_close': prev_close,
+        'shadow_pct': shadow_pct
     }
 
 from collections import defaultdict
