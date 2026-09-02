@@ -99,3 +99,41 @@ def test_scan_once_passes_full_bars(monkeypatch):
     kpa.scan_once(['X.TR'])
     assert len(captured) == 1
     assert captured[0]['pin_type'] == 'shooting_star'
+
+
+def _bt(i):
+    return mk_bar(T0 + 60 * i, 0, 0, 0, 0)['bar_time']
+
+
+def test_delayed_recheck_catches_poisoned_baseline(monkeypatch):
+    # 21:09 型: 短窗口基准被脉冲bar(21:05/21:06)污染 -> 首次检测(21:09/21:10)均 None;
+    # 延迟复核用全量历史(含其后新bar)的成熟基准 -> 捕获 21:09
+    quiet_early = [Q(i, 132.5, 132.6, 132.4, 132.5) for i in (-4, -3, -2, -1)]
+    win = [Q(4, 132.4, 132.4, 132.2, 132.2)] + [PULSE] + [
+        Q(6, 135.6, 137.1, 133.0, 135.1),
+        Q(7, 135.7, 135.7, 133.0, 133.0),
+        Q(8, 133.8, 134.0, 133.7, 134.0),
+        Q(9, 133.9, 137.0, 133.3, 134.9),
+        Q(10, 134.6, 138.0, 134.4, 135.3),
+    ]
+    full = quiet_early + win
+
+    class FakeFeed:
+        def poll(self):
+            pass
+
+        def recent_bars(self, sym, within_secs):
+            return win
+
+        def get_closed_bars(self, sym):
+            return full
+
+    kpa._feed = FakeFeed()
+    captured = []
+    monkeypatch.setattr(kpa, '_insert', lambda hits: captured.extend(hits))
+    kpa.scan_once(['X.TR'])
+
+    times = [h['bar_time'] for h in captured]
+    assert _bt(9) in times      # 21:09 被延迟复核捕获 (射击之星)
+    assert _bt(10) not in times  # 21:10 短窗首检仍被脉冲污染, 未误报
+    assert len(captured) == 1

@@ -321,6 +321,14 @@ def scan_once(symbols):
         hit = _detect_one(sym, bars, full)
         if hit:
             hits.append(hit)
+        # 延迟复核: 上一根bar可能因基准被脉冲污染而漏检,
+        # 用全量历史(含其后新bar)的成熟基准再检测一次, _alerted 按 bar 去重
+        if len(bars) >= 3:
+            cur2 = bars[-2]
+            prev2 = [b for b in full if b['_bs'] != cur2['_bs']]
+            hit2 = _detect_one(sym, prev2 + [cur2], full)
+            if hit2:
+                hits.append(hit2)
     _insert(hits)
 
 def main():
