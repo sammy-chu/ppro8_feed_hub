@@ -238,7 +238,8 @@ INSERT_SQL = """
 INSERT INTO market_data.kline_pin_alert_tr (
     symbol, trade_date, bar_time, pin_type, open, high, low, close, volume,
     bar_range, body, upper_shadow, lower_shadow, body_ratio, upper_ratio, lower_ratio,
-    range_mult, avg_prev_range, vol_ratio, avg_prev_vol
+    range_mult, avg_prev_range, vol_ratio, avg_prev_vol,
+    prev_close, shadow_pct
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 """
@@ -265,7 +266,8 @@ def _insert(hits):
          h['open'], h['high'], h['low'], h['close'], h['volume'],
          h['range'], h['body'], h['upper_shadow'], h['lower_shadow'],
          h['body_ratio'], h['upper_ratio'], h['lower_ratio'],
-         h['range_mult'], h['avg_prev_range'], h['vol_ratio'], h['avg_prev_vol'])
+         h['range_mult'], h['avg_prev_range'], h['vol_ratio'], h['avg_prev_vol'],
+         h['prev_close'], h['shadow_pct'])
         for h in new_hits
     ]
     
@@ -279,12 +281,15 @@ def _insert(hits):
         for h in new_hits:
             _stats['alerts'] += 1
             vr = h['vol_ratio']
-            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 实体%.2f 影线比例%.2f",
+            sp = h['shadow_pct']
+            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 实体%.2f 影线比例%.2f 影线幅度%s 前收%.2f",
                            h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
                            h['volume'], h['range_mult'],
                            ('%.1fx' % vr) if vr is not None else 'NA',
                            h['body_ratio'],
-                           h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'])
+                           h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'],
+                           ('%.2f%%' % sp) if sp is not None else 'NA',
+                           h['prev_close'])
     except Exception as e:
         logger.error("写入告警失败: %s", e)
         conn.rollback()
