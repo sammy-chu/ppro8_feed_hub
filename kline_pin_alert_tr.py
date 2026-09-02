@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS market_data.kline_pin_alert_tr (
     body_ratio NUMERIC, upper_ratio NUMERIC, lower_ratio NUMERIC,
     range_mult NUMERIC, avg_prev_range NUMERIC,
     vol_ratio NUMERIC, avg_prev_vol NUMERIC,
-    prev_close NUMERIC, shadow_pct NUMERIC,
+    prev_close NUMERIC, shadow_len NUMERIC,
     detected_at TIMESTAMPTZ DEFAULT NOW(),
     PRIMARY KEY (symbol, trade_date, bar_time)
 );
@@ -124,9 +124,27 @@ ALTER_SQL = """
 ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS vol_ratio NUMERIC;
 ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS avg_prev_vol NUMERIC;
 ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS prev_close NUMERIC;
-ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS shadow_pct NUMERIC;
 DO $$
 BEGIN
+  -- 早期版本曾用 shadow_pct (百分比口径), 现改为影线绝对长度 shadow_len
+  -- 情况1: shadow_pct 存在且 shadow_len 不存在 -> 重命名迁移
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='shadow_pct')
+     AND NOT EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='shadow_len') THEN
+    ALTER TABLE market_data.kline_pin_alert_tr RENAME COLUMN shadow_pct TO shadow_len;
+  END IF;
+  -- 情况2: 两者并存 (中途迁移残留) -> 清理已废弃的 shadow_pct
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='shadow_pct')
+     AND EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
+               AND column_name='shadow_len') THEN
+    ALTER TABLE market_data.kline_pin_alert_tr DROP COLUMN shadow_pct;
+  END IF;
   IF EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_schema='market_data' AND table_name='kline_pin_alert_tr'
                AND column_name='range') THEN
@@ -138,6 +156,7 @@ BEGIN
     ALTER TABLE market_data.kline_pin_alert_tr RENAME COLUMN created_at TO detected_at;
   END IF;
 END $$;
+ALTER TABLE market_data.kline_pin_alert_tr ADD COLUMN IF NOT EXISTS shadow_len NUMERIC;
 """
 
 def ensure_table_exists(conn):
@@ -213,9 +232,9 @@ def _detect_one(sym, bars, full_bars=None):
     else:
         return None
 
-    # 相对前一根收盘价的影线幅度 (只记录, 不参与过滤)
+    # 记录: 长影线绝对长度 (锤子线下影/射击之星上影) + 前一根收盘价 (便于复核)
     prev_close = bars[-2]['close']
-    shadow_pct = round(long_shadow / prev_close * 100, 4) if prev_close > 0 else None
+    shadow_len = round(long_shadow, 6)
         
     return {
         'symbol': sym, 'trade_date': cur['trade_date'], 'bar_time': cur['bar_time'],
@@ -228,7 +247,7 @@ def _detect_one(sym, bars, full_bars=None):
         'vol_ratio': round(vol_ratio, 3) if vol_ratio is not None else None,
         'avg_prev_vol': round(avg_prev_vol, 2),
         'prev_close': prev_close,
-        'shadow_pct': shadow_pct
+        'shadow_len': shadow_len
     }
 
 from collections import defaultdict
@@ -239,7 +258,7 @@ INSERT INTO market_data.kline_pin_alert_tr (
     symbol, trade_date, bar_time, pin_type, open, high, low, close, volume,
     bar_range, body, upper_shadow, lower_shadow, body_ratio, upper_ratio, lower_ratio,
     range_mult, avg_prev_range, vol_ratio, avg_prev_vol,
-    prev_close, shadow_pct
+    prev_close, shadow_len
 ) VALUES %s
 ON CONFLICT (symbol, trade_date, bar_time) DO NOTHING
 """
@@ -267,7 +286,7 @@ def _insert(hits):
          h['range'], h['body'], h['upper_shadow'], h['lower_shadow'],
          h['body_ratio'], h['upper_ratio'], h['lower_ratio'],
          h['range_mult'], h['avg_prev_range'], h['vol_ratio'], h['avg_prev_vol'],
-         h['prev_close'], h['shadow_pct'])
+         h['prev_close'], h['shadow_len'])
         for h in new_hits
     ]
     
@@ -281,14 +300,13 @@ def _insert(hits):
         for h in new_hits:
             _stats['alerts'] += 1
             vr = h['vol_ratio']
-            sp = h['shadow_pct']
-            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 实体%.2f 影线比例%.2f 影线幅度%s 前收%.2f",
+            logger.warning("HIT %s | date=%s time=%s | type=%s vol=%s 振幅倍数%.1fx 量比%s | 实体%.2f 影线比例%.2f 影线长度%.2f 前收%.2f",
                            h['symbol'], h['trade_date'], h['bar_time'], h['pin_type'],
                            h['volume'], h['range_mult'],
                            ('%.1fx' % vr) if vr is not None else 'NA',
                            h['body_ratio'],
                            h['lower_ratio'] if h['pin_type'] == 'hammer' else h['upper_ratio'],
-                           ('%.2f%%' % sp) if sp is not None else 'NA',
+                           h['shadow_len'],
                            h['prev_close'])
     except Exception as e:
         logger.error("写入告警失败: %s", e)
