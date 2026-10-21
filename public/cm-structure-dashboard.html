@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CM Structure Dashboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: #1a1a2e;
+            color: #e0e0e0;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* ── 顶部控制栏 ── */
+        .toolbar {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 8px 16px;
+            background: #16213e;
+            border-bottom: 1px solid #0f3460;
+            height: 48px;
+        }
+        .toolbar label {
+            font-size: 12px;
+            color: #888;
+            margin-right: 4px;
+        }
+        .toolbar select, .toolbar input {
+            background: #0f3460;
+            border: 1px solid #1a4080;
+            color: #e0e0e0;
+            padding: 4px 8px;
+            border-radius: 4px;
+            font-size: 13px;
+        }
+        .toolbar select:focus, .toolbar input:focus {
+            outline: none;
+            border-color: #4cc9f0;
+        }
+        .toolbar .btn {
+            background: #4cc9f0;
+            color: #1a1a2e;
+            border: none;
+            padding: 5px 12px;
+            border-radius: 4px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .toolbar .btn:hover { background: #7dd3fc; }
+        .toolbar .title {
+            font-size: 15px;
+            font-weight: 700;
+            color: #4cc9f0;
+            margin-right: 20px;
+        }
+        .toolbar .spacer { flex: 1; }
+        .toolbar .status {
+            font-size: 11px;
+            color: #666;
+        }
+
+        /* ── 主体布局 ── */
+        .main-container {
+            display: grid;
+            grid-template-columns: 1fr 280px;
+            grid-template-rows: 1fr 240px;
+            height: calc(100vh - 48px);
+        }
+
+        /* 左侧 K线图 */
+        .chart-panel {
+            grid-column: 1;
+            grid-row: 1;
+            background: #1a1a2e;
+            position: relative;
+            overflow: hidden;
+        }
+        #chart-container {
+            width: 100%;
+            height: 100%;
+        }
+
+        /* 右侧 结构面板 */
+        .matrix-panel {
+            grid-column: 2;
+            grid-row: 1;
+            background: #16213e;
+            border-left: 1px solid #0f3460;
+            padding: 12px;
+            overflow-y: auto;
+        }
+        .matrix-panel h3 {
+            font-size: 13px;
+            color: #4cc9f0;
+            margin-bottom: 10px;
+            padding-bottom: 6px;
+            border-bottom: 1px solid #0f3460;
+        }
+
+        /* Structure Panel sections */
+        .sp-section {
+            margin-bottom: 14px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid #0f346044;
+        }
+        .sp-section:last-child {
+            border-bottom: none;
+        }
+        .sp-label {
+            font-size: 10px;
+            color: #666;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 4px;
+        }
+        .sp-value {
+            font-size: 14px;
+            font-weight: 700;
+            color: #e0e0e0;
+        }
+        .sp-trend-UP { color: #34d399; }
+        .sp-trend-DOWN { color: #fb7185; }
+        .sp-trend-RANGE { color: #fbbf24; }
+
+        .sp-levels {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 6px;
+        }
+        .sp-level-item {
+            font-size: 11px;
+        }
+        .sp-level-item .lbl {
+            color: #888;
+            font-size: 10px;
+        }
+        .sp-level-item .val {
+            font-weight: 600;
+            color: #e0e0e0;
+        }
+        .sp-level-item .val.up { color: #34d399; }
+        .sp-level-item .val.down { color: #fb7185; }
+
+        .sp-sequence {
+            font-size: 11px;
+            color: #aaa;
+            font-family: monospace;
+            line-height: 1.6;
+            white-space: pre-line;
+        }
+
+        .sp-event-card {
+            background: #0f3460;
+            border-radius: 4px;
+            padding: 8px 10px;
+            cursor: pointer;
+            transition: background 0.15s;
+        }
+        .sp-event-card:hover {
+            background: #1a4080;
+        }
+        .sp-event-type {
+            font-size: 13px;
+            font-weight: 700;
+        }
+        .sp-event-detail {
+            font-size: 11px;
+            color: #aaa;
+            margin-top: 3px;
+        }
+
+        /* Multi-TF mini matrix */
+        .sp-tf-row {
+            display: flex;
+            align-items: center;
+            padding: 3px 0;
+        }
+        .sp-tf-row .tf {
+            width: 32px;
+            font-size: 11px;
+            font-weight: 600;
+            color: #888;
+        }
+        .sp-tf-row .trend-badge {
+            padding: 1px 6px;
+            border-radius: 3px;
+            font-size: 10px;
+            font-weight: 700;
+            min-width: 44px;
+            text-align: center;
+        }
+        .trend-UP { background: #064e3b; color: #34d399; }
+        .trend-DOWN { background: #4c0519; color: #fb7185; }
+        .trend-RANGE { background: #3b3b00; color: #fbbf24; }
+
+        .ev-BOS { color: #60a5fa; }
+        .ev-CHoCH { color: #f472b6; }
+        .ev-CHoCH_CONFIRM { color: #a78bfa; }
+        .ev-UP { color: #34d399; }
+        .ev-DOWN { color: #fb7185; }
+
+        /* 底部 事件列表 */
+        .events-panel {
+            grid-column: 1 / -1;
+            grid-row: 2;
+            background: #16213e;
+            border-top: 1px solid #0f3460;
+            overflow-y: auto;
+            padding: 8px 16px;
+        }
+        .events-panel h3 {
+            font-size: 13px;
+            color: #4cc9f0;
+            margin-bottom: 8px;
+        }
+        .events-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 11px;
+        }
+        .events-table th {
+            text-align: left;
+            padding: 4px 8px;
+            color: #888;
+            border-bottom: 1px solid #0f3460;
+            font-weight: 600;
+        }
+        .events-table td {
+            padding: 4px 8px;
+            border-bottom: 1px solid #0f346033;
+        }
+        .events-table tr:hover {
+            background: #0f346044;
+        }
+        .events-table .clickable {
+            cursor: pointer;
+            color: #4cc9f0;
+            text-decoration: underline;
+        }
+
+        /* 统计面板 */
+        .stats-bar {
+            display: flex;
+            gap: 16px;
+            margin-bottom: 8px;
+        }
+        .stat-item {
+            font-size: 11px;
+            color: #aaa;
+        }
+        .stat-item span {
+            font-weight: 700;
+            color: #e0e0e0;
+        }
+
+        /* 滚动条 */
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-track { background: #1a1a2e; }
+        ::-webkit-scrollbar-thumb { background: #0f3460; border-radius: 3px; }
+    </style>
+</head>
+<body>
+    <!-- 顶部工具栏 -->
+    <div class="toolbar">
+        <span class="title">CM Structure</span>
+        <label>Symbol</label>
+        <select id="sel-symbol"></select>
+        <label>Timeframe</label>
+        <select id="sel-timeframe">
+            <option value="1m">1m</option>
+            <option value="5m">5m</option>
+            <option value="15m">15m</option>
+            <option value="1h">1h</option>
+        </select>
+        <label>Bars</label>
+        <input type="number" id="inp-limit" value="300" min="50" max="1000" style="width:60px">
+        <label>Display</label>
+        <select id="sel-display-mode">
+            <option value="trading" selected>Trading</option>
+            <option value="structure">Structure</option>
+            <option value="replay">Replay</option>
+        </select>
+        <span style="margin-left:8px;font-size:11px;color:#666;">|</span>
+        <label><input type="checkbox" id="chk-swing" checked style="margin:0 2px"> Swing</label>
+        <label><input type="checkbox" id="chk-events" checked style="margin:0 2px"> Events</label>
+        <label><input type="checkbox" id="chk-gap" checked style="margin:0 2px"> Gap</label>
+        <label><input type="checkbox" id="chk-labels" checked style="margin:0 2px"> Labels</label>
+        <label><input type="checkbox" id="chk-volume" checked style="margin:0 2px"> Vol</label>
+        <button class="btn" id="btn-load">Load</button>
+        <span class="spacer"></span>
+        <span id="structure-header" style="font-size:11px;color:#aaa;"></span>
+        <span class="status" id="status-text">Ready</span>
+    </div>
+
+    <!-- 主体 -->
+    <div class="main-container">
+        <!-- K线图 -->
+        <div class="chart-panel">
+            <div id="chart-container"></div>
+        </div>
+
+        <!-- 右侧结构面板 -->
+        <div class="matrix-panel">
+            <h3>CM Structure</h3>
+            <div id="structure-panel-content">
+                <div style="color:#555; font-size:12px;">Select a symbol to view</div>
+            </div>
+        </div>
+
+        <!-- 底部事件列表 -->
+        <div class="events-panel">
+            <div class="stats-bar" id="stats-bar"></div>
+            <h3>Event Log</h3>
+            <table class="events-table">
+                <thead>
+                    <tr>
+                        <th>Time</th>
+                        <th>TF</th>
+                        <th>Event</th>
+                        <th>Dir</th>
+                        <th>Price</th>
+                        <th>Ref</th>
+                        <th>Break</th>
+                        <th>Break%</th>
+                        <th>Conf</th>
+                        <th>Ref Swing</th>
+                        <th>Replay</th>
+                    </tr>
+                </thead>
+                <tbody id="events-tbody"></tbody>
+            </table>
+        </div>
+    </div>
+
+    <!-- Lightweight Charts CDN -->
+    <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+    <script src="/public/js/cm-structure-dashboard.js"></script>
+</body>
+</html>

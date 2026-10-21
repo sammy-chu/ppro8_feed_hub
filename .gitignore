@@ -1,0 +1,135 @@
+# ========================
+# Python
+# ========================
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# ========================
+# Node.js
+# ========================
+node_modules/
+dashboard/node_modules/
+
+# ========================
+# 市场数据文件
+# ========================
+*.csv
+TR.txt
+csv_pool/
+
+# ========================
+# 日志 & 输出
+# ========================
+*.log
+*.out
+*.err
+logs/
+spool/
+spool_tr/
+spool_bl/
+spool_bg/
+
+# ========================
+# 临时/调试脚本 (_ 前缀)
+# ========================
+_*.py
+_*.txt
+_*.err
+_*.log
+
+# ========================
+# 调试/测试脚本（非正式测试）
+# ========================
+db_test.py
+db_test2.py
+db_test3.py
+db_test4.py
+db_test5.py
+db_test6.py
+test_index.py
+test_sql.py
+
+# ========================
+# 调试/运行输出文本文件
+# ========================
+*_out.txt
+*_result.txt
+*output.txt
+out.txt
+out_v2.txt
+output1.txt
+dry_*.txt
+final_*.txt
+run_*.txt
+status_*.txt
+sub_*.txt
+test_*.txt
+buy_*.txt
+debug_*.txt
+csx_*.txt
+check_*.txt
+alab_*.txt
+tv_methods.txt
+rect_scan_results*.txt
+range_arb_bt_*.txt
+python_out*.txt
+
+# ========================
+# 终端粘贴产生的畸形文件
+# ========================
+;*
+as pd*
+erssami*
+ql = *
+sion_writer.py --*
+sion_writer.py'*
+sed_market_monitor.py --*
+ubprocess;*
+ycopg2
+ter
+h 前*
+
+# ========================
+# 生成的图表/图片
+# ========================
+KLineChart/
+lightweight-charts/
+rect_charts/
+rect_charts*/
+rect_kline_csv/
+rect_kline_csv*/
+range_arb_kline_charts/
+*.png
+
+# ========================
+# 数据目录
+# ========================
+us_afterhours_tv/
+us_daily/
+turkey_daily/
+kapp/
+mes_live/
+mes_live_deploy/
+
+# ========================
+# 进程 PID 文件
+# ========================
+pids.json
+pids_tr.json
+
+# ========================
+# Git diff 文件
+# ========================
+*.diff
+
+# ========================
+# 其他杂项
+# ========================
+export.log
+
+# Durable local detector checkpoints
+rzai.sqlite3*
+microstructure_absorption.sqlite3*
+microstructure_split.sqlite3*
