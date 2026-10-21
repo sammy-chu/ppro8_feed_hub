@@ -53,6 +53,8 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+from l2_raw_recorder import L2RawRecorder
+from hub_subscriptions import SubscriptionManager, load_active_symbols
 
 try:
     import redis
@@ -98,12 +100,25 @@ parser.add_argument('--file',          type=str,   action='append', required=Tru
                     help='股票白名单 txt 文件，可多次传入，例如 --file BL.txt --file TR.txt')
 parser.add_argument('--host',          type=str,   default='127.0.0.1', help='PPro8 host')
 parser.add_argument('--port',          type=int,   default=8080,   help='PPro8 HTTP port')
-parser.add_argument('--udp-port',      type=int,   default=7000,   help='UDP 基础端口(TOS用,L2/L1用+100)')
+parser.add_argument('--udp-port',      type=int,   default=7000,   help='TOS UDP 起始端口；L2/L1 范围按股票数自动分配')
+parser.add_argument('--subscription-retries', type=int, default=3, help='初轮后失败项补订轮数')
+parser.add_argument('--subscription-workers', type=int, default=4, help='订阅工作线程数，每线程复用独立 HTTP Session')
+parser.add_argument('--subscription-report-interval', type=float, default=5, help='异步订阅进度报告间隔秒')
+parser.add_argument('--subscription-active-refresh', type=float, default=30, help='活跃股票优先级刷新间隔秒')
+parser.add_argument('--subscription-active-stale', type=float, default=120, help='活跃股票快照有效期秒')
+parser.add_argument('--subscription-active-burst', type=int, default=9, help='每派发此数量活跃任务后穿插一个普通任务')
+parser.add_argument('--subscription-retry-delay', type=float, default=5, help='补订轮次间隔秒')
+parser.add_argument('--subscription-request-interval', type=float, default=0.01, help='订阅 API 调用最小间隔秒')
+parser.add_argument('--subscription-report', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'subscription_status.json'), help='订阅结果及失败清单 JSON')
 parser.add_argument('--group-size',    type=int,   default=100,    help='每个 UDP 端口订阅的股票数')
 parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 轮询间隔秒')
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--l2-raw-symbol', action='append', default=[],
+                    help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
+parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
+                    help='L2 原始消息 JSONL 根目录')
 parser.add_argument('--redis-host',    type=str,   default='127.0.0.1')
 parser.add_argument('--redis-port',    type=int,   default=6379)
 parser.add_argument('--redis-db',      type=int,   default=0)
@@ -150,6 +165,7 @@ def get_redis() -> 'redis.Redis':
     return redis.Redis(connection_pool=_redis_pool)
 
 _stop = threading.Event()
+_l2_raw_recorder = None
 
 def cleanup_redis_data():
     r = get_redis()
@@ -383,9 +399,10 @@ def _flush_l2l1_buf(buf: list):
         logger.error("[L2/L1] Redis 写入失败: %s", e)
 
 def _on_l2_l1(raw_text: str):
+    received_ns = time.time_ns()
     local_buf = []
-    for line in raw_text.strip().split('\n'):
-        line = line.strip()
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
         if not line or ',Message=L' not in line:
             continue
         try:
@@ -396,6 +413,8 @@ def _on_l2_l1(raw_text: str):
         if not sym:
             continue
         if msg == 'L2':
+            if _l2_raw_recorder is not None:
+                _l2_raw_recorder.record(sym, raw_line, pairs, received_ns)
             try:
                 local_buf.append((
                     'L2', sym, pairs['Side'], pairs['Mmid'],
@@ -471,103 +490,6 @@ _tos_ports: list = []
 _tos_syms:  list = []
 _l2_ports:  list = []
 _l2_syms:   list = []
-
-def subscribe_tos(symbols: list):
-    global _tos_ports, _tos_syms
-    client = get_client()
-    _tos_syms = symbols
-    cur = TOS_UDP_BASE
-    succeeded = 0
-    failed = []
-    for i in range(0, len(symbols), args.group_size):
-        batch = symbols[i: i + args.group_size]
-        started = False
-        for _ in range(10):
-            if client.start_udp_listener(udp_port=cur, callback=_on_tos):
-                started = True
-                break
-            logger.warning("[TOS] 端口 %d 绑定失败，尝试 %d...", cur, cur + 1)
-            cur += 1
-        if not started:
-            logger.error("[TOS] 连续 10 个端口绑定失败，跳过本批次 %d 只: %s", len(batch), batch)
-            failed.extend(batch)
-            continue
-        logger.info("[TOS] 端口 %d  %d 只", cur, len(batch))
-        for j, sym in enumerate(batch):
-            try:
-                resp = client.register_feed(
-                    RegisterRequest(symbol=sym, feedtype=FeedType.TOS, region=None))
-                if resp.success:
-                    client.set_output(SetOutputRequest(
-                        symbol=sym, feedtype=FeedType.TOS,
-                        output=cur, status=OutputStatus.ON, region=None))
-                    succeeded += 1
-                else:
-                    failed.append(sym)
-                    logger.warning("[TOS] register_feed 返回失败: %s  resp=%s", sym, resp)
-            except Exception as e:
-                failed.append(sym)
-                logger.warning("[TOS] 注册异常: %s  %s: %s", sym, type(e).__name__, e)
-            if (j + 1) % 20 == 0:
-                time.sleep(0.05)
-        _tos_ports.append(cur)
-        cur += 1
-        time.sleep(0.1)
-    logger.info("[TOS] 订阅完成 %d/%d 只成功", succeeded, len(symbols))
-    if failed:
-        logger.warning("[TOS] %d 只订阅失败: %s", len(failed),
-                        ', '.join(failed[:50]) + (' ...' if len(failed) > 50 else ''))
-
-def subscribe_l2(symbols: list):
-    global _l2_ports, _l2_syms
-    client = get_client()
-    _l2_syms = symbols
-    cur = L2_UDP_BASE
-    succeeded = 0
-    failed = []
-    for i in range(0, len(symbols), args.group_size):
-        batch = symbols[i: i + args.group_size]
-        started = False
-        for _ in range(10):
-            if client.start_udp_listener(udp_port=cur, callback=_on_l2_l1):
-                started = True
-                break
-            logger.warning("[L2] 端口 %d 绑定失败，尝试 %d...", cur, cur + 1)
-            cur += 1
-        if not started:
-            logger.error("[L2] 连续 10 个端口绑定失败，跳过本批次 %d 只: %s", len(batch), batch)
-            failed.extend(batch)
-            continue
-        logger.info("[L2] 端口 %d  %d 只", cur, len(batch))
-        for j, sym in enumerate(batch):
-            ok = True
-            try:
-                for ft in (FeedType.L2, FeedType.L1):
-                    resp = client.register_feed(
-                        RegisterRequest(symbol=sym, feedtype=ft, region=None))
-                    if resp.success:
-                        client.set_output(SetOutputRequest(
-                            symbol=sym, feedtype=ft,
-                            output=cur, status=OutputStatus.ON, region=None))
-                    else:
-                        ok = False
-                        logger.warning("[L2] register_feed(%s) 返回失败: %s  resp=%s", ft, sym, resp)
-            except Exception as e:
-                ok = False
-                logger.warning("[L2] 注册异常: %s  %s: %s", sym, type(e).__name__, e)
-            if ok:
-                succeeded += 1
-            else:
-                failed.append(sym)
-            if (j + 1) % 20 == 0:
-                time.sleep(0.05)
-        _l2_ports.append(cur)
-        cur += 1
-        time.sleep(0.1)
-    logger.info("[L2] 订阅完成 %d/%d 只成功", succeeded, len(symbols))
-    if failed:
-        logger.warning("[L2] %d 只订阅失败: %s", len(failed),
-                        ', '.join(failed[:50]) + (' ...' if len(failed) > 50 else ''))
 
 def unsubscribe_tos():
     """退出时只停 UDP 监听、释放本地端口。
@@ -686,9 +608,30 @@ signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT,  _handle_signal)
 
 def main():
+    global _l2_raw_recorder, L2_UDP_BASE
     symbols = load_symbols()
     if not symbols:
         sys.exit(1)
+
+    activity_redis = redis.Redis(host=args.redis_host, port=args.redis_port,
+        db=args.redis_db, password=args.redis_password, decode_responses=True,
+        socket_connect_timeout=5, socket_timeout=5)
+
+    subscriptions = SubscriptionManager(
+        get_client(), symbols, args.group_size, TOS_UDP_BASE,
+        {'tos': _on_tos, 'l2': _on_l2_l1}, _stop, args.subscription_report,
+        {'tos': _tos_ports, 'l2': _l2_ports},
+        retry_rounds=args.subscription_retries,
+        retry_delay=args.subscription_retry_delay,
+        request_interval=args.subscription_request_interval,
+        workers=args.subscription_workers,
+        report_interval=args.subscription_report_interval,
+        priority_symbols=args.l2_raw_symbol,
+        activity_loader=lambda: load_active_symbols(activity_redis, symbols, PFX, args.subscription_active_stale),
+        activity_refresh=args.subscription_active_refresh,
+        active_burst=args.subscription_active_burst)
+    L2_UDP_BASE = subscriptions.ranges['l2'][0]
+    logger.info('UDP port ranges: %s', subscriptions.ranges)
 
     logger.info("PPro8: %s", BASE_URL)
     logger.info("Redis: %s:%d/%d  前缀=%s", args.redis_host, args.redis_port,
@@ -705,6 +648,12 @@ def main():
         sys.exit(1)
 
     # 验证 PPro8 连接
+    # Preserve scheduling hints before startup cleanup removes Redis snapshots.
+    try:
+        subscriptions.promote_active(load_active_symbols(activity_redis, symbols, PFX, args.subscription_active_stale))
+        logger.info('Initial active priority symbols: %d', len(subscriptions.active_symbols))
+    except Exception as exc:
+        logger.warning('Initial active priority unavailable; using whitelist order: %s', exc)
     cleanup_redis_data()
     test = _http_get(f"{BASE_URL}/", 3.0)
     if test is None:
@@ -712,10 +661,16 @@ def main():
         sys.exit(1)
     logger.info("PPro8 连接成功")
     logger.info("[启动] TOS 来源标识 src=%s", _SRC)
+    if args.l2_raw_symbol:
+        selected = {s.upper() for s in args.l2_raw_symbol}
+        missing = selected - {s.upper() for s in symbols}
+        if missing:
+            raise ValueError(f'L2 raw recording symbols not subscribed: {sorted(missing)}')
+        _l2_raw_recorder = L2RawRecorder(args.l2_raw_output, selected)
+        logger.info('L2 raw recording: symbols=%s output=%s', sorted(selected), args.l2_raw_output)
 
     threads = [
-        threading.Thread(target=subscribe_tos, args=(symbols,), daemon=True, name='SubTOS'),
-        threading.Thread(target=subscribe_l2,  args=(symbols,), daemon=True, name='SubL2'),
+        threading.Thread(target=subscriptions.run, daemon=True, name='Subscriptions'),
         threading.Thread(target=_lv1_loop,     args=(symbols,), daemon=True, name='Lv1Loop'),
         threading.Thread(target=_tos_flush_timer,               daemon=True, name='TosFlush'),
         threading.Thread(target=_l2l1_flush_timer,              daemon=True, name='L2L1Flush'),
@@ -728,11 +683,17 @@ def main():
     try:
         while not _stop.is_set():
             time.sleep(1)
+            if _l2_raw_recorder is not None:
+                _l2_raw_recorder.check_health()
     finally:
         _stop.set()
+        threads[0].join()
+        activity_redis.close()
         logger.info("退订中...")
         unsubscribe_tos()
         unsubscribe_l2()
+        if _l2_raw_recorder is not None:
+            _l2_raw_recorder.close()
         try:
             get_redis().delete(f"{PFX}:hub:heartbeat")
         except Exception:

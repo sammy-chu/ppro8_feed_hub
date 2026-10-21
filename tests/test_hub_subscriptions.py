@@ -1,0 +1,346 @@
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch, MagicMock
+
+from hub_subscriptions import SubscriptionManager, response_ok, load_active_symbols
+from ppro8_client import PPro8Client
+
+
+def response(ok=True, content='OK'):
+    return SimpleNamespace(success=ok, content=content, status_code=200 if ok else 500)
+
+
+class Client:
+    def __init__(self):
+        self.listeners = {}
+        self.reg = []
+        self.outputs = []
+        self.fail_register = set()
+        self.fail_output = set()
+        self.occupied = set()
+        self.bind_failures = 0
+
+    def start_udp_listener(self, port, callback):
+        if self.bind_failures:
+            self.bind_failures -= 1
+            return False
+        if port in self.occupied or port in self.listeners:
+            return False
+        self.listeners[port] = callback
+        return True
+
+    def register_feed(self, req):
+        key = (req.symbol, req.feedtype.value)
+        self.reg.append(key)
+        if key in self.fail_register:
+            self.fail_register.remove(key)
+            return response(False)
+        return response()
+
+    def set_output(self, req):
+        key = (req.symbol, req.feedtype.value)
+        self.outputs.append((key, req.output))
+        if key in self.fail_output:
+            self.fail_output.remove(key)
+            return response(True, '<Response success="false"/>')
+        return response()
+
+
+class SubscriptionTests(unittest.TestCase):
+    def manager(self, folder, client, symbols=None, **kw):
+        return SubscriptionManager(client, symbols or ['A.BL', 'B.BL'], 100, 7000,
+            {'tos': 'tos_callback', 'l2': 'l2_callback'}, threading.Event(),
+            Path(folder)/'status.json', {'tos': [], 'l2': []}, retry_delay=kw.pop('retry_delay', 0),
+            request_interval=0, **kw)
+
+    def test_full_universe_nonoverlapping_ports(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            client.occupied = {7000, 7273}
+            manager = self.manager(folder, client, [f'S{i}.BL' for i in range(17286)])
+            self.assertEqual(manager.ranges['l2'][0], 7273)
+            manager.run()
+            report = json.loads((Path(folder)/'status.json').read_text())
+            self.assertEqual(report['summary']['configured'], 17286*3)
+            self.assertEqual(report['summary']['pending'], 0)
+            self.assertEqual(len(client.listeners), 346)
+            self.assertLess((Path(folder)/'status.json').stat().st_size, 1_000_000)
+            for (symbol, ft), port in client.outputs:
+                self.assertEqual(client.listeners[port], 'tos_callback' if ft == 'TOS' else 'l2_callback')
+
+    def test_retry_only_failed_stage(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            client.fail_register.add(('A.BL', 'TOS'))
+            client.fail_output.add(('B.BL', 'L2'))
+            manager = self.manager(folder, client)
+            manager.run()
+            self.assertEqual(client.reg.count(('A.BL', 'TOS')), 2)
+            self.assertEqual(client.reg.count(('B.BL', 'L2')), 1)
+            self.assertEqual(sum(key==('B.BL','L2') for key, _ in client.outputs), 2)
+            self.assertEqual(client.reg.count(('B.BL', 'L1')), 1)
+            self.assertTrue(all(t['output'] for b in manager.batches for t in b['tasks']))
+
+    def test_failed_bind_is_retried(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            client.bind_failures = 100
+            manager = self.manager(folder, client)
+            manager.run()
+            self.assertTrue(all(t['output'] for b in manager.batches for t in b['tasks']))
+
+    def test_exhausted_failure_report(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            client.fail_output.add(('A.BL', 'TOS'))
+            manager = self.manager(folder, client, retry_rounds=0)
+            manager.run()
+            report = json.loads((Path(folder)/'status.json').read_text())
+            self.assertEqual(report['summary']['pending'], 1)
+            failed = report['failures'][0]
+            self.assertTrue(failed['registered'])
+            self.assertFalse(failed['output'])
+            self.assertIn('SetOutput', failed['error'])
+
+    def test_stop_prevents_requests(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client)
+            manager.stop.set()
+            manager.run()
+            self.assertFalse(client.reg)
+            self.assertEqual(json.loads((Path(folder)/'status.json').read_text())['state'], 'stopped')
+
+    def test_network_exception_is_retried(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            original = client.register_feed
+            attempts = []
+            def flaky(req):
+                if not attempts:
+                    attempts.append(1)
+                    raise OSError('temporary network failure')
+                return original(req)
+            client.register_feed = flaky
+            manager = self.manager(folder, client)
+            manager.run()
+            self.assertTrue(all(t['output'] for b in manager.batches for t in b['tasks']))
+
+    def test_failed_bind_closes_socket(self):
+        sock = MagicMock()
+        sock.bind.side_effect = OSError('port busy')
+        with patch('ppro8_client.socket.socket', return_value=sock):
+            client = PPro8Client()
+            self.assertFalse(client.start_udp_listener(7000, lambda _: None))
+            sock.close.assert_called_once()
+
+    def test_concurrency_order_and_worker_session_cleanup(self):
+        class ConcurrentClient(Client):
+            def __init__(self):
+                super().__init__()
+                self.local = threading.local()
+                self.lock = threading.Lock()
+                self.sessions = []
+                self.active = self.peak = 0
+                self.seen = {}
+                self.barrier = threading.Barrier(3)
+
+            def open_thread_http_session(self):
+                session = MagicMock()
+                self.local.session = session
+                with self.lock:
+                    self.sessions.append(session)
+                return session
+
+            def register_feed(self, req):
+                key = (req.symbol, req.feedtype.value)
+                with self.lock:
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
+                    self.seen[key] = self.local.session
+                self.barrier.wait(timeout=5)
+                with self.lock:
+                    self.active -= 1
+                return super().register_feed(req)
+
+            def set_output(self, req):
+                key = (req.symbol, req.feedtype.value)
+                assert key in self.seen
+                assert self.seen[key] is self.local.session
+                return super().set_output(req)
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = ConcurrentClient()
+            manager = self.manager(folder, client, workers=3)
+            manager.run()
+            self.assertIsNone(manager.errors)
+            self.assertEqual(client.peak, 3)
+            self.assertEqual(len(client.sessions), 3)
+            for session in client.sessions:
+                session.close.assert_called_once()
+
+    def test_http_sessions_reused_and_isolated_between_threads(self):
+        sessions = []
+        lock = threading.Lock()
+        barrier = threading.Barrier(3)
+        class Session:
+            def __init__(self):
+                self.owner = threading.get_ident()
+                self.calls = 0
+                with lock:
+                    sessions.append(self)
+            def get(self, url, **kw):
+                assert self.owner == threading.get_ident()
+                self.calls += 1
+                return SimpleNamespace(status_code=200, text='OK')
+            def close(self):
+                pass
+        client = PPro8Client()
+        def work():
+            barrier.wait(timeout=5)
+            assert client._http_get('Register?symbol=A').success
+            assert client._http_get('SetOutput?symbol=A').success
+        with patch('ppro8_client.requests.Session', Session), patch('ppro8_client.requests.get') as unpooled:
+            with ThreadPoolExecutor(max_workers=3, initializer=client.open_thread_http_session) as pool:
+                futures = [pool.submit(work) for _ in range(3)]
+                for f in futures:
+                    f.result()
+            self.assertEqual(len(sessions), 3)
+            self.assertEqual([s.calls for s in sessions], [2, 2, 2])
+            unpooled.assert_not_called()
+
+    def test_slow_report_does_not_block_subscription(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client)
+            entered, release, configured = threading.Event(), threading.Event(), threading.Event()
+            write = manager.save_report
+            def slow_report():
+                entered.set()
+                release.wait(timeout=5)
+                return write()
+            manager.save_report = slow_report
+            original = client.set_output
+            def output(req):
+                result = original(req)
+                if len(client.outputs) == 6:
+                    configured.set()
+                return result
+            client.set_output = output
+            thread = threading.Thread(target=manager.run)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(configured.wait(5), 'disk reporter blocked subscription requests')
+            finally:
+                release.set()
+                thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNone(manager.errors)
+
+    def test_explicit_api_errors_and_port_validation(self):
+        for content in ('Error: bad symbol', '{"success": false}', '<Response><Error>bad</Error></Response>',
+                        '<Response status="failed"/>', '<Response><Status>failed</Status></Response>'):
+            self.assertFalse(response_ok(response(True, content)), content)
+        self.assertTrue(response_ok(response()))
+        with self.assertRaises(ValueError):
+            SubscriptionManager(Client(), ['A'], 0, 7000, {}, threading.Event(), 'unused', {})
+        with self.assertRaises(ValueError):
+            SubscriptionManager(Client(), ['A'], 100, 65530, {}, threading.Event(), 'unused', {})
+
+    def test_priority_order_and_stable_mapping(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client, ['A.BL','B.BL','C.BL'], workers=1,
+                                   priority_symbols=['C.BL'], active_symbols=['B.BL'])
+            expected = [(b['lane'],t['symbol'],b['planned_port']) for b in manager.batches for t in b['tasks']]
+            other = self.manager(folder, Client(), ['A.BL','B.BL','C.BL'], workers=1)
+            self.assertEqual(expected, [(b['lane'],t['symbol'],b['planned_port']) for b in other.batches for t in b['tasks']])
+            manager.run()
+            self.assertEqual([s for s,ft in client.reg], ['C.BL']*3+['B.BL']*3+['A.BL']*3)
+            self.assertEqual([ft for s,ft in client.reg[:3]], ['TOS','L2','L1'])
+            report=json.loads((Path(folder)/'status.json').read_text())
+            self.assertEqual(report['priority_summary']['P0']['configured'],3)
+
+    def test_fairness_serves_background(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client=Client()
+            manager=self.manager(folder,client,['A.BL','B.BL','C.BL'],workers=1,
+                                 active_symbols=['A.BL','B.BL'],active_burst=3)
+            manager.run()
+            self.assertEqual(client.reg[3][0],'C.BL')
+            self.assertEqual(len(set(client.reg)),9)
+
+    def test_dynamic_promotion_no_duplicates(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client=Client()
+            manager=self.manager(folder,client,['A.BL','C.BL','B.BL'],workers=1)
+            register=client.register_feed
+            def promote(req):
+                if not client.reg:
+                    manager.promote_active(['B.BL'])
+                return register(req)
+            client.register_feed=promote
+            manager.run()
+            self.assertEqual(client.reg[0],('A.BL','TOS'))
+            self.assertEqual([s for s,ft in client.reg[1:4]],['B.BL']*3)
+            self.assertEqual(len(client.reg),len(set(client.reg)))
+
+    def test_delayed_priority_retry_before_background_finishes(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client=Client()
+            client.fail_register.add(('A.BL','TOS'))
+            manager=self.manager(folder,client,['A.BL','B.BL','C.BL'],workers=1,
+                                 priority_symbols=['A.BL'],retry_delay=0.015)
+            register=client.register_feed
+            def slow(req):
+                time.sleep(0.01)
+                return register(req)
+            client.register_feed=slow
+            manager.run()
+            occurrences=[i for i,k in enumerate(client.reg) if k==('A.BL','TOS')]
+            self.assertEqual(len(occurrences),2)
+            self.assertLess(occurrences[1],len(client.reg)-3)
+
+    def test_active_loader_rejects_missing_stale_future_and_bad_values(self):
+        client=MagicMock()
+        client.pipeline.return_value.execute.return_value=[
+            ['100','1'], ['0','100'], ['110','2'], [None,None], ['100','bad'], ['100','0']]
+        with patch('hub_subscriptions.time.time',return_value=105):
+            self.assertEqual(load_active_symbols(client,list('ABCDEF'),stale_seconds=10),{'A'})
+
+    def test_background_activity_refresh_promotes_new_symbol(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client=Client()
+            original=client.register_feed
+            def slow(req):
+                time.sleep(0.02)
+                return original(req)
+            client.register_feed=slow
+            manager=self.manager(folder,client,['A.BL','B.BL','C.BL'],workers=1,
+                                 activity_loader=lambda:{'C.BL'},activity_refresh=0.005)
+            manager.run()
+            self.assertEqual(client.reg[0][0],'A.BL')
+            self.assertEqual(client.reg[1][0],'C.BL')
+            self.assertIsNotNone(manager.activity_updated_at)
+            self.assertEqual(len(client.reg),9)
+
+    def test_exhausted_listener_does_not_loop_forever(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client=Client()
+            client.bind_failures=100000
+            manager=self.manager(folder,client,retry_rounds=1)
+            manager.run()
+            self.assertEqual(len(client.reg),0)
+            self.assertTrue(all(t['exhausted'] for _,t in manager._items))
+            self.assertEqual(sum(b['bind_attempts'] for b in manager.batches),4)
+
+
+if __name__ == '__main__':
+    unittest.main()

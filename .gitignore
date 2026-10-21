@@ -112,12 +112,14 @@ turkey_daily/
 kapp/
 mes_live/
 mes_live_deploy/
+market_archive/
 
 # ========================
 # 进程 PID 文件
 # ========================
 pids.json
 pids_tr.json
+*.pid
 
 # ========================
 # Git diff 文件

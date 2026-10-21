@@ -1,0 +1,441 @@
+"""Port planning and bounded, resumable-in-process feed subscription retries."""
+import json
+import logging
+import os
+from pathlib import Path
+import time
+import threading
+import heapq
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import xml.etree.ElementTree as ET
+
+from ppro8_models import FeedType, OutputStatus, RegisterRequest, SetOutputRequest
+
+LOG = logging.getLogger(__name__)
+
+
+def load_active_symbols(redis_client, symbols, prefix='ppro8', stale_seconds=120):
+    """Use fresh Redis snapshots only; no database or source subscriptions."""
+    if stale_seconds <= 0:
+        raise ValueError('Active snapshot validity must be positive')
+    active = set()
+    now = time.time()
+    for offset in range(0, len(symbols), 500):
+        batch = symbols[offset:offset+500]
+        pipe = redis_client.pipeline(transaction=False)
+        for symbol in batch:
+            pipe.hmget(f'{prefix}:lv1:{symbol}', 'ts', 'volume')
+        for symbol, values in zip(batch, pipe.execute()):
+            try:
+                ts, volume = map(float, values)
+                if 0 <= now-ts <= stale_seconds and volume > 0:
+                    active.add(symbol)
+            except (ValueError, TypeError):
+                continue
+    return active
+
+
+def response_ok(response):
+    if not response or not response.success:
+        return False
+    # The client treats any HTTP 200 as success. Honor explicit API failures too.
+    content = (response.content or '').strip()
+    try:
+        obj = json.loads(content)
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if key.lower() == 'success' and str(value).lower() in ('false', '0'):
+                    return False
+                if key.lower() in ('error', 'error_message') and value:
+                    return False
+                if key.lower() in ('status', 'result') and str(value).lower() in ('error', 'failed', 'failure'):
+                    return False
+    except (ValueError, TypeError):
+        pass
+    try:
+        root = ET.fromstring(content)
+        for node in root.iter():
+            tag = node.tag.rsplit('}', 1)[-1].lower()
+            text = (node.text or '').strip().lower()
+            if tag == 'error' and (text or node.attrib):
+                return False
+            if tag == 'success' and text in ('false', '0'):
+                return False
+            if tag in ('status', 'result') and text in ('error', 'failed', 'failure'):
+                return False
+            for key, value in node.attrib.items():
+                if key.lower() == 'success' and value.lower() in ('false', '0'):
+                    return False
+                if key.lower() in ('status', 'result') and value.lower() in ('error', 'failed', 'failure'):
+                    return False
+    except ET.ParseError:
+        pass
+    return not content.lower().startswith(('error', 'failed', 'failure'))
+
+
+class SubscriptionManager:
+    def __init__(self, client, symbols, group_size, base_port, callbacks, stop,
+                 report_path, ports, retry_rounds=3, retry_delay=5,
+                 request_interval=0.01, workers=4, report_interval=5, priority_symbols=(), active_symbols=(),
+                 activity_loader=None, activity_refresh=30, active_burst=9):
+        if group_size < 1 or retry_rounds < 0 or retry_delay < 0 or request_interval < 0 or workers < 1 or report_interval <= 0 or activity_refresh <= 0 or active_burst < 1:
+            raise ValueError('Invalid subscription limits')
+        count = (len(symbols) + group_size - 1) // group_size
+        # Reserve 100 spare TOS ports. L2 starts beyond the entire TOS range.
+        l2_base = base_port + max(100, count + 100)
+        if base_port < 1 or l2_base + count - 1 > 65535:
+            raise ValueError('UDP port plan exceeds 1..65535')
+        self.ranges = {'tos': (base_port, l2_base - 1), 'l2': (l2_base, 65535)}
+        self.next_ports = {name: bounds[0] for name, bounds in self.ranges.items()}
+        self.client, self.stop, self.report_path = client, stop, Path(report_path)
+        self.callbacks, self.ports = callbacks, ports
+        self.retry_rounds, self.retry_delay = retry_rounds, retry_delay
+        self.request_interval = request_interval
+        self.workers, self.report_interval = workers, report_interval
+        self._state_lock = threading.RLock()
+        self._rate_lock = threading.Lock()
+        self._report_stop = threading.Event()
+        self._report_error = None
+        self._sessions = []
+        self._state, self._round = 'starting', 0
+        self.last_request = 0
+        self.last_report = time.monotonic()
+        self._progress_sample = (time.monotonic(), 0)
+        self.priority_symbols = {s.upper() for s in priority_symbols}
+        self.active_symbols = {s.upper() for s in active_symbols}
+        self.activity_loader, self.activity_refresh = activity_loader, activity_refresh
+        self.active_burst, self._active_streak = active_burst, 0
+        self.activity_updated_at = None
+        self.activity_error = None
+        self._ready = [[], [], []]
+        self._delayed = []
+        self._wake = threading.Event()
+        self.batches = []
+        self.errors = None
+        for i in range(0, len(symbols), group_size):
+            for lane, feedtypes in [('tos', [FeedType.TOS]), ('l2', [FeedType.L2, FeedType.L1])]:
+                self.batches.append(dict(lane=lane, port=None, bind_error=None, tasks=[
+                    dict(symbol=s, feedtype=ft.value, registered=False, output=False,
+                         attempts=0, error=None)
+                    for s in symbols[i:i+group_size] for ft in feedtypes]))
+
+        order = {s: i for i, s in enumerate(symbols)}
+        feed_order = {FeedType.TOS.value: 0, FeedType.L2.value: 1, FeedType.L1.value: 2}
+        self._items = []
+        lane_indices = {'tos': 0, 'l2': 0}
+        for batch in self.batches:
+            batch['planned_port'] = self.ranges[batch['lane']][0] + lane_indices[batch['lane']]
+            lane_indices[batch['lane']] += 1
+            batch['bind_attempts'] = 0
+            batch['bind_ready_at'] = 0
+            for task in batch['tasks']:
+                task['priority'] = self._priority(task['symbol'])
+                task['rank'] = order[task['symbol']]*3 + feed_order[task['feedtype']]
+                task['generation'] = 0
+                task['queued'] = False
+                task['exhausted'] = False
+                task['index'] = len(self._items)
+                self._items.append((batch, task))
+                self._enqueue(task)
+        self._spare_start = {lane: low+count for lane, (low, high) in self.ranges.items()}
+        self.next_ports = dict(self._spare_start)
+
+    def _priority(self, symbol):
+        return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
+
+    def _enqueue(self, task, ready_at=0):
+        task['generation'] += 1
+        task['queued'] = True
+        entry = (task['rank'], task['index'], task['generation'])
+        if ready_at > time.monotonic():
+            heapq.heappush(self._delayed, (ready_at, entry))
+        else:
+            heapq.heappush(self._ready[task['priority']], entry)
+
+    def promote_active(self, symbols):
+        with self._state_lock:
+            self.active_symbols.update(s.upper() for s in symbols)
+            self.activity_updated_at = time.time()
+            self.activity_error = None
+            for _, task in self._items:
+                if task['priority'] == 2 and task['symbol'] in self.active_symbols:
+                    task['priority'] = 1
+                    if task['queued']:
+                        # Ready entries can be invalidated; delayed entries retain their cooldown.
+                        if task.get('ready_at', 0) <= time.monotonic():
+                            self._enqueue(task)
+            self._wake.set()
+
+    def _take_ready(self):
+        now = time.monotonic()
+        while self._delayed and self._delayed[0][0] <= now:
+            _, entry = heapq.heappop(self._delayed)
+            task = self._items[entry[1]][1]
+            if task['generation'] == entry[2] and task['queued']:
+                heapq.heappush(self._ready[task['priority']], entry)
+        for priority in range(3):
+            queue = self._ready[priority]
+            while queue:
+                _, index, generation = queue[0]
+                task = self._items[index][1]
+                if task['generation'] != generation or not task['queued'] or task['priority'] != priority:
+                    heapq.heappop(queue)
+                else:
+                    break
+        if self._ready[0]:
+            priority = 0
+        elif self._ready[2] and (not self._ready[1] or self._active_streak >= self.active_burst):
+            priority = 2
+            self._active_streak = 0
+        elif self._ready[1]:
+            priority = 1
+            self._active_streak += 1
+        else:
+            return None
+        _, index, _ = heapq.heappop(self._ready[priority])
+        batch, task = self._items[index]
+        task['queued'] = False
+        return batch, task
+
+    def _activity_loop(self):
+        while not self._report_stop.wait(self.activity_refresh):
+            try:
+                self.promote_active(self.activity_loader())
+            except Exception as exc:
+                self.activity_error = str(exc)
+                LOG.warning('Active symbol refresh failed: %s', exc)
+
+    def _bind(self, batch):
+        lane = batch['lane']
+        low, high = self.ranges[lane]
+        spare = self._spare_start[lane]
+        # Bound each attempt; retain the batch for subsequent retry rounds.
+        candidate = batch['planned_port']
+        for _ in range(min(100, high-low+1)):
+            if self.stop.is_set():
+                return False
+            try:
+                bound = self.client.start_udp_listener(candidate, self.callbacks[lane])
+            except Exception as exc:
+                LOG.warning('UDP %d bind failed: %s', candidate, exc)
+                bound = False
+            if bound:
+                batch['port'] = candidate
+                batch['bind_error'] = None
+                self.ports[lane].append(candidate)
+                if candidate >= spare:
+                    self.next_ports[lane] = spare if candidate == high else candidate+1
+                return True
+            if spare > high:
+                break
+            candidate = self.next_ports[lane] if candidate == batch['planned_port'] else (spare if candidate == high else candidate+1)
+        self.next_ports[lane] = candidate
+        batch['bind_error'] = 'No listener bound; will retry within assigned port range'
+        LOG.error('%s listener unavailable; %d feed subscriptions pending', lane, len(batch['tasks']))
+        return False
+
+    def _worker_init(self):
+        if hasattr(self.client, 'open_thread_http_session'):
+            session = self.client.open_thread_http_session()
+            with self._state_lock:
+                self._sessions.append(session)
+
+    def _request(self, method, request):
+        # Global rate gate; network I/O happens outside the lock.
+        with self._rate_lock:
+            delay = max(0, self.request_interval-(time.monotonic()-self.last_request))
+            if self.stop.wait(delay):
+                return None
+            self.last_request = time.monotonic()
+        return method(request)
+
+    def _subscribe(self, batch, task):
+        if self.stop.is_set():
+            return
+        with self._state_lock:
+            task['attempts'] += 1
+            self._round = max(self._round, task['attempts']-1)
+            task['active'] = True
+        stage = 'Register'
+        try:
+            ft = FeedType(task['feedtype'])
+            if not task['registered']:
+                result = self._request(self.client.register_feed,
+                    RegisterRequest(symbol=task['symbol'], feedtype=ft, region=None))
+                if self.stop.is_set():
+                    return
+                if not response_ok(result):
+                    raise RuntimeError(f'Register rejected: {getattr(result, "status_code", None)} {str(getattr(result, "content", ""))[:200]}')
+                with self._state_lock:
+                    task['registered'] = True
+            stage = 'SetOutput'
+            if self.stop.is_set():
+                return
+            result = self._request(self.client.set_output, SetOutputRequest(
+                symbol=task['symbol'], feedtype=ft, output=batch['port'],
+                status=OutputStatus.ON, region=None))
+            if self.stop.is_set():
+                return
+            if not response_ok(result):
+                raise RuntimeError(f'SetOutput rejected: {getattr(result, "status_code", None)} {str(getattr(result, "content", ""))[:200]}')
+            with self._state_lock:
+                task['output'], task['error'] = True, None
+        except Exception as exc:
+            with self._state_lock:
+                task['error'] = f'{stage}: {exc}'
+            LOG.warning('%s %s %s', task['symbol'], task['feedtype'], task['error'])
+        finally:
+            with self._state_lock:
+                task['active'] = False
+
+    def _report_loop(self):
+        try:
+            while not self._report_stop.is_set():
+                self.save_report()
+                self._report_stop.wait(self.report_interval)
+            self.save_report()
+        except Exception as exc:
+            self._report_error = exc
+            self.stop.set()
+            LOG.exception('Subscription report writer failed')
+
+    def run(self):
+        reporter = threading.Thread(target=self._report_loop, name='SubscriptionReport', daemon=True)
+        reporter.start()
+        activity = None
+        try:
+            activity = None
+            if self.activity_loader is not None:
+                activity = threading.Thread(target=self._activity_loop, name='SubscriptionActivity', daemon=True)
+                activity.start()
+            with self._state_lock:
+                self._state = 'running'
+            with ThreadPoolExecutor(max_workers=self.workers, initializer=self._worker_init,
+                                    thread_name_prefix='Subscribe') as pool:
+                pending = {}
+                while not self.stop.is_set():
+                    for future in list(pending):
+                        if future.done():
+                            batch, task = pending.pop(future)
+                            future.result()
+                            with self._state_lock:
+                                if not task['output']:
+                                    task['exhausted'] = task['attempts'] >= self.retry_rounds+1
+                                    if not task['exhausted']:
+                                        task['ready_at'] = time.monotonic()+self.retry_delay
+                                        self._enqueue(task, task['ready_at'])
+                    while len(pending) < self.workers and not self.stop.is_set():
+                        with self._state_lock:
+                            item = self._take_ready()
+                        if item is None:
+                            break
+                        batch, task = item
+                        if batch['port'] is None:
+                            now = time.monotonic()
+                            if now < batch['bind_ready_at']:
+                                with self._state_lock:
+                                    task['ready_at'] = batch['bind_ready_at']
+                                    self._enqueue(task, task['ready_at'])
+                                continue
+                            with self._state_lock:
+                                bound = False
+                                if batch['bind_attempts'] < self.retry_rounds+1:
+                                    batch['bind_attempts'] += 1
+                                    bound = self._bind(batch)
+                                if not bound:
+                                    batch['bind_ready_at'] = now+self.retry_delay
+                                    if batch['bind_attempts'] >= self.retry_rounds+1:
+                                        task['error'] = 'Listener: '+str(batch['bind_error'])
+                                        task['exhausted'] = True
+                                    else:
+                                        task['ready_at'] = batch['bind_ready_at']
+                                        self._enqueue(task, task['ready_at'])
+                                    continue
+                        pending[pool.submit(self._subscribe, batch, task)] = item
+                    with self._state_lock:
+                        queued = any(self._ready) or bool(self._delayed)
+                    if not pending and not queued:
+                        break
+                    if pending:
+                        wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    else:
+                        self._wake.wait(0.1)
+                        self._wake.clear()
+                # Drain in-flight requests before sessions and listeners are closed.
+                for future in pending:
+                    future.result()
+            with self._state_lock:
+                remaining = sum(not t['output'] for _, t in self._items)
+                self._state = 'stopped' if self.stop.is_set() else ('incomplete' if remaining else 'finished')
+        except Exception as exc:
+            self.errors = exc
+            self.stop.set()
+            with self._state_lock:
+                self._state = 'failed'
+            LOG.exception('Subscription manager failed')
+        finally:
+            for session in self._sessions:
+                try:
+                    session.close()
+                except Exception as exc:
+                    self.errors = self.errors or exc
+                    LOG.exception('Worker HTTP session close failed')
+            self._report_stop.set()
+            reporter.join()
+            if activity is not None:
+                activity.join()
+            self.errors = self.errors or self._report_error
+
+    def save_report(self):
+        with self._state_lock:
+            summary = dict(total=0, configured=0, pending=0, registered=0,
+                           attempted=0, failed=0, in_progress=0)
+            failures, active, batches = [], [], []
+            tiers = {f'P{i}': dict(total=0, configured=0, pending=0, retry_waiting=0, exhausted=0) for i in range(3)}
+            for batch in self.batches:
+                complete = 0
+                for task in batch['tasks']:
+                    tier = tiers[f"P{task['priority']}"]
+                    tier['total'] += 1
+                    tier['configured'] += bool(task['output'])
+                    tier['pending'] += not task['output']
+                    tier['exhausted'] += task['exhausted']
+                    tier['retry_waiting'] += bool(task['queued'] and task.get('ready_at', 0)>time.monotonic())
+                    summary['total'] += 1
+                    summary['configured'] += bool(task['output'])
+                    summary['registered'] += bool(task['registered'])
+                    summary['attempted'] += task['attempts'] > 0
+                    complete += bool(task['output'])
+                    if task['error'] and not task['output']:
+                        failures.append(dict(task, lane=batch['lane'], port=batch['port']))
+                    if task.get('active'):
+                        active.append(dict(task, lane=batch['lane'], port=batch['port']))
+                batches.append(dict(lane=batch['lane'], port=batch['port'],
+                    bind_error=batch['bind_error'], total=len(batch['tasks']), configured=complete,
+                    symbols=list(dict.fromkeys(t['symbol'] for t in batch['tasks']))))
+            summary['pending'] = summary['total']-summary['configured']
+            summary['failed'], summary['in_progress'] = len(failures), len(active)
+            sample_at = time.monotonic()
+            elapsed = sample_at-self._progress_sample[0]
+            recent_rate = max(0, summary['configured']-self._progress_sample[1])/elapsed if elapsed > 0 else 0
+            self._progress_sample = (sample_at, summary['configured'])
+            report = dict(schema_version=3, state=self._state, round=self._round,
+                updated_at=time.time(), workers=self.workers,
+                meaning='configured = Register and SetOutput accepted; not proof of reception',
+                port_ranges=self.ranges, summary=summary, batches=batches,
+                failures=failures, in_progress=active, priority_summary=tiers,
+                activity_updated_at=self.activity_updated_at, activity_error=self.activity_error,
+                active_symbols_count=len(self.active_symbols),
+                recent_configured_per_second=recent_rate,
+                estimated_pending_seconds=summary['pending']/recent_rate if recent_rate > 0 else None)
+        # JSON serialization and disk fsync occur without the state lock.
+        self.report_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.report_path.with_suffix(self.report_path.suffix+'.tmp')
+        with temporary.open('w', encoding='utf-8') as f:
+            json.dump(report, f, ensure_ascii=False, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, self.report_path)
+        LOG.info('Subscription progress: configured=%d/%d failed=%d state=%s',
+                 summary['configured'], summary['total'], summary['failed'], report['state'])
+        return summary

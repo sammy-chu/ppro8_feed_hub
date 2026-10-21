@@ -44,6 +44,7 @@ class PPro8Client:
         self.host = host
         self.port = port
         self.timeout = timeout
+        self._http_local = threading.local()
         self.base_url = f"http://{host}:{port}"
         self.base_path = base_path.strip().strip("/")
         self.udp_listeners: Dict[int, Tuple[threading.Thread, threading.Event]] = {}
@@ -78,6 +79,16 @@ class PPro8Client:
             return f"{self.base_url}/{prefix}/{path}"
         return f"{self.base_url}/{path}"
 
+    def open_thread_http_session(self):
+        """Give this worker its own persistent HTTP connection pool.
+
+        The worker owner must close the returned Session after its requests end.
+        Other threads continue using their existing HTTP behavior.
+        """
+        session = requests.Session()
+        self._http_local.session = session
+        return session
+
     def _http_get(self, path: str) -> ApiResponse:
         """发送HTTP GET请求
         
@@ -90,15 +101,17 @@ class PPro8Client:
         url = self._build_url(path)
         max_retries = 3
         last_error = None
+        session = getattr(self._http_local, 'session', None)
+        http_get = session.get if session is not None else requests.get
         
         for attempt in range(max_retries):
             try:
-                resp = requests.get(url, timeout=self.timeout)
+                resp = http_get(url, timeout=self.timeout)
                 if resp.status_code == 404 and "Invalid path:" in resp.text and not self.base_path:
                     for alt_base in ("pproapi", "PProApi"):
                         alt_url = self._build_url(path, base_path=alt_base)
                         try:
-                            alt_resp = requests.get(alt_url, timeout=self.timeout)
+                            alt_resp = http_get(alt_url, timeout=self.timeout)
                             if alt_resp.status_code == 200:
                                 self.base_path = alt_base
                                 return ApiResponse(
@@ -393,6 +406,7 @@ class PPro8Client:
             return False
 
         # 尝试绑定端口，确保端口可用
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.bind(("", udp_port))
@@ -403,6 +417,8 @@ class PPro8Client:
             except Exception:
                 pass
         except Exception as e:
+            if sock is not None:
+                sock.close()
             self.logger.error(f"Failed to bind UDP port {udp_port}: {e}")
             return False
 
