@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Union, Any, Tuple, Callable
 from urllib.parse import quote_plus, urlencode, quote
 
 import requests
+import callback_diagnostics as diagnostics
 
 from ppro8_models import (
     ApiResponse, FeedType, Region, OutputStatus, OutputType,
@@ -578,13 +579,17 @@ class PPro8Client:
                 # 从队列中获取数据，设置超时避免阻塞
                 text = data_queue.get(timeout=1.0)
                 
+                started = diagnostics.begin()
+                failed = False
                 try:
                     # 调用回调函数处理数据
                     callback(text)
                     stats['processed'] += 1
                 except Exception as e:
+                    failed = True
                     self.logger.error(f"Error in callback for port {udp_port}: {e}")
                 finally:
+                    diagnostics.finish(stats, started, failed)
                     data_queue.task_done()
                     
             except queue.Empty:

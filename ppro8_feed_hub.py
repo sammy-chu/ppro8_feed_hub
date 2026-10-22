@@ -54,6 +54,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from l2_raw_recorder import L2RawRecorder
+from callback_diagnostics import stage, timed_lock, measured
 from hub_subscriptions import SubscriptionManager, load_active_symbols
 
 try:
@@ -114,6 +115,8 @@ parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--record-batch-size', type=int, default=2048, help='Maximum raw events drained per write batch')
+parser.add_argument('--record-flush-interval', type=float, default=0.5, help='Raw file fsync interval seconds; larger values increase crash-loss exposure')
 parser.add_argument('--record-shards', type=int, default=32, help='Raw file partitions per feed for --record-all; 0 keeps per-symbol files')
 parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw recording queue capacity')
 parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
@@ -375,6 +378,7 @@ _l2l1_buf: list = []     # [('L2', sym, side, mmid, price, volume, seq, ltime, m
 _l2l1_buf_lock = threading.Lock()
 _L2L1_BUF_SIZE = 80
 
+@measured('redis_batch_total')
 def _flush_l2l1_buf(buf: list):
     if not buf:
         return
@@ -403,7 +407,8 @@ def _flush_l2l1_buf(buf: list):
                 if tick is not None: fields['tick'] = tick
                 if market_time is not None: fields['market_time'] = market_time
                 pipe.hset(hkey, mapping=fields)
-        pipe.execute()
+        with stage('redis_execute'):
+            pipe.execute()
     except Exception as e:
         logger.error("[L2/L1] Redis 写入失败: %s", e)
 
@@ -466,7 +471,7 @@ def _on_l2_l1(raw_text: str):
                 _current_l1_state[sym] = quote_state
     if not local_buf:
         return
-    with _l2l1_buf_lock:
+    with timed_lock(_l2l1_buf_lock, 'book_buffer_lock_wait'):
         _l2l1_buf.extend(local_buf)
         if len(_l2l1_buf) >= _L2L1_BUF_SIZE:
             batch = _l2l1_buf[:]
@@ -481,7 +486,7 @@ def _l2l1_flush_timer():
     last_flush = time.monotonic()
     while not _stop.is_set():
         time.sleep(0.3)
-        with _l2l1_buf_lock:
+        with timed_lock(_l2l1_buf_lock, 'book_buffer_lock_wait'):
             if _l2l1_buf and (time.monotonic() - last_flush) >= 0.3:
                 batch = _l2l1_buf[:]
                 _l2l1_buf.clear()
@@ -680,7 +685,8 @@ def main():
             args.l2_raw_output, selected, queue_size=args.record_queue_size,
             max_open_files=args.record_max_open_files,
             feeds=('l2', 'tos') if args.record_all else ('l2',),
-            shards=args.record_shards if args.record_all else 0)
+            shards=args.record_shards if args.record_all else 0,
+            batch_size=args.record_batch_size, flush_interval=args.record_flush_interval)
         try:
             _l2_raw_recorder.write_coverage(subscriptions.coverage_snapshot(), get_client().get_all_queue_stats())
         except Exception:

@@ -56,7 +56,7 @@ market_archive/YYYY-MM-DD/SYMBOL/tos_raw_HH_SESSION.jsonl
 market_archive/YYYY-MM-DD/coverage_SESSION.json
 ```
 
-两类消息共用会话 ID 和会话内事件序号；序号表示回调入队顺序，不是交易所全局顺序。
+两类消息共用会话 ID 和会话内事件序号；序号表示会话内事件编号分配顺序，不是交易所全局顺序；跨股票物理写入顺序可能与编号不同。
 received_ns 是接收回调入口时间，同一回调内的消息共用时间，fields 保留原始市场时间。
 重启后创建新会话文件，不覆盖旧数据。
 
@@ -114,3 +114,71 @@ transport 中 queue_size 是当前待消费包数，dropped 是该监听器启�
 向根 logger 重复传播。80% 告警只证明消费落后；queue full 或 dropped 增长才证明应用
 接收队列已丢弃包。应同时观察录制 queue_depth、accepted/written 差值与 transport，
 不能只根据告警变少判断积压解决。
+
+
+## 按端口定位消费阻塞
+
+重启新版 Hub 后，coverage.transport 增加 callback_count、callback_errors、
+callback_total_ms、callback_max_ms、stage_total_ms、stage_max_ms。
+阶段包括 record_total、record_lock_wait、record_queue_wait、book_buffer_lock_wait、
+redis_batch_total 和 redis_execute（L2/L1 Redis pipeline）。计时按消费线程独立归属到端口；
+定时刷 Redis 的后台线程不计入端口回调耗时。所有值为本监听器生命周期累计值或最大值，
+不是单个报告周期值，也不是 P95/P99。阶段存在包含关系，不能直接相加。
+record_total 包含录制锁等待、入队等待以及事件构造；redis_batch_total 包含命令构造与 execute。
+record_queue_wait 包含 queue.put 本身的耗时，未满时也可能非零。
+
+只读诊断脚本自动选取最近更新的覆盖报告并计算同窗口增量：
+
+```powershell
+python diagnose_receive_queues.py --interval 10 --samples 6
+python diagnose_receive_queues.py --interval 10 --samples 6 --ports 7382 7432
+```
+
+不指定 ports 时列出本窗口新增丢弃最多、队列最大的前 10 个端口。
+recv_s、processed_s 单位为包/秒；dropped 为本窗口新增丢弃包数。
+各阶段 ms_per_callback 是本窗口该阶段累计耗时除以回调尝试次数，不是单次 Redis 调用耗时。
+callback_max_session_ms 为整个监听会话的历史最大值。report_age_s 用来识别陈旧报告；
+报告没更新则不重复计算，切换会话后重新建立基线。
+
+判读：录制锁等待占比高应检查生产者竞争；录制队列等待高且队列持续接近容量应检查写盘；
+redis_execute 占比较高表示同步 Redis 操作阻塞消费；其他耗时大还可能来自解析、线程调度
+或未计时部分，不能直接推断为 CPU 解析瓶颈。高 received/processed 差值与 dropped 同时
+增长说明端口无法跟上。诊断记录本身有计时开销，不代替真实忙时容量验证。
+
+
+## 接收入口锁竞争修复
+
+诊断中出现录制队列几乎为空、accepted/written 已追平，但多个端口 record_lock_wait
+占据绝大部分回调耗时的情况。旧实现把时间转换、事件构造、入队和统计更新全部放在同一
+生产者锁内；高并发下会产生全局竞争及线程饥饿，不能用空录制队列排除该阻塞。
+
+录制入口现按股票哈希使用 256 个锁分区，同股消息仍在同一入口串行入队；事件构造移到
+入口锁外。全局锁仅分配唯一 event_seq；队列等待和统计更新不再持有全局序号锁。
+coverage 仅复制统计快照，不再获取生产者锁。close 等待全部在途入口退出后关闭并写完队列。
+跨股票编号分配顺序与物理入队顺序可能不同，重放不能假定各分片全局编号单调；应按股票
+合并、使用接收时间及编号作稳定排序，不能将编号解释为交易所序号。
+
+诊断新增 record_sequence_wait（极短的全局编号锁等待）与 record_stats_wait（统计锁等待）。
+record_lock_wait 现在表示股票入口分区锁等待，与旧会话的全局入口锁等待含义有变化。
+全局统计锁和单写盘线程仍可能在更大负载下成为限制，因此仍需忙时验证。
+
+
+## 写入队列满载：批量写入与刷盘诊断
+
+活跃 feed 全部配置后，如果 queue_depth 持续等于容量、record_queue_wait 明显增大，
+且接收队列总积压持续增长，则录制消费端跟不上，入口分区锁也会因满队列等待而被拖住。
+这与录制队列为空时的旧全局入口锁竞争不同。
+
+写入线程现在每轮最多取 --record-batch-size 条（默认 2048），按目标文件聚合后一次 write，
+逐股 written 计数也按批更新，减少逐条文件调用与统计锁操作。空闲时不会等待攒满整批。
+同股同通道的文件顺序保留，正常停止写完队列和在途批次。
+
+--record-flush-interval 控制数据文件 fsync 间隔，默认仍为 0.5 秒。若需要减小频繁刷盘开销，
+可显式设为 2 秒；这会扩大异常断电或强杀时尚未刷盘数据的风险窗口，且不保证 2 秒内
+必然写完（还取决于队列积压和磁盘耗时）。文件淘汰和正常关闭仍刷盘。
+
+coverage.writer 新增 batches、serialize_ms、write_ms、fsync_ms、fsync_count 累计值，以及
+inflight（已取出但尚未完成写入的批内事件数）。queue_depth 不包括 inflight。
+诊断脚本输出 writer_delta 同窗口增量：若 fsync_ms 接近窗口墙钟时长，刷盘明显限制写线程；
+serialize_ms 高应检查 JSON 编码及 CPU；write_ms 高应检查文件写入和磁盘。
+这些统计不覆盖所有线程开销，不能当作完整性能剖析。
