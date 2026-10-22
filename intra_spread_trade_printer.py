@@ -79,6 +79,8 @@ parser.add_argument('--symbols-refresh-interval', type=float, default=60.0,
                     help='自动发现模式下刷新股票列表的间隔秒（默认 60）')
 
 # DB
+parser.add_argument('--db-host', type=str, default=os.getenv('DB_HOST', 'localhost'),
+                    help='PostgreSQL 地址（默认 DB_HOST 环境变量，否则 localhost）')
 parser.add_argument('--table', type=str, default='market_data.intra_spread_trades',
                     help='写入表名（含 schema，默认 market_data.intra_spread_trades）')
 
@@ -287,7 +289,7 @@ def fetch_l1_and_trades(symbols: List[str]) -> Dict[str, dict]:
 # ══════════════════════════════════════════════════════════════════
 
 DB_CONFIG = {
-    'host':     os.getenv('DB_HOST',     '192.168.31.177'),
+    'host':     args.db_host,
     'port':     int(os.getenv('DB_PORT', '5432')),
     'dbname':   os.getenv('DB_NAME',     'ppro8_market_data'),
     'user':     os.getenv('DB_USER',     'postgres'),

@@ -123,6 +123,10 @@ parser.add_argument('--upsert-page-size', type=int, default=500,
                     help='execute_values 批量大小')
 parser.add_argument('--hub-wait-timeout', type=float, default=30.0)
 args = parser.parse_args()
+if args.chunk_size <= 0:
+    parser.error('--chunk-size 必须大于 0')
+if args.xread_block_ms <= 0:
+    parser.error('--xread-block-ms 必须大于 0，保证阻塞读取可以退出')
 
 # ── 表名标识符安全校验 (仅允许 schema.table 形态，字母/数字/下划线/点) ──
 _TABLE_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_.]*$')
@@ -233,6 +237,22 @@ else:
 
 def get_redis() -> 'redis.Redis':
     return redis.Redis(connection_pool=_pool)
+
+
+def redis_pool_capacity(symbol_count: int, chunk_size: int) -> int:
+    """One connection per blocking reader, plus room for flush/control calls."""
+    if symbol_count < 0 or chunk_size <= 0:
+        raise ValueError('Invalid symbol count or chunk size')
+    readers = (symbol_count + chunk_size - 1) // chunk_size
+    return max(64, readers + 8)
+
+
+def configure_redis_pool(symbols: list):
+    # Called before consumer/flush threads start; no in-use pool is replaced.
+    readers = (len(symbols) + args.chunk_size - 1) // args.chunk_size
+    _pool.max_connections = redis_pool_capacity(len(symbols), args.chunk_size)
+    logger.info('Redis 连接池: max=%d, XREAD读线程=%d, 预留=%d',
+                _pool.max_connections, readers, _pool.max_connections-readers)
 
 _stop = threading.Event()
 
@@ -645,6 +665,7 @@ def main():
 
     # ── Step 4: 等 hub，取交集 ────────────────────────────────────
     symbols = wait_for_hub(file_syms)
+    configure_redis_pool(symbols)
 
     # 非 daemon 线程,主流程退出时 join,保证最后一次 flush 跑完
     flush_threads = [
