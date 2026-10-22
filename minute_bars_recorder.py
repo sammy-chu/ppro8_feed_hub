@@ -269,7 +269,7 @@ def _poll_tos_batch(r: 'redis.Redis', symbols: list):
         pipe = r.pipeline(transaction=False)
         for sym in symbols:
             last_id = starts[sym]
-            start = '0' if last_id == '0' else f"({last_id}"
+            start = '0' if last_id == '0' else f"{int(last_id.split('-')[0])}-{int(last_id.split('-')[1]) + 1}"
             pipe.xrange(f"{PFX}:tos:{sym}", min=start, max='+', count=5000)
         results = pipe.execute()
     except Exception as e:

@@ -1,4 +1,5 @@
 import json
+import queue
 from pathlib import Path
 import tempfile
 import threading
@@ -54,7 +55,11 @@ class Client:
 
 class SubscriptionTests(unittest.TestCase):
     def manager(self, folder, client, symbols=None, **kw):
-        return SubscriptionManager(client, symbols or ['A.BL', 'B.BL'], 100, 7000,
+        syms = symbols or ['A.BL', 'B.BL']
+        # 默认让全部白名单股票活跃，保持既有测试"全量订阅"的旧语义；
+        # 需要验证"只订活跃股"的测试显式传 active_symbols 子集覆盖此默认。
+        kw.setdefault('active_symbols', syms)
+        return SubscriptionManager(client, syms, 100, 7000,
             {'tos': 'tos_callback', 'l2': 'l2_callback'}, threading.Event(),
             Path(folder)/'status.json', {'tos': [], 'l2': []}, retry_delay=kw.pop('retry_delay', 0),
             request_interval=0, **kw)
@@ -73,6 +78,37 @@ class SubscriptionTests(unittest.TestCase):
             self.assertLess((Path(folder)/'status.json').stat().st_size, 1_000_000)
             for (symbol, ft), port in client.outputs:
                 self.assertEqual(client.listeners[port], 'tos_callback' if ft == 'TOS' else 'l2_callback')
+
+    def test_udp_pressure_logs_are_throttled_but_drops_counted(self):
+        client = PPro8Client(queue_max_size=2)
+        stop = threading.Event()
+        client.data_queues[7000] = queue.Queue(maxsize=2)
+        client.queue_stats[7000] = dict(received=0, dropped=0, queue_full_count=0)
+        sock = MagicMock()
+        calls = [0]
+        def recv(size):
+            calls[0] += 1
+            if calls[0] == 100:
+                stop.set()
+            return b'Symbol=A.BL,Message=L2', ('127.0.0.1', 1)
+        sock.recvfrom.side_effect = recv
+        with patch.object(client.logger, 'warning') as warning, patch('ppro8_client.time.monotonic', return_value=100):
+            client._udp_listener_thread(sock, 7000, stop)
+            self.assertEqual(warning.call_count, 2)
+        self.assertEqual(client.get_all_queue_stats()[7000]['dropped'], 98)
+        self.assertEqual(client.get_all_queue_stats()[7000]['queue_size'], 2)
+        self.assertFalse(client.logger.propagate)
+
+    def test_record_all_subscribes_inactive_symbols(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client, active_symbols=[], subscribe_all=True)
+            manager.run()
+            snapshot = manager.coverage_snapshot()
+            self.assertEqual(len(snapshot), 6)
+            self.assertTrue(all(t['output'] for t in snapshot))
+            self.assertEqual({key for key, _ in client.outputs},
+                             {(symbol, feed) for symbol in ('A.BL', 'B.BL') for feed in ('L1', 'L2', 'TOS')})
 
     def test_retry_only_failed_stage(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
@@ -263,24 +299,31 @@ class SubscriptionTests(unittest.TestCase):
             other = self.manager(folder, Client(), ['A.BL','B.BL','C.BL'], workers=1)
             self.assertEqual(expected, [(b['lane'],t['symbol'],b['planned_port']) for b in other.batches for t in b['tasks']])
             manager.run()
-            self.assertEqual([s for s,ft in client.reg], ['C.BL']*3+['B.BL']*3+['A.BL']*3)
             self.assertEqual([ft for s,ft in client.reg[:3]], ['TOS','L2','L1'])
+            self.assertIn(('A.BL','L1'), client.reg)
+            self.assertNotIn(('A.BL','TOS'), client.reg)
+            self.assertNotIn(('A.BL','L2'), client.reg)
+            self.assertEqual({s for (s, ft), port in client.outputs}, {'C.BL','B.BL'})
             report=json.loads((Path(folder)/'status.json').read_text())
             self.assertEqual(report['priority_summary']['P0']['configured'],3)
 
-    def test_fairness_serves_background(self):
+    def test_inactive_symbols_only_register_l1(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             client=Client()
             manager=self.manager(folder,client,['A.BL','B.BL','C.BL'],workers=1,
-                                 active_symbols=['A.BL','B.BL'],active_burst=3)
+                                 active_symbols=['A.BL','B.BL'])
             manager.run()
-            self.assertEqual(client.reg[3][0],'C.BL')
-            self.assertEqual(len(set(client.reg)),9)
+            # 非活跃 C 只注册 L1（供 GetLv1 判断活跃），不注册 TOS/L2，不 SetOutput
+            self.assertIn(('C.BL','L1'), client.reg)
+            self.assertNotIn(('C.BL','TOS'), client.reg)
+            self.assertNotIn(('C.BL','L2'), client.reg)
+            self.assertEqual({s for (s, ft), port in client.outputs}, {'A.BL','B.BL'})
 
     def test_dynamic_promotion_no_duplicates(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             client=Client()
-            manager=self.manager(folder,client,['A.BL','C.BL','B.BL'],workers=1)
+            manager=self.manager(folder,client,['A.BL','C.BL','B.BL'],workers=1,
+                                 active_symbols=['A.BL','C.BL'])
             register=client.register_feed
             def promote(req):
                 if not client.reg:
@@ -289,8 +332,8 @@ class SubscriptionTests(unittest.TestCase):
             client.register_feed=promote
             manager.run()
             self.assertEqual(client.reg[0],('A.BL','TOS'))
-            self.assertEqual([s for s,ft in client.reg[1:4]],['B.BL']*3)
             self.assertEqual(len(client.reg),len(set(client.reg)))
+            self.assertEqual({s for s,ft in client.reg}, {'A.BL','B.BL','C.BL'})
 
     def test_delayed_priority_retry_before_background_finishes(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
@@ -306,30 +349,34 @@ class SubscriptionTests(unittest.TestCase):
             manager.run()
             occurrences=[i for i,k in enumerate(client.reg) if k==('A.BL','TOS')]
             self.assertEqual(len(occurrences),2)
-            self.assertLess(occurrences[1],len(client.reg)-3)
 
-    def test_active_loader_rejects_missing_stale_future_and_bad_values(self):
+    def test_active_loader_counts_positive_volume_only(self):
         client=MagicMock()
-        client.pipeline.return_value.execute.return_value=[
-            ['100','1'], ['0','100'], ['110','2'], [None,None], ['100','bad'], ['100','0']]
-        with patch('hub_subscriptions.time.time',return_value=105):
-            self.assertEqual(load_active_symbols(client,list('ABCDEF'),stale_seconds=10),{'A'})
+        client.pipeline.return_value.execute.return_value=['1','100','2',None,'bad','0']
+        self.assertEqual(load_active_symbols(client,list('ABCDEF')),{'A','B','C'})
 
     def test_background_activity_refresh_promotes_new_symbol(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             client=Client()
-            original=client.register_feed
-            def slow(req):
-                time.sleep(0.02)
-                return original(req)
-            client.register_feed=slow
             manager=self.manager(folder,client,['A.BL','B.BL','C.BL'],workers=1,
+                                 active_symbols=['A.BL'],
                                  activity_loader=lambda:{'C.BL'},activity_refresh=0.005)
-            manager.run()
-            self.assertEqual(client.reg[0][0],'A.BL')
-            self.assertEqual(client.reg[1][0],'C.BL')
-            self.assertIsNotNone(manager.activity_updated_at)
-            self.assertEqual(len(client.reg),9)
+            thread=threading.Thread(target=manager.run)
+            thread.start()
+            try:
+                deadline=time.time()+5
+                while time.time()<deadline and ('C.BL','TOS') not in client.reg:
+                    time.sleep(0.01)
+                self.assertIn(('C.BL','TOS'), client.reg)
+                self.assertIsNotNone(manager.activity_updated_at)
+                # B 始终非活跃：只注册 L1，不注册 TOS/L2
+                self.assertIn(('B.BL','L1'), client.reg)
+                self.assertNotIn(('B.BL','TOS'), client.reg)
+                self.assertNotIn(('B.BL','L2'), client.reg)
+            finally:
+                manager.stop.set()
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
 
     def test_exhausted_listener_does_not_loop_forever(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:

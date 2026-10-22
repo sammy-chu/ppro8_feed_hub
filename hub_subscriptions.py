@@ -14,21 +14,21 @@ from ppro8_models import FeedType, OutputStatus, RegisterRequest, SetOutputReque
 LOG = logging.getLogger(__name__)
 
 
-def load_active_symbols(redis_client, symbols, prefix='ppro8', stale_seconds=120):
-    """Use fresh Redis snapshots only; no database or source subscriptions."""
-    if stale_seconds <= 0:
-        raise ValueError('Active snapshot validity must be positive')
+def load_active_symbols(redis_client, symbols, prefix='ppro8'):
+    """返回当日累计成交量大于 0 的股票集合。
+
+    读取 ppro8:lv1:{symbol} 快照(由 hub 的 GetLv1 轮询写入)的 volume 字段。
+    快照是当日数据，只要 volume > 0 即视为活跃，不再校验时间戳新鲜度。
+    """
     active = set()
-    now = time.time()
     for offset in range(0, len(symbols), 500):
         batch = symbols[offset:offset+500]
         pipe = redis_client.pipeline(transaction=False)
         for symbol in batch:
-            pipe.hmget(f'{prefix}:lv1:{symbol}', 'ts', 'volume')
-        for symbol, values in zip(batch, pipe.execute()):
+            pipe.hget(f'{prefix}:lv1:{symbol}', 'volume')
+        for symbol, value in zip(batch, pipe.execute()):
             try:
-                ts, volume = map(float, values)
-                if 0 <= now-ts <= stale_seconds and volume > 0:
+                if value is not None and float(value) > 0:
                     active.add(symbol)
             except (ValueError, TypeError):
                 continue
@@ -77,7 +77,7 @@ class SubscriptionManager:
     def __init__(self, client, symbols, group_size, base_port, callbacks, stop,
                  report_path, ports, retry_rounds=3, retry_delay=5,
                  request_interval=0.01, workers=4, report_interval=5, priority_symbols=(), active_symbols=(),
-                 activity_loader=None, activity_refresh=30, active_burst=9):
+                 activity_loader=None, activity_refresh=30, active_burst=9, subscribe_all=False):
         if group_size < 1 or retry_rounds < 0 or retry_delay < 0 or request_interval < 0 or workers < 1 or report_interval <= 0 or activity_refresh <= 0 or active_burst < 1:
             raise ValueError('Invalid subscription limits')
         count = (len(symbols) + group_size - 1) // group_size
@@ -134,11 +134,22 @@ class SubscriptionManager:
                 task['generation'] = 0
                 task['queued'] = False
                 task['exhausted'] = False
+                task['register_only'] = False
                 task['index'] = len(self._items)
                 self._items.append((batch, task))
-                self._enqueue(task)
+                if task['feedtype'] == FeedType.L1.value:
+                    # L1 全量入队：非活跃股只 Register(供 GetLv1 判断活跃)，活跃股完整订阅
+                    task['register_only'] = (task['priority'] == 2 and not subscribe_all)
+                    self._enqueue(task)
+                elif task['priority'] != 2 or subscribe_all:
+                    # 默认只订活跃股；全量录制模式也调度非活跃股。
+                    self._enqueue(task)
         self._spare_start = {lane: low+count for lane, (low, high) in self.ranges.items()}
         self.next_ports = dict(self._spare_start)
+
+    def coverage_snapshot(self):
+        with self._state_lock:
+            return [dict(symbol=t['symbol'], feedtype=t['feedtype'], output=t['output'], error=t['error']) for _, t in self._items]
 
     def _priority(self, symbol):
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
@@ -158,12 +169,23 @@ class SubscriptionManager:
             self.activity_updated_at = time.time()
             self.activity_error = None
             for _, task in self._items:
-                if task['priority'] == 2 and task['symbol'] in self.active_symbols:
+                if task['symbol'] not in self.active_symbols or task['priority'] == 0:
+                    continue
+                changed = False
+                if task['priority'] == 2:
                     task['priority'] = 1
-                    if task['queued']:
-                        # Ready entries can be invalidated; delayed entries retain their cooldown.
-                        if task.get('ready_at', 0) <= time.monotonic():
-                            self._enqueue(task)
+                    changed = True
+                if task.get('register_only'):
+                    task['register_only'] = False
+                    task['output'] = False  # 已注册，仍需 SetOutput
+                    changed = True
+                if task['output'] or task['exhausted']:
+                    continue
+                if not task['queued']:
+                    self._enqueue(task)
+                elif changed and task.get('ready_at', 0) <= time.monotonic():
+                    # 优先级/状态变化，重新入队到正确的堆
+                    self._enqueue(task)
             self._wake.set()
 
     def _take_ready(self):
@@ -201,6 +223,12 @@ class SubscriptionManager:
         while not self._report_stop.wait(self.activity_refresh):
             try:
                 self.promote_active(self.activity_loader())
+                with self._state_lock:
+                    active_count = len(self.active_symbols)
+                    active_tasks = [t for _, t in self._items if t['symbol'] in self.active_symbols]
+                    active_configured = sum(1 for t in active_tasks if t['output'])
+                LOG.info('活跃股票刷新: %d 只，已订阅 %d/%d 个 feed',
+                         active_count, active_configured, len(active_tasks))
             except Exception as exc:
                 self.activity_error = str(exc)
                 LOG.warning('Active symbol refresh failed: %s', exc)
@@ -268,6 +296,11 @@ class SubscriptionManager:
                     raise RuntimeError(f'Register rejected: {getattr(result, "status_code", None)} {str(getattr(result, "content", ""))[:200]}')
                 with self._state_lock:
                     task['registered'] = True
+            if task.get('register_only'):
+                # 只注册不推送：非活跃股 L1 仅需 Register 供 GetLv1 查询 volume
+                with self._state_lock:
+                    task['output'], task['error'] = True, None
+                return
             stage = 'SetOutput'
             if self.stop.is_set():
                 return
@@ -353,8 +386,8 @@ class SubscriptionManager:
                                     continue
                         pending[pool.submit(self._subscribe, batch, task)] = item
                     with self._state_lock:
-                        queued = any(self._ready) or bool(self._delayed)
-                    if not pending and not queued:
+                        idle = not pending and not any(self._ready) and not self._delayed
+                    if idle and self.activity_loader is None:
                         break
                     if pending:
                         wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
@@ -436,6 +469,9 @@ class SubscriptionManager:
             f.flush()
             os.fsync(f.fileno())
         os.replace(temporary, self.report_path)
-        LOG.info('Subscription progress: configured=%d/%d failed=%d state=%s',
-                 summary['configured'], summary['total'], summary['failed'], report['state'])
+        active_conf = tiers['P1']['configured']
+        active_total = tiers['P1']['total']
+        LOG.info('订阅进度: 总体 %d/%d 失败 %d | 活跃 %d 只 已订 %d/%d | state=%s',
+                 summary['configured'], summary['total'], summary['failed'],
+                 report['active_symbols_count'], active_conf, active_total, report['state'])
         return summary

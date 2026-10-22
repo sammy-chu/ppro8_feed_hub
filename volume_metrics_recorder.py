@@ -129,7 +129,7 @@ def _accumulate(sym, price, size, ts):
 def _poll_batch(r, symbols):
     pipe=r.pipeline(transaction=False); cur={s:_cursor.get(s,'0') for s in symbols}
     for s in symbols:
-        last=cur[s]; start=f"({last}" if last!='0' else '0'
+        last=cur[s]; start='0' if last=='0' else f"{int(last.split('-')[0])}-{int(last.split('-')[1]) + 1}"
         pipe.xrange(f"{PFX}:tos:{s}", min=start, max='+', count=args.batch_size)
     for s,entries in zip(symbols, pipe.execute()):
         if not entries: continue

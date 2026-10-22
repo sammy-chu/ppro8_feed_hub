@@ -223,7 +223,7 @@ def _poll_once():
         pipe = r.pipeline(transaction=False)
         for key in keys:
             last_id = starts[key]
-            start = '0' if last_id == '0' else f"({last_id}"
+            start = '0' if last_id == '0' else f"{int(last_id.split('-')[0])}-{int(last_id.split('-')[1]) + 1}"
             pipe.xrange(key, min=start, max='+', count=args.read_count)
         results = pipe.execute()
     except Exception as e:

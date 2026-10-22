@@ -178,6 +178,22 @@ _tos_cursors: Dict[str, str] = {}
 _cursors_lock = threading.Lock()
 
 
+def _next_stream_id(last_id: str) -> str:
+    """返回 last_id 之后的下一个 Stream ID。
+
+    Redis 5.x 不支持 XRANGE 的 `(` 排他区间（6.2 才引入），
+    因此通过递增游标的方式等价实现“读取该 ID 之后的新增数据”。
+    """
+    if last_id == '0':
+        return '0'
+    ms, seq = last_id.split('-', 1)
+    ms = int(ms)
+    seq = int(seq)
+    if seq < 0xFFFFFFFFFFFFFFFF:
+        return f"{ms}-{seq + 1}"
+    return f"{ms + 1}-0"
+
+
 def seed_cursors_to_now(symbols: List[str]):
     r = get_redis()
     BATCH = 200
@@ -215,7 +231,7 @@ def fetch_l1_and_trades(symbols: List[str]) -> Dict[str, dict]:
                 pipe.xrange(f"{PFX}:tos:{sym}", min='-', max='+',
                             count=args.max_per_symbol)
             else:
-                pipe.xrange(f"{PFX}:tos:{sym}", min=f"({last_id}", max='+',
+                pipe.xrange(f"{PFX}:tos:{sym}", min=_next_stream_id(last_id), max='+',
                             count=args.max_per_symbol)
         try:
             results = pipe.execute()

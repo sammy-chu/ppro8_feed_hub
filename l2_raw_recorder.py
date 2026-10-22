@@ -1,4 +1,4 @@
-"""Asynchronous JSONL recorder for decoded PPro8 L2 message lines.
+"""Asynchronous JSONL recorder for decoded PPro8 L2/TOS message lines.
 
 Preserves each received line (including malformed numeric fields), without
 deduplication. Dates/hours use UTC+08:00; timestamps use UTC. This records
@@ -14,6 +14,7 @@ import queue
 import threading
 import time
 import uuid
+import zlib
 
 
 LOCAL = timezone(timedelta(hours=8))
@@ -22,14 +23,24 @@ LOG = logging.getLogger(__name__)
 
 class L2RawRecorder:
     def __init__(self, output, symbols, queue_size=10000, flush_interval=0.5,
-                 max_open_files=32):
-        if queue_size < 1 or flush_interval <= 0 or max_open_files < 1:
+                 max_open_files=32, feeds=('l2',), shards=0):
+        if queue_size < 1 or flush_interval <= 0 or max_open_files < 1 or shards < 0:
             raise ValueError('Recorder limits must be positive')
+        self.shards = shards
+        self.feeds = set(feeds)
+        if not self.feeds or not self.feeds <= {'l2', 'tos'}:
+            raise ValueError('Unsupported recording feeds')
+        self.coverage = {}
+        self._stats_lock = threading.Lock()
+        self.started_at = datetime.now(timezone.utc).isoformat()
         self.symbols = {s.upper() for s in symbols}
-        if not self.symbols or any(not s or any(c not in
-                'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-' for c in s)
-                for s in self.symbols):
-            raise ValueError('Specify valid L2 recording symbols')
+        # PPro8 symbols can contain internal spaces (e.g. 'GGI U.BL').
+        # Keep path separators and Windows-ambiguous trailing dots/spaces out.
+        invalid = sorted(s for s in self.symbols if not s or s != s.strip()
+                         or s.endswith('.') or any(c not in
+                         'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+- ' for c in s))
+        if not self.symbols or invalid:
+            raise ValueError(f'Invalid recording symbols: {invalid!r}; specify a nonempty symbol list')
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.session_id = uuid.uuid4().hex
@@ -44,8 +55,8 @@ class L2RawRecorder:
         self._thread = threading.Thread(target=self._run, name='L2RawWriter', daemon=True)
         self._thread.start()
 
-    def record(self, symbol, raw, fields, received_ns=None):
-        if symbol.upper() not in self.symbols:
+    def record(self, symbol, raw, fields, received_ns=None, feed='l2'):
+        if symbol.upper() not in self.symbols or feed not in self.feeds:
             return False
         with self._lock:
             if self._closed:
@@ -54,11 +65,11 @@ class L2RawRecorder:
             received_ns = time.time_ns() if received_ns is None else received_ns
             stamp = datetime.fromtimestamp(received_ns / 1e9, timezone.utc)
             local = stamp.astimezone(LOCAL)
-            record = dict(schema_version=1, type='l2_raw', symbol=symbol.upper(),
+            record = dict(schema_version=1, type=feed + '_raw', symbol=symbol.upper(),
                           session_id=self.session_id, event_seq=self.accepted + 1,
                           received_ns=received_ns, received_at=stamp.isoformat(),
                           fields=dict(fields), raw=raw)
-            item = (local.strftime('%Y-%m-%d'), symbol.upper(), local.strftime('%H'), record)
+            item = (local.strftime('%Y-%m-%d'), symbol.upper(), local.strftime('%H'), feed, record)
             # Backpressure rather than silently dropping received messages.
             while True:
                 self.check_health()
@@ -68,6 +79,12 @@ class L2RawRecorder:
                 except queue.Full:
                     continue
             self.accepted += 1
+            with self._stats_lock:
+                key = (local.strftime('%Y-%m-%d'), symbol.upper(), feed)
+                stats = self.coverage.setdefault(key, dict(accepted=0, written=0, first_received_ns=received_ns, last_received_ns=received_ns))
+                stats['accepted'] += 1
+                stats['first_received_ns'] = min(stats['first_received_ns'], received_ns)
+                stats['last_received_ns'] = max(stats['last_received_ns'], received_ns)
             return True
 
     def check_health(self):
@@ -81,8 +98,45 @@ class L2RawRecorder:
         self.check_health()
         LOG.info('L2 raw recorder closed: accepted=%d written=%d', self.accepted, self.written)
 
+    def write_coverage(self, subscriptions=(), transport=None):
+        """Session report: reception evidence, not proof of upstream completeness."""
+        with self._lock, self._stats_lock:
+            days = sorted({key[0] for key in self.coverage} | {datetime.now(LOCAL).date().isoformat()})
+            rows = {key: dict(value) for key, value in self.coverage.items()}
+        configured = {(s['symbol'].upper(), s['feedtype'].lower()): s for s in subscriptions}
+        for day in days:
+            symbols = {}
+            for symbol in sorted(self.symbols):
+                symbols[symbol] = {}
+                for feed in sorted(self.feeds):
+                    stat = rows.get((day, symbol, feed), dict(accepted=0, written=0, first_received_ns=None, last_received_ns=None))
+                    sub = configured.get((symbol, feed), {})
+                    symbols[symbol][feed] = dict(stat, configured=bool(sub.get('output')), subscription_error=sub.get('error'), status='received' if stat['accepted'] else ('configured_no_messages' if sub.get('output') else 'not_configured'))
+            summary = {feed: dict(symbols_expected=len(self.symbols),
+                                  symbols_received=sum(v[feed]['accepted'] > 0 for v in symbols.values()),
+                                  symbols_configured=sum(v[feed]['configured'] for v in symbols.values()),
+                                  accepted=sum(v[feed]['accepted'] for v in symbols.values()),
+                                  written=sum(v[feed]['written'] for v in symbols.values())) for feed in sorted(self.feeds)}
+            report = dict(schema_version=1, session_id=self.session_id, started_at=self.started_at,
+                          updated_at=datetime.now(timezone.utc).isoformat(), date=day, date_timezone='UTC+08:00',
+                          storage=dict(layout='sharded' if self.shards else 'per_symbol', shards=self.shards),
+                          transport=transport or {},
+                          state='error' if self._error else ('closed' if self._closed else 'recording'),
+                          error=str(self._error) if self._error else None, queue_depth=self._queue.qsize(),
+                          meaning='Reception coverage only; no messages does not prove a gap. Written is not fsynced. Initial full book and upstream completeness are not guaranteed.', summary=summary, symbols=symbols)
+            folder = self.output / day
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f'coverage_{self.session_id}.json'
+            temp = path.with_suffix('.tmp')
+            with temp.open('w', encoding='utf-8') as handle:
+                json.dump(report, handle, ensure_ascii=False, separators=(',', ':'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, path)
+
     def _run(self):
         files = OrderedDict()
+        dirty = set()
 
         def sync(handle):
             handle.flush()
@@ -92,28 +146,36 @@ class L2RawRecorder:
             last_sync = time.monotonic()
             while not self._closed or not self._queue.empty():
                 try:
-                    day, symbol, hour, record = self._queue.get(timeout=0.1)
+                    day, symbol, hour, feed, record = self._queue.get(timeout=0.1)
                 except queue.Empty:
                     record = None
                 if record is not None:
-                    key = (day, symbol, hour)
+                    partition = f'{zlib.crc32(symbol.encode()) % self.shards:03d}' if self.shards else symbol
+                    key = (day, partition, hour, feed)
                     if key not in files:
                         if len(files) >= self.max_open_files:
-                            _, old = files.popitem(last=False)
+                            old_key, old = files.popitem(last=False)
+                            dirty.discard(old_key)
                             try:
                                 sync(old)
                             finally:
                                 old.close()
-                        folder = self.output / day / symbol
+                        folder = self.output / day / ('_shards' if self.shards else symbol)
                         folder.mkdir(parents=True, exist_ok=True)
-                        files[key] = (folder / f'l2_raw_{hour}_{self.session_id}.jsonl').open('ab')
+                        suffix = f'_part{partition}' if self.shards else ''
+                        files[key] = (folder / f'{feed}_raw_{hour}{suffix}_{self.session_id}.jsonl').open('ab')
                     files.move_to_end(key)
                     files[key].write((json.dumps(record, ensure_ascii=False,
                                                 separators=(',', ':')) + '\n').encode('utf-8'))
+                    dirty.add(key)
                     self.written += 1
+                    with self._stats_lock:
+                        stats = self.coverage.setdefault((day, symbol, feed), dict(accepted=0, written=0, first_received_ns=record['received_ns'], last_received_ns=record['received_ns']))
+                        stats['written'] += 1
                 if time.monotonic() - last_sync >= self.flush_interval:
-                    for handle in files.values():
-                        sync(handle)
+                    for key in dirty:
+                        sync(files[key])
+                    dirty.clear()
                     last_sync = time.monotonic()
             for handle in files.values():
                 sync(handle)

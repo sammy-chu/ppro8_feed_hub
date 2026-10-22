@@ -58,6 +58,7 @@ class PPro8Client:
         
         # 配置日志
         self.logger = logging.getLogger(f"PPro8Client_{id(self)}")
+        self.logger.propagate = False
         if not self.logger.handlers:
             handler = logging.StreamHandler()
             formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -507,6 +508,8 @@ class PPro8Client:
 
         data_queue = self.data_queues[udp_port]
         stats = self.queue_stats[udp_port]
+        last_pressure_warning = float("-inf")
+        last_drop_warning = float("-inf")
 
         try:
             while not stop_event.is_set():
@@ -535,7 +538,10 @@ class PPro8Client:
                     except queue.Full:
                         stats['dropped'] += 1
                         stats['queue_full_count'] += 1
-                        self.logger.warning(f"Queue full for port {udp_port}, dropped message. Queue size: {data_queue.qsize()}")
+                        now = time.monotonic()
+                        if now - last_drop_warning >= 5:
+                            self.logger.warning(f"Queue full for port {udp_port}; dropped total={stats['dropped']}, queue={data_queue.qsize()}")
+                            last_drop_warning = now
                     
                     # 写入文件
                     if file_handle:
@@ -544,7 +550,8 @@ class PPro8Client:
                         
                     # 队列长度监控
                     queue_size = data_queue.qsize()
-                    if queue_size > self.queue_max_size * 0.8:  # 80%阈值警告
+                    if queue_size > self.queue_max_size * 0.8 and time.monotonic() - last_pressure_warning >= 5:
+                        last_pressure_warning = time.monotonic()
                         self.logger.warning(f"Queue for port {udp_port} is {queue_size}/{self.queue_max_size} ({queue_size/self.queue_max_size*100:.1f}% full)")
                         
                 except socket.timeout:
@@ -609,7 +616,7 @@ class PPro8Client:
             所有队列的统计信息字典
         """
         all_stats = {}
-        for udp_port in self.queue_stats.keys():
+        for udp_port in list(self.queue_stats):
             all_stats[udp_port] = self.get_queue_stats(udp_port)
         return all_stats
 

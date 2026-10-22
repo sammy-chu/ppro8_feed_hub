@@ -164,6 +164,21 @@ _tos_cursor_lock = threading.Lock()
 _trade_detail_buf: list = []   # [(sym, price, size, ts), ...]
 _trade_detail_lock = threading.Lock()
 
+def _next_stream_id(last_id: str) -> str:
+    """返回 last_id 之后的下一个 Stream ID。
+
+    Redis 5.x 不支持 XRANGE 的 `(` 排他区间（6.2 才引入），
+    因此通过递增游标的方式等价实现“读取该 ID 之后的新增数据”。
+    """
+    if last_id == '0':
+        return '0'
+    ms, seq = last_id.split('-', 1)
+    ms = int(ms)
+    seq = int(seq)
+    if seq < 0xFFFFFFFFFFFFFFFF:
+        return f"{ms}-{seq + 1}"
+    return f"{ms + 1}-0"
+
 def _poll_tos_batch(r: 'redis.Redis', symbols: list):
     """批量读取这批股票自上次游标之后的新增TOS成交，更新 _trade_times。"""
     with _tos_cursor_lock:
@@ -171,7 +186,7 @@ def _poll_tos_batch(r: 'redis.Redis', symbols: list):
     pipe = r.pipeline(transaction=False)
     for sym in symbols:
         last_id = cursors[sym]
-        start = f"({last_id}" if last_id != '0' else '0'
+        start = _next_stream_id(last_id)
         pipe.xrange(f"{PFX}:tos:{sym}", min=start, max='+', count=2000)
     try:
         results = pipe.execute()

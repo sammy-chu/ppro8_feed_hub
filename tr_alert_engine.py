@@ -228,7 +228,7 @@ def init_cursors(r, symbols):
 def _poll_batch(r, symbols):
     pipe = r.pipeline(transaction=False)
     for s in symbols:
-        last = _cursor.get(s, '0'); start = f"({last}" if last != '0' else '0'
+        last = _cursor.get(s, '0'); start = '0' if last == '0' else f"{int(last.split('-')[0])}-{int(last.split('-')[1]) + 1}"
         pipe.xrange(f"{PFX}:tos:{s}", min=start, max='+', count=2000)
     with _rec_lock:
         for s, entries in zip(symbols, pipe.execute()):

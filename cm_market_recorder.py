@@ -519,7 +519,7 @@ def _poll_tos(r: 'redis.Redis', symbols: list) -> list:
     pipe = r.pipeline(transaction=False)
     for sym in symbols:
         last_id = cursors[sym]
-        start = f"({last_id}" if last_id != '0' else '0'
+        start = '0' if last_id == '0' else f"{int(last_id.split('-')[0])}-{int(last_id.split('-')[1]) + 1}"
         pipe.xrange(f"{PFX}:tos:{sym}", min=start, max='+', count=args.batch_size)
     try:
         results = pipe.execute()
@@ -747,7 +747,7 @@ def _poll_bar_tos(r: 'redis.Redis', symbols: list):
     pipe = r.pipeline(transaction=False)
     for sym in symbols:
         last_id = cursors[sym]
-        start = f"({last_id}" if last_id != '0' else '0'
+        start = '0' if last_id == '0' else f"{int(last_id.split('-')[0])}-{int(last_id.split('-')[1]) + 1}"
         pipe.xrange(f"{PFX}:tos:{sym}", min=start, max='+', count=5000)
     try:
         results = pipe.execute()

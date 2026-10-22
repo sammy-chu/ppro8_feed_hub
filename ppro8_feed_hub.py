@@ -105,7 +105,6 @@ parser.add_argument('--subscription-retries', type=int, default=3, help='初轮�
 parser.add_argument('--subscription-workers', type=int, default=4, help='订阅工作线程数，每线程复用独立 HTTP Session')
 parser.add_argument('--subscription-report-interval', type=float, default=5, help='异步订阅进度报告间隔秒')
 parser.add_argument('--subscription-active-refresh', type=float, default=30, help='活跃股票优先级刷新间隔秒')
-parser.add_argument('--subscription-active-stale', type=float, default=120, help='活跃股票快照有效期秒')
 parser.add_argument('--subscription-active-burst', type=int, default=9, help='每派发此数量活跃任务后穿插一个普通任务')
 parser.add_argument('--subscription-retry-delay', type=float, default=5, help='补订轮次间隔秒')
 parser.add_argument('--subscription-request-interval', type=float, default=0.01, help='订阅 API 调用最小间隔秒')
@@ -115,6 +114,10 @@ parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--record-shards', type=int, default=32, help='Raw file partitions per feed for --record-all; 0 keeps per-symbol files')
+parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw recording queue capacity')
+parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
+parser.add_argument('--record-all', action='store_true', help='Subscribe all whitelist symbols and record raw L2/TOS with coverage reports')
 parser.add_argument('--l2-raw-symbol', action='append', default=[],
                     help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
 parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
@@ -300,12 +303,16 @@ def _tos_flush_timer():
             _flush_tos_buf(batch)
 
 def _on_tos(raw_text: str):
+    received_ns = time.time_ns()
     local_buf = []
-    for line in raw_text.strip().split('\n'):
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
         if ',Message=TOS' not in line:
             continue
         try:
             pairs = dict(kv.split('=', 1) for kv in line.split(',') if '=' in kv)
+            if _l2_raw_recorder is not None and 'tos' in _l2_raw_recorder.feeds:
+                _l2_raw_recorder.record(pairs.get('Symbol', '').strip(), raw_line, pairs, received_ns, feed='tos')
             sym   = pairs.get('Symbol', '').strip()
             price = float(pairs.get('Price', 0) or 0)
             if not sym or price <= 0:
@@ -338,6 +345,8 @@ def _on_tos(raw_text: str):
             
             local_buf.append((sym, time.time(), price, size, market_time, condition, tick, mmid, side,
                               current_bid, current_ask,l1.get('bid_market_time',''),l1.get('ask_market_time','')))
+        except RuntimeError:
+            raise
         except Exception:
             pass
     if not local_buf:
@@ -627,7 +636,8 @@ def main():
         workers=args.subscription_workers,
         report_interval=args.subscription_report_interval,
         priority_symbols=args.l2_raw_symbol,
-        activity_loader=lambda: load_active_symbols(activity_redis, symbols, PFX, args.subscription_active_stale),
+        subscribe_all=args.record_all,
+        activity_loader=lambda: load_active_symbols(activity_redis, symbols, PFX),
         activity_refresh=args.subscription_active_refresh,
         active_burst=args.subscription_active_burst)
     L2_UDP_BASE = subscriptions.ranges['l2'][0]
@@ -650,7 +660,7 @@ def main():
     # 验证 PPro8 连接
     # Preserve scheduling hints before startup cleanup removes Redis snapshots.
     try:
-        subscriptions.promote_active(load_active_symbols(activity_redis, symbols, PFX, args.subscription_active_stale))
+        subscriptions.promote_active(load_active_symbols(activity_redis, symbols, PFX))
         logger.info('Initial active priority symbols: %d', len(subscriptions.active_symbols))
     except Exception as exc:
         logger.warning('Initial active priority unavailable; using whitelist order: %s', exc)
@@ -661,13 +671,23 @@ def main():
         sys.exit(1)
     logger.info("PPro8 连接成功")
     logger.info("[启动] TOS 来源标识 src=%s", _SRC)
-    if args.l2_raw_symbol:
-        selected = {s.upper() for s in args.l2_raw_symbol}
+    if args.l2_raw_symbol or args.record_all:
+        selected = {s.upper() for s in (symbols if args.record_all else args.l2_raw_symbol)}
         missing = selected - {s.upper() for s in symbols}
         if missing:
             raise ValueError(f'L2 raw recording symbols not subscribed: {sorted(missing)}')
-        _l2_raw_recorder = L2RawRecorder(args.l2_raw_output, selected)
-        logger.info('L2 raw recording: symbols=%s output=%s', sorted(selected), args.l2_raw_output)
+        _l2_raw_recorder = L2RawRecorder(
+            args.l2_raw_output, selected, queue_size=args.record_queue_size,
+            max_open_files=args.record_max_open_files,
+            feeds=('l2', 'tos') if args.record_all else ('l2',),
+            shards=args.record_shards if args.record_all else 0)
+        try:
+            _l2_raw_recorder.write_coverage(subscriptions.coverage_snapshot(), get_client().get_all_queue_stats())
+        except Exception:
+            _l2_raw_recorder.close()
+            raise
+        logger.info('Raw event recording: symbols=%d feeds=%s output=%s',
+                    len(selected), sorted(_l2_raw_recorder.feeds), args.l2_raw_output)
 
     threads = [
         threading.Thread(target=subscriptions.run, daemon=True, name='Subscriptions'),
@@ -680,20 +700,28 @@ def main():
         t.start()
 
     logger.info("Hub 运行中 (Ctrl+C 停止)")
+    last_coverage = time.monotonic()
     try:
         while not _stop.is_set():
             time.sleep(1)
             if _l2_raw_recorder is not None:
                 _l2_raw_recorder.check_health()
+                if time.monotonic() - last_coverage >= 10:
+                    _l2_raw_recorder.write_coverage(subscriptions.coverage_snapshot(), get_client().get_all_queue_stats())
+                    last_coverage = time.monotonic()
     finally:
         _stop.set()
         threads[0].join()
         activity_redis.close()
+        final_transport = get_client().get_all_queue_stats()
         logger.info("退订中...")
         unsubscribe_tos()
         unsubscribe_l2()
         if _l2_raw_recorder is not None:
-            _l2_raw_recorder.close()
+            try:
+                _l2_raw_recorder.close()
+            finally:
+                _l2_raw_recorder.write_coverage(subscriptions.coverage_snapshot(), final_transport)
         try:
             get_redis().delete(f"{PFX}:hub:heartbeat")
         except Exception:

@@ -185,7 +185,12 @@ def run(detector, args):
                 for symbol in batch:
                     state = runner.state(symbol)
                     cursor = state.get('cursor','0-0') if state else '0-0'
-                    pipe.xrange(f'{args.key_prefix}:tos:{symbol}',min=f'({cursor}',
+                    if cursor == '0-0':
+                        start_id = '-'
+                    else:
+                        _ms, _seq = cursor.split('-', 1)
+                        start_id = f"{int(_ms)}-{int(_seq) + 1}"
+                    pipe.xrange(f'{args.key_prefix}:tos:{symbol}',min=start_id,
                                 max='+',count=args.batch_size)
                 for symbol,entries in zip(batch,pipe.execute()):
                     # Do not expire by wall clock while draining retained historical backlog.

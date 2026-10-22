@@ -76,7 +76,7 @@ class TosBarFeed:
         pipe = self.r.pipeline(transaction=False)
         for s in syms:
             last = self._cursor[s]
-            start = '0' if last == '0' else f"({last}"
+            start = '0' if last == '0' else f"{int(last.split('-')[0])}-{int(last.split('-')[1]) + 1}"
             pipe.xrange(f"{self.pfx}:tos:{s}", min=start, max='+', count=self.xrange_count)
         try:
             results = pipe.execute()

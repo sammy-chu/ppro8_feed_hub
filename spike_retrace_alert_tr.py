@@ -251,7 +251,7 @@ def poll_ticks(symbols, detect=True):
         pipe = r.pipeline(transaction=False)
         for s in chunk:
             last = _cursor[s]
-            pipe.xrange(f"{PFX}:tos:{s}", min=('0' if last == '0' else f"({last}"),
+            pipe.xrange(f"{PFX}:tos:{s}", min=('0' if last == '0' else f"{int(last.split('-')[0])}-{int(last.split('-')[1]) + 1}"),
                         max='+', count=args.xrange_count)
         try:
             results = pipe.execute()

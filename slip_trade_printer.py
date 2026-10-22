@@ -212,7 +212,7 @@ def fetch_l1_and_trades(symbols: List[str]) -> Dict[str, dict]:
                 pipe.xrange(f"{PFX}:tos:{sym}", min='-', max='+',
                             count=args.max_per_symbol)
             else:
-                pipe.xrange(f"{PFX}:tos:{sym}", min=f"({last_id}", max='+',
+                pipe.xrange(f"{PFX}:tos:{sym}", min=f"{int(last_id.split('-')[0])}-{int(last_id.split('-')[1]) + 1}", max='+',
                             count=args.max_per_symbol)
         try:
             results = pipe.execute()
