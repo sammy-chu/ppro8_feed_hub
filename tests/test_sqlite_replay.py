@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from replay_data import convert_event, query_replay, list_archives, ExcludedTos, MAX_ERROR_EXAMPLES
+from replay_data import convert_event, query_replay, list_archives, parse_time, ReplayLimitError, ExcludedTos, MAX_ERROR_EXAMPLES
 
 
 def _mk_db():
@@ -153,6 +153,24 @@ class ReplayDataTest(unittest.TestCase):
             self.assertEqual(len(result['errors']), 1)
             self.assertIn('no_coverage.sqlite3', result['errors'][0]['archive'])
             self.assertIn('coverage', result['errors'][0]['error'])
+
+    def test_parse_time_requires_timezone(self):
+        with self.assertRaises(ValueError):
+            parse_time('2026-10-23T08:00:00')
+
+    def test_parse_time_returns_ns(self):
+        self.assertEqual(parse_time('1970-01-01T00:00:00+00:00'), 0)
+        self.assertEqual(parse_time('1970-01-01T00:00:01+00:00'), 1_000_000_000)
+
+    def test_query_replay_max_events(self):
+        db = _mk_db()
+        self.addCleanup(db.close)
+        for seq in range(1, 4):
+            _insert(db, seq, 'l2', seq * 100, {'Price': '10.0', 'Volume': '100', 'Side': 'A'})
+        with self.assertRaises(ReplayLimitError):
+            query_replay(db, 'AMD.BL', 0, 1000, max_events=2)
+        result = query_replay(db, 'AMD.BL', 0, 1000, max_events=3)
+        self.assertEqual(len(result['events']), 3)
 
 
 if __name__ == '__main__':

@@ -1,13 +1,19 @@
 """本地 SQLite 回放 HTTP 服务（仅绑定本机回环地址 127.0.0.1）。"""
 import argparse
 import json
+import re
+import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
-from replay_data import list_archives
+from replay_data import list_archives, parse_time, query_replay, ReplayLimitError
 
 ALLOWED_HOSTS = {'127.0.0.1', 'localhost'}
 INDEX_FILE = Path(__file__).resolve().parent / 'public' / 'sqlite-replay.html'
+MAX_RANGE_NS = 10 * 60 * 1_000_000_000
+MAX_EVENTS = 50000
+QUERY_TIMEOUT_S = 10
 
 
 class ReplayHandler(BaseHTTPRequestHandler):
@@ -36,17 +42,95 @@ class ReplayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(self.index_html)
 
+    def _serve_replay(self, params):
+        def get(key):
+            values = params.get(key)
+            return values[0] if values else ''
+
+        archive = get('archive')
+        symbol = get('symbol').upper()
+        start_str = get('start')
+        end_str = get('end')
+
+        # archive 白名单：32 位 hex 的会话标识，杜绝路径穿越。
+        if not re.fullmatch(r'[0-9a-f]{32}', archive):
+            self._send_json(404, {'error': {'message': 'unknown archive'}})
+            return
+        if not symbol or not start_str or not end_str:
+            self._send_json(400, {'error': {'message': 'missing parameter'}})
+            return
+        try:
+            start_ns = parse_time(start_str)
+            end_ns = parse_time(end_str)
+        except ValueError:
+            self._send_json(400, {'error': {'message': '时间必须带时区，例如 2026-10-23T08:00:00+08:00'}})
+            return
+        if end_ns <= start_ns:
+            self._send_json(400, {'error': {'message': 'end 必须晚于 start'}})
+            return
+        if end_ns - start_ns > MAX_RANGE_NS:
+            self._send_json(400, {'error': {'message': '时间范围最多 10 分钟'}})
+            return
+
+        path = Path(self.recordings) / f'{archive}.sqlite3'
+        if not path.is_file():
+            self._send_json(404, {'error': {'message': 'unknown archive'}})
+            return
+
+        db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            if not db.execute('SELECT 1 FROM coverage WHERE symbol=? LIMIT 1', (symbol,)).fetchone():
+                self._send_json(404, {'error': {'message': 'symbol not in archive'}})
+                return
+            result = query_replay(db, symbol, start_ns, end_ns,
+                                  max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
+        except ReplayLimitError as exc:
+            self._send_json(413, {'error': {'message': str(exc), 'hint': '请缩小时间范围后重试'}})
+            return
+        finally:
+            db.close()
+
+        if not result['events'] and not result['trades']:
+            self._send_json(404, {'error': {'message': 'empty_range', 'hint': '该范围内没有有效事件'}})
+            return
+
+        warnings = [
+            '从空盘口应用区间内增量，初始盘口不完整；不回填区间前盘口。',
+            '仅 Type=0 成交计入；其他类型排除，不按价格数量去重真实成交。',
+            '页面按毫秒合并显示；文件以 received_ns、event_seq 保留原始顺序。',
+        ]
+        if not result['events'] and result['trades']:
+            warnings.append('该区间只有成交，没有有效 L2 盘口。')
+        payload = {
+            'schema_version': 1,
+            'symbol': symbol,
+            'partial': True,
+            'events': result['events'],
+            'trades': result['trades'],
+            'report': {
+                'initial_book_complete': False,
+                'warnings': warnings,
+                'counts': result['counts'],
+            },
+        }
+        self._send_json(200, payload)
+
     def do_GET(self):
         try:
             if not self._host_allowed():
                 self._send_json(400, {'error': {'message': 'invalid host header'}})
                 return
-            if self.path == '/' or self.path == '/index.html':
+            parsed = urlparse(self.path)
+            if parsed.path == '/' or parsed.path == '/index.html':
                 self._serve_index()
-            elif self.path == '/api/health':
+            elif parsed.path == '/api/health':
                 self._send_json(200, {'status': 'ok'})
-            elif self.path == '/api/catalog':
+            elif parsed.path == '/api/catalog':
                 self._send_json(200, list_archives(self.recordings))
+            elif parsed.path == '/api/replay':
+                self._serve_replay(parse_qs(parsed.query, keep_blank_values=True))
             else:
                 self._send_json(404, {'error': {'message': 'not found'}})
         except Exception:

@@ -4,10 +4,12 @@
 查询区间采用半开区间 [start_ns, end_ns)。
 """
 from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
 import sqlite3
+import time
 
 # 错误示例最多保留的条数，避免把巨量坏行全部塞进响应。
 MAX_ERROR_EXAMPLES = 20
@@ -19,6 +21,19 @@ class ExcludedTos(Exception):
     def __init__(self, type_value):
         super().__init__(f'TOS type {type_value!r} excluded from replay')
         self.type_value = type_value
+
+
+class ReplayLimitError(Exception):
+    """查询超出事件上限或超时；调用方应提示缩小范围，而非静默截断。"""
+
+
+def parse_time(value):
+    """解析带时区的 ISO 时间，返回纳秒整数（整数 timedelta，避免浮点误差）。"""
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        raise ValueError('时间必须带时区，例如 2026-10-23T08:00:00+08:00')
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (dt - epoch) // timedelta(microseconds=1) * 1000
 
 
 def convert_event(symbol, seq, feed, received_ns, fields_json):
@@ -60,8 +75,11 @@ def convert_event(symbol, seq, feed, received_ns, fields_json):
     raise ExcludedTos(type_value)
 
 
-def query_replay(connection, symbol, start_ns, end_ns):
+def query_replay(connection, symbol, start_ns, end_ns, max_events=None, timeout_s=None):
     """查询 [start_ns, end_ns) 内的盘口与成交，返回内存对象。
+
+    max_events 限制原始事件总数；timeout_s 设置查询超时。超限抛
+    ReplayLimitError，绝不静默截断。
 
     返回 {'events': [...], 'trades': [...], 'counts': {...},
           'error_examples': [...]}。
@@ -70,32 +88,53 @@ def query_replay(connection, symbol, start_ns, end_ns):
         raise ValueError('end must be later than start')
     counts = Counter()
     events, trades, error_examples = [], [], []
-    rows = connection.execute(
-        '''SELECT seq, feed, received_ns, fields_json FROM events
-           WHERE symbol=? AND received_ns>=? AND received_ns<? AND feed IN ('l2','tos')
-           ORDER BY received_ns, seq''',
-        (symbol, start_ns, end_ns),
-    )
-    for seq, feed, received_ns, fields_json in rows:
-        counts[feed + '_input'] += 1
-        try:
-            kind, payload = convert_event(symbol, seq, feed, received_ns, fields_json)
-        except ExcludedTos as exc:
-            counts['tos_excluded_type_' + str(exc.type_value)] += 1
-        except (KeyError, ValueError, TypeError) as exc:
-            counts[feed + '_invalid'] += 1
-            if len(error_examples) < MAX_ERROR_EXAMPLES:
-                error_examples.append({
-                    'event_seq': str(seq),
-                    'feed': feed,
-                    'error': type(exc).__name__,
-                    'reason': str(exc)[:200],
-                })
-        else:
-            if kind == 'l2':
-                events.append(payload)
+    processed = 0
+    handler_set = False
+    if timeout_s is not None:
+        deadline = time.monotonic() + timeout_s
+
+        def _abort():
+            return 1 if time.monotonic() > deadline else 0
+
+        connection.set_progress_handler(_abort, 1000)
+        handler_set = True
+    try:
+        rows = connection.execute(
+            '''SELECT seq, feed, received_ns, fields_json FROM events
+               WHERE symbol=? AND received_ns>=? AND received_ns<? AND feed IN ('l2','tos')
+               ORDER BY received_ns, seq''',
+            (symbol, start_ns, end_ns),
+        )
+        for seq, feed, received_ns, fields_json in rows:
+            processed += 1
+            if max_events is not None and processed > max_events:
+                raise ReplayLimitError(f'事件数超过上限 {max_events}')
+            counts[feed + '_input'] += 1
+            try:
+                kind, payload = convert_event(symbol, seq, feed, received_ns, fields_json)
+            except ExcludedTos as exc:
+                counts['tos_excluded_type_' + str(exc.type_value)] += 1
+            except (KeyError, ValueError, TypeError) as exc:
+                counts[feed + '_invalid'] += 1
+                if len(error_examples) < MAX_ERROR_EXAMPLES:
+                    error_examples.append({
+                        'event_seq': str(seq),
+                        'feed': feed,
+                        'error': type(exc).__name__,
+                        'reason': str(exc)[:200],
+                    })
             else:
-                trades.append(payload)
+                if kind == 'l2':
+                    events.append(payload)
+                else:
+                    trades.append(payload)
+    except sqlite3.OperationalError as exc:
+        if 'interrupted' in str(exc):
+            raise ReplayLimitError('查询超时') from exc
+        raise
+    finally:
+        if handler_set:
+            connection.set_progress_handler(None, 0)
     return {
         'events': events,
         'trades': trades,
