@@ -1,11 +1,11 @@
 """Read-only SQLite archive -> lightweight HTML player JSON. Range is [start,end)."""
 import argparse
-from collections import Counter
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import sqlite3
+
+from replay_data import query_replay
 
 
 def timestamp(value):
@@ -15,47 +15,39 @@ def timestamp(value):
     return int(dt.timestamp() * 1_000_000_000)
 
 
+def _legacy_event(payload):
+    """把共享格式适配回旧 HTML 播放器所需的字段（补 recv、整数 seq）。"""
+    out = dict(payload)
+    ns = int(out['received_ns'])
+    out['recv'] = f'{ns//10**9}.{ns%10**9:09d}'
+    out['event_seq'] = int(out['event_seq'])
+    out['seq'] = out['event_seq']
+    return out
+
+
+def _legacy_trade(payload):
+    out = dict(payload)
+    ns = int(out['received_ns'])
+    out['recv'] = f'{ns//10**9}.{ns%10**9:09d}'
+    out['event_seq'] = int(out['event_seq'])
+    return out
+
+
 def export(database, symbol, start, end, output):
     if end <= start:
         raise ValueError('end 必须晚于 start')
-    counts = Counter()
-    events, trades = [], []
     with sqlite3.connect(Path(database).resolve().as_uri() + '?mode=ro', uri=True) as db:
         db.execute('PRAGMA query_only=ON')
         db.execute('BEGIN')
         metadata = {k: json.loads(v) for k, v in db.execute('SELECT key,value FROM metadata')}
-        rows = db.execute('''SELECT seq,feed,received_ns,fields_json FROM events
-            WHERE symbol=? AND received_ns>=? AND received_ns<? AND feed IN ('l2','tos')
-            ORDER BY received_ns,seq''', (symbol, start, end))
-        for seq, feed, ns, raw in rows:
-            counts[feed + '_input'] += 1
-            f = json.loads(raw)
-            base = dict(event_seq=seq, received_ns=str(ns), recv=f'{ns//10**9}.{ns%10**9:09d}',
-                        recv_ts_ms=ns//10**6, symbol=symbol)
-            try:
-                price = float(f['Price'])
-                size = float(f['Volume' if feed == 'l2' else 'Size'])
-                if not math.isfinite(price) or not math.isfinite(size) or price <= 0 or size < 0:
-                    raise ValueError('invalid price/size')
-                if feed == 'l2':
-                    if f['Side'] not in ('A', 'B'):
-                        raise ValueError('invalid side')
-                    events.append(dict(base, side=f['Side'], price=price, volume=size,
-                                       mmid=f.get('Mmid', ''), seq=seq,
-                                       source_sequence=f.get('SequenceNumber')))
-                elif f.get('Type') == '0':
-                    trades.append(dict(base, ts_ms=ns//10**6, price=price, size=size,
-                                       mmid=f.get('Mmid', ''), market_time=f.get('MarketTime'),
-                                       condition=f.get('Condition'), type=f['Type']))
-                else:
-                    counts['tos_excluded_type_' + str(f.get('Type'))] += 1
-            except (KeyError, ValueError, TypeError):
-                counts[feed + '_invalid'] += 1
-        coverage = [dict(zip(('day','symbol','feed','count','first_ns','last_ns'), r))
+        result = query_replay(db, symbol, start, end)
+        coverage = [dict(zip(('day', 'symbol', 'feed', 'count', 'first_ns', 'last_ns'), r))
                     for r in db.execute('SELECT * FROM coverage WHERE symbol=?', (symbol,))]
+    events = [_legacy_event(e) for e in result['events']]
+    trades = [_legacy_trade(t) for t in result['trades']]
     if not events:
         raise ValueError('指定范围内没有有效 L2 数据')
-    report = dict(symbol=symbol, start_ns=str(start), end_ns=str(end), counts=dict(counts),
+    report = dict(symbol=symbol, start_ns=str(start), end_ns=str(end), counts=result['counts'],
                   initial_book_complete=False, coverage=coverage, source_metadata=metadata,
                   warnings=['从空盘口应用区间内增量，初始盘口不完整；不回填区间前盘口。',
                             '仅 Type=0 成交计入；注册快照及未知类型排除，不按价格数量去重真实成交。',
