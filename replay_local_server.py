@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from replay_data import list_archives, parse_time, query_replay, ReplayLimitError
+from replay_data import build_initial_book, list_archives, parse_time, query_replay, ReplayLimitError
 
 ALLOWED_HOSTS = {'127.0.0.1', 'localhost'}
 INDEX_FILE = Path(__file__).resolve().parent / 'public' / 'sqlite-replay.html'
@@ -84,6 +84,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if not db.execute('SELECT 1 FROM coverage WHERE symbol=? LIMIT 1', (symbol,)).fetchone():
                 self._send_json(404, {'error': {'message': 'symbol not in archive'}})
                 return
+            initial_book, rebuild_count = build_initial_book(db, symbol, start_ns,
+                                                             max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
             result = query_replay(db, symbol, start_ns, end_ns,
                                   max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
         except ReplayLimitError as exc:
@@ -92,25 +94,31 @@ class ReplayHandler(BaseHTTPRequestHandler):
         finally:
             db.close()
 
-        if not result['events'] and not result['trades']:
+        if not result['events'] and not result['trades'] and not initial_book:
             self._send_json(404, {'error': {'message': 'empty_range', 'hint': '该范围内没有有效事件'}})
             return
 
         warnings = [
-            '从空盘口应用区间内增量，初始盘口不完整；不回填区间前盘口。',
             '仅 Type=0 成交计入；其他类型排除，不按价格数量去重真实成交。',
             '页面按毫秒合并显示；文件以 received_ns、event_seq 保留原始顺序。',
         ]
+        if initial_book:
+            warnings.append(f'已回填区间前盘口，重建事件 {rebuild_count} 条；初始盘口完整性仍视为不完整。')
+        else:
+            warnings.append('区间前没有可回填的盘口，从空盘口应用区间内增量。')
         if not result['events'] and result['trades']:
             warnings.append('该区间只有成交，没有有效 L2 盘口。')
         payload = {
             'schema_version': 1,
             'symbol': symbol,
             'partial': True,
+            'start_ns': str(start_ns),
+            'initial_book': initial_book,
             'events': result['events'],
             'trades': result['trades'],
             'report': {
                 'initial_book_complete': False,
+                'rebuild_count': rebuild_count,
                 'warnings': warnings,
                 'counts': result['counts'],
             },

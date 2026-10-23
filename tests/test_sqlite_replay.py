@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from replay_data import convert_event, query_replay, list_archives, parse_time, ReplayLimitError, ExcludedTos, MAX_ERROR_EXAMPLES
+from replay_data import build_initial_book, convert_event, query_replay, list_archives, parse_time, ReplayLimitError, ExcludedTos, MAX_ERROR_EXAMPLES
 
 
 def _mk_db():
@@ -171,6 +171,41 @@ class ReplayDataTest(unittest.TestCase):
             query_replay(db, 'AMD.BL', 0, 1000, max_events=2)
         result = query_replay(db, 'AMD.BL', 0, 1000, max_events=3)
         self.assertEqual(len(result['events']), 3)
+
+    def test_build_initial_book_seeds_pre_start(self):
+        db = _mk_db()
+        self.addCleanup(db.close)
+        _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A', 'Mmid': 'MM1'})
+        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        self.assertEqual(count, 1)
+        self.assertEqual(book, [{'side': 'A', 'price': 10.0, 'volume': 100.0, 'mmid': 'MM1'}])
+
+    def test_build_initial_book_excludes_start_and_after(self):
+        db = _mk_db()
+        self.addCleanup(db.close)
+        _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A'})
+        _insert(db, 2, 'l2', 1000, {'Price': '10.0', 'Volume': '200', 'Side': 'A'})
+        _insert(db, 3, 'l2', 1500, {'Price': '10.0', 'Volume': '300', 'Side': 'A'})
+        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        self.assertEqual(count, 1)
+        self.assertEqual(book[0]['volume'], 100.0)
+
+    def test_build_initial_book_zero_volume_delete(self):
+        db = _mk_db()
+        self.addCleanup(db.close)
+        _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A', 'Mmid': 'MM1'})
+        _insert(db, 2, 'l2', 600, {'Price': '10.0', 'Volume': '0', 'Side': 'A', 'Mmid': 'MM1'})
+        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        self.assertEqual(count, 2)
+        self.assertEqual(book, [])
+
+    def test_build_initial_book_empty_without_l2(self):
+        db = _mk_db()
+        self.addCleanup(db.close)
+        _insert(db, 1, 'tos', 500, {'Price': '10.0', 'Size': '5', 'Type': '0'})
+        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        self.assertEqual(count, 0)
+        self.assertEqual(book, [])
 
 
 if __name__ == '__main__':

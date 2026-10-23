@@ -81,6 +81,15 @@ function rawData(doc){
     return Number(a.recv)-Number(b.recv);
   });
   const book=new Map(),sequences=new Map(),snapshots=[];let timestamp=null;
+  if(Array.isArray(doc.initial_book)&&doc.initial_book.length){
+    for(const q of doc.initial_book){
+      const side=q.side,price=Number(q.price),volume=Number(q.volume),mmid=String(q.mmid||'');
+      if(!['A','B'].includes(side)||!Number.isFinite(price)||price<=0||!Number.isFinite(volume)||volume<0)continue;
+      const key=JSON.stringify([side,price,mmid]);
+      if(volume===0)book.delete(key);else book.set(key,{side,price,volume,mmid});
+    }
+    timestamp=doc.start_ns!==undefined?Number(BigInt(doc.start_ns)/1000000n):(events.length?recvMs(events[0]):null);
+  }
   function emit(){
     const sides={B:new Map(),A:new Map()};
     for(const quote of book.values()){
@@ -278,7 +287,8 @@ let loadSeq=0,loadAbort=null;
 function describeReport(report){
   if(!report)return '';
   const items=[];
-  if(report.initial_book_complete===false)items.push('初始盘口不完整（未回填区间前）');
+  if(report.rebuild_count>0)items.push('已回填区间前盘口 '+report.rebuild_count+' 条');
+  else if(report.initial_book_complete===false)items.push('初始盘口不完整（未回填区间前）');
   const counts=report.counts||{};
   let excluded=0;for(const k in counts)if(k.startsWith('tos_excluded_type_'))excluded+=counts[k];
   if(excluded)items.push('排除非实时 TOS '+excluded+' 条');

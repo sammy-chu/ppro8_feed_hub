@@ -143,6 +143,65 @@ def query_replay(connection, symbol, start_ns, end_ns, max_events=None, timeout_
     }
 
 
+def build_initial_book(connection, symbol, start_ns, max_events=None, timeout_s=None):
+    """重建 start_ns 之前的盘口状态，返回 (initial_book, rebuild_count)。
+
+    initial_book 为 [{side, price, volume, mmid}] 列表（volume=0 的删除已应用）。
+    受 max_events/timeout_s 约束，超限抛 ReplayLimitError，不假装完整。
+    """
+    book = {}
+    processed = 0
+    handler_set = False
+    if timeout_s is not None:
+        deadline = time.monotonic() + timeout_s
+
+        def _abort():
+            return 1 if time.monotonic() > deadline else 0
+
+        connection.set_progress_handler(_abort, 1000)
+        handler_set = True
+    try:
+        rows = connection.execute(
+            '''SELECT received_ns, fields_json FROM events
+               WHERE symbol=? AND received_ns<? AND feed='l2'
+               ORDER BY received_ns, seq''',
+            (symbol, start_ns),
+        )
+        for received_ns, fields_json in rows:
+            processed += 1
+            if max_events is not None and processed > max_events:
+                raise ReplayLimitError(f'初始盘口重建事件数超过上限 {max_events}')
+            try:
+                fields = json.loads(fields_json)
+                side = fields['Side']
+                if side not in ('A', 'B'):
+                    continue
+                price = float(fields['Price'])
+                volume = float(fields['Volume'])
+                if not math.isfinite(price) or not math.isfinite(volume) or price <= 0 or volume < 0:
+                    continue
+                mmid = fields.get('Mmid', '')
+            except (KeyError, ValueError, TypeError):
+                continue
+            key = (side, price, mmid)
+            if volume == 0:
+                book.pop(key, None)
+            else:
+                book[key] = volume
+    except sqlite3.OperationalError as exc:
+        if 'interrupted' in str(exc):
+            raise ReplayLimitError('初始盘口重建超时') from exc
+        raise
+    finally:
+        if handler_set:
+            connection.set_progress_handler(None, 0)
+    initial_book = [
+        {'side': side, 'price': price, 'volume': volume, 'mmid': mmid}
+        for (side, price, mmid), volume in sorted(book.items())
+    ]
+    return initial_book, processed
+
+
 def _scan_archive(path):
     """读取单个库的 coverage 聚合，返回该会话的目录描述。"""
     db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
