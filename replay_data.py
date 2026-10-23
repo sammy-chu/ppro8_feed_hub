@@ -209,10 +209,14 @@ def _scan_archive(path):
         rows = db.execute('''SELECT day, symbol, feed, count, first_ns, last_ns
                              FROM coverage ORDER BY day, symbol, feed''').fetchall()
         session_id = None
+        copy_created_at = None
         try:
             hello_row = db.execute("SELECT value FROM metadata WHERE key='hello'").fetchone()
             if hello_row:
                 session_id = json.loads(hello_row[0]).get('session_id')
+            created_row = db.execute("SELECT value FROM metadata WHERE key='copy_created_at'").fetchone()
+            if created_row:
+                copy_created_at = json.loads(created_row[0])
         except Exception:
             session_id = None
     finally:
@@ -233,7 +237,7 @@ def _scan_archive(path):
          'feeds': sorted(v['feeds'])}
         for (day, symbol), v in sorted(symbols_map.items())
     ]
-    return {'id': session_id, 'days': sorted(days_set), 'symbols': symbols}
+    return {'id': session_id, 'days': sorted(days_set), 'symbols': symbols, 'copy_created_at': copy_created_at}
 
 
 def list_archives(root):
