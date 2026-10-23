@@ -108,7 +108,7 @@ def query_replay(connection, symbol, start_ns, end_ns, max_events=None, timeout_
         for seq, feed, received_ns, fields_json in rows:
             processed += 1
             if max_events is not None and processed > max_events:
-                raise ReplayLimitError(f'事件数超过上限 {max_events}')
+                raise ReplayLimitError(f'播放区间事件数超过上限 {max_events}')
             counts[feed + '_input'] += 1
             try:
                 kind, payload = convert_event(symbol, seq, feed, received_ns, fields_json)
@@ -143,14 +143,96 @@ def query_replay(connection, symbol, start_ns, end_ns, max_events=None, timeout_
     }
 
 
-def build_initial_book(connection, symbol, start_ns, max_events=None, timeout_s=None):
-    """重建 start_ns 之前的盘口状态，返回 (initial_book, rebuild_count)。
+CHECKPOINT_VERSION = 1
 
-    initial_book 为 [{side, price, volume, mmid}] 列表（volume=0 的删除已应用）。
+
+def apply_l2_to_book(book, fields_json):
+    """解析并应用一条 L2 增量到 book（dict，key=(side, price, mmid)）。返回 True 表示应用。"""
+    try:
+        fields = json.loads(fields_json)
+        side = fields['Side']
+        if side not in ('A', 'B'):
+            return False
+        price = float(fields['Price'])
+        volume = float(fields['Volume'])
+        if not math.isfinite(price) or not math.isfinite(volume) or price <= 0 or volume < 0:
+            return False
+        mmid = fields.get('Mmid', '')
+    except (KeyError, ValueError, TypeError):
+        return False
+    key = (side, price, mmid)
+    if volume == 0:
+        book.pop(key, None)
+    else:
+        book[key] = volume
+    return True
+
+
+def _load_checkpoint(checkpoint_dir, archive_id, copy_created_at, symbol, start_ns):
+    """读取 start_ns 之前最近的检查点，返回 {'book','last_received_ns','last_seq'} 或 None。"""
+    path = Path(checkpoint_dir) / f'{symbol}.json'
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    try:
+        if (not isinstance(data, dict) or
+                data.get('checkpoint_version') != CHECKPOINT_VERSION or
+                data.get('symbol') != symbol or
+                not archive_id or not copy_created_at or
+                data.get('archive_id') != archive_id or
+                data.get('copy_created_at') != copy_created_at):
+            return None
+        best = None
+        best_key = None
+        for cp in data['checkpoints']:
+            key = (int(cp['last_received_ns']), int(cp['last_seq']))
+            if key[0] < start_ns and (best_key is None or key > best_key):
+                best, best_key = cp, key
+        if best is None:
+            return None
+        book = {}
+        for q in best['book']:
+            side, price, volume = q['side'], float(q['price']), float(q['volume'])
+            mmid = q.get('mmid', '')
+            if (side not in ('A', 'B') or not isinstance(mmid, str) or
+                    not math.isfinite(price) or not math.isfinite(volume) or
+                    price <= 0 or volume <= 0):
+                return None
+            book[(side, price, mmid)] = volume
+        return {'book': book, 'last_received_ns': best_key[0], 'last_seq': best_key[1]}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def build_initial_book(connection, symbol, start_ns, max_events=None, timeout_s=None,
+                       checkpoint_dir=None, archive_id=None):
+    """重建 start_ns 之前的盘口状态，返回 (initial_book, rebuild_count, used_checkpoint)。
+
+    若提供 checkpoint_dir，优先读取 start_ns 之前最近的检查点，仅补放其后的增量。
     受 max_events/timeout_s 约束，超限抛 ReplayLimitError，不假装完整。
     """
     book = {}
     processed = 0
+    used_checkpoint = False
+    start_after = None
+
+    if checkpoint_dir:
+        copy_created_at = None
+        try:
+            row = connection.execute("SELECT value FROM metadata WHERE key='copy_created_at'").fetchone()
+            if row:
+                copy_created_at = json.loads(row[0])
+        except Exception:
+            copy_created_at = None
+        cp = _load_checkpoint(checkpoint_dir, archive_id, copy_created_at, symbol, start_ns)
+        if cp:
+            book = cp['book']
+            start_after = (cp['last_received_ns'], cp['last_seq'])
+            used_checkpoint = True
+
     handler_set = False
     if timeout_s is not None:
         deadline = time.monotonic() + timeout_s
@@ -161,33 +243,25 @@ def build_initial_book(connection, symbol, start_ns, max_events=None, timeout_s=
         connection.set_progress_handler(_abort, 1000)
         handler_set = True
     try:
-        rows = connection.execute(
-            '''SELECT received_ns, fields_json FROM events
-               WHERE symbol=? AND received_ns<? AND feed='l2'
-               ORDER BY received_ns, seq''',
-            (symbol, start_ns),
-        )
-        for received_ns, fields_json in rows:
+        if start_after:
+            last_ns, last_seq = start_after
+            rows = connection.execute(
+                '''SELECT received_ns, seq, fields_json FROM events
+                   WHERE symbol=? AND received_ns<? AND feed='l2'
+                     AND (received_ns > ? OR (received_ns = ? AND seq > ?))
+                   ORDER BY received_ns, seq''',
+                (symbol, start_ns, last_ns, last_ns, last_seq))
+        else:
+            rows = connection.execute(
+                '''SELECT received_ns, seq, fields_json FROM events
+                   WHERE symbol=? AND received_ns<? AND feed='l2'
+                   ORDER BY received_ns, seq''',
+                (symbol, start_ns))
+        for received_ns, seq, fields_json in rows:
             processed += 1
             if max_events is not None and processed > max_events:
-                raise ReplayLimitError(f'初始盘口重建事件数超过上限 {max_events}')
-            try:
-                fields = json.loads(fields_json)
-                side = fields['Side']
-                if side not in ('A', 'B'):
-                    continue
-                price = float(fields['Price'])
-                volume = float(fields['Volume'])
-                if not math.isfinite(price) or not math.isfinite(volume) or price <= 0 or volume < 0:
-                    continue
-                mmid = fields.get('Mmid', '')
-            except (KeyError, ValueError, TypeError):
-                continue
-            key = (side, price, mmid)
-            if volume == 0:
-                book.pop(key, None)
-            else:
-                book[key] = volume
+                raise ReplayLimitError(f'历史补放事件数超过上限 {max_events}')
+            apply_l2_to_book(book, fields_json)
     except sqlite3.OperationalError as exc:
         if 'interrupted' in str(exc):
             raise ReplayLimitError('初始盘口重建超时') from exc
@@ -199,7 +273,7 @@ def build_initial_book(connection, symbol, start_ns, max_events=None, timeout_s=
         {'side': side, 'price': price, 'volume': volume, 'mmid': mmid}
         for (side, price, mmid), volume in sorted(book.items())
     ]
-    return initial_book, processed
+    return initial_book, processed, used_checkpoint
 
 
 def _scan_archive(path):

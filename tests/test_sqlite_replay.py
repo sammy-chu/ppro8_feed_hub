@@ -176,7 +176,8 @@ class ReplayDataTest(unittest.TestCase):
         db = _mk_db()
         self.addCleanup(db.close)
         _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A', 'Mmid': 'MM1'})
-        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        book, count, used_cp = build_initial_book(db, 'AMD.BL', 1000)
+        self.assertFalse(used_cp)
         self.assertEqual(count, 1)
         self.assertEqual(book, [{'side': 'A', 'price': 10.0, 'volume': 100.0, 'mmid': 'MM1'}])
 
@@ -186,7 +187,7 @@ class ReplayDataTest(unittest.TestCase):
         _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A'})
         _insert(db, 2, 'l2', 1000, {'Price': '10.0', 'Volume': '200', 'Side': 'A'})
         _insert(db, 3, 'l2', 1500, {'Price': '10.0', 'Volume': '300', 'Side': 'A'})
-        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        book, count, _ = build_initial_book(db, 'AMD.BL', 1000)
         self.assertEqual(count, 1)
         self.assertEqual(book[0]['volume'], 100.0)
 
@@ -195,7 +196,7 @@ class ReplayDataTest(unittest.TestCase):
         self.addCleanup(db.close)
         _insert(db, 1, 'l2', 500, {'Price': '10.0', 'Volume': '100', 'Side': 'A', 'Mmid': 'MM1'})
         _insert(db, 2, 'l2', 600, {'Price': '10.0', 'Volume': '0', 'Side': 'A', 'Mmid': 'MM1'})
-        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        book, count, _ = build_initial_book(db, 'AMD.BL', 1000)
         self.assertEqual(count, 2)
         self.assertEqual(book, [])
 
@@ -203,10 +204,91 @@ class ReplayDataTest(unittest.TestCase):
         db = _mk_db()
         self.addCleanup(db.close)
         _insert(db, 1, 'tos', 500, {'Price': '10.0', 'Size': '5', 'Type': '0'})
-        book, count = build_initial_book(db, 'AMD.BL', 1000)
+        book, count, _ = build_initial_book(db, 'AMD.BL', 1000)
         self.assertEqual(count, 0)
         self.assertEqual(book, [])
 
 
 if __name__ == '__main__':
     unittest.main()
+
+class CheckpointTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _mk_db()
+        self.addCleanup(self.db.close)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / 'AMD.BL.json'
+        self.db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
+        self.db.execute("INSERT INTO metadata VALUES ('copy_created_at', ?)", (json.dumps('copy-1'),))
+        from replay_data import CHECKPOINT_VERSION
+        self.doc = dict(checkpoint_version=CHECKPOINT_VERSION, archive_id='archive-1',
+                        copy_created_at='copy-1', symbol='AMD.BL', checkpoints=[
+                            dict(last_received_ns='100', last_seq='1', book=[
+                                dict(side='A', price=10, volume=5, mmid='X')])])
+        _insert(self.db, 1, 'l2', 100, dict(Side='A', Price='10', Volume='5', Mmid='X'))
+        _insert(self.db, 2, 'l2', 100, dict(Side='A', Price='10', Volume='0', Mmid='X'))
+        _insert(self.db, 3, 'l2', 200, dict(Side='B', Price='9', Volume='7', Mmid='Y'))
+        _insert(self.db, 4, 'l2', 300, dict(Side='B', Price='9', Volume='99', Mmid='Y'))
+
+    def run_checkpoint(self, start=300):
+        self.path.write_text(json.dumps(self.doc), encoding='utf-8')
+        return build_initial_book(self.db, 'AMD.BL', start,
+                                  checkpoint_dir=self.tmp.name, archive_id='archive-1')
+
+    def test_same_nanosecond_delete_and_start_exclusion(self):
+        actual, count, used = self.run_checkpoint()
+        expected = build_initial_book(self.db, 'AMD.BL', 300)[0]
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual, [dict(side='B', price=9.0, volume=7.0, mmid='Y')])
+        self.assertEqual(count, 2)
+        self.assertTrue(used)
+
+    def test_checkpoint_exactly_at_start_not_used(self):
+        book, count, used = self.run_checkpoint(100)
+        self.assertEqual((book, count, used), ([], 0, False))
+
+    def test_latest_same_timestamp_sequence_selected(self):
+        self.doc['checkpoints'].append(dict(last_received_ns='100', last_seq='2', book=[]))
+        _, count, used = self.run_checkpoint()
+        self.assertEqual(count, 1)
+        self.assertTrue(used)
+
+    def test_identity_and_version_mismatch_fall_back(self):
+        for key, value in [('checkpoint_version', -1), ('archive_id', 'other'),
+                           ('copy_created_at', 'other'), ('symbol', 'OTHER')]:
+            with self.subTest(key=key):
+                old = self.doc[key]
+                self.doc[key] = value
+                book, count, used = self.run_checkpoint()
+                self.assertFalse(used)
+                self.assertEqual(count, 3)
+                self.assertEqual(book, build_initial_book(self.db, 'AMD.BL', 300)[0])
+                self.doc[key] = old
+
+    def test_missing_copy_identity_falls_back(self):
+        self.db.execute('DELETE FROM metadata')
+        self.assertFalse(self.run_checkpoint()[2])
+
+    def test_corrupt_json_and_missing_file_fall_back(self):
+        for text in ['not-json', '[]', '{"checkpoints":null}']:
+            with self.subTest(text=text):
+                self.path.write_text(text, encoding='utf-8')
+                self.assertFalse(build_initial_book(self.db, 'AMD.BL', 300,
+                    checkpoint_dir=self.tmp.name, archive_id='archive-1')[2])
+        self.path.unlink()
+        self.assertFalse(build_initial_book(self.db, 'AMD.BL', 300,
+            checkpoint_dir=self.tmp.name, archive_id='archive-1')[2])
+
+    def test_invalid_checkpoint_payload_falls_back(self):
+        for cp in [{}, dict(last_received_ns='bad', last_seq='1', book=[]),
+                   dict(last_received_ns='100', last_seq='1', book=[dict(side='A', price=10, volume=float('nan'))])]:
+            with self.subTest(cp=cp):
+                self.doc['checkpoints'] = [cp]
+                self.assertFalse(self.run_checkpoint()[2])
+
+    def test_history_limit_still_enforced_after_checkpoint(self):
+        self.run_checkpoint()
+        with self.assertRaisesRegex(ReplayLimitError, '历史补放'):
+            build_initial_book(self.db, 'AMD.BL', 300, max_events=1,
+                checkpoint_dir=self.tmp.name, archive_id='archive-1')

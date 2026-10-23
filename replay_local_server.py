@@ -19,6 +19,7 @@ QUERY_TIMEOUT_S = 10
 class ReplayHandler(BaseHTTPRequestHandler):
     index_html = b''
     recordings = ''
+    checkpoints = ''
 
     def log_message(self, fmt, *args):
         pass
@@ -84,8 +85,9 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if not db.execute('SELECT 1 FROM coverage WHERE symbol=? LIMIT 1', (symbol,)).fetchone():
                 self._send_json(404, {'error': {'message': 'symbol not in archive'}})
                 return
-            initial_book, rebuild_count = build_initial_book(db, symbol, start_ns,
-                                                             max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
+            initial_book, rebuild_count, used_cp = build_initial_book(
+                db, symbol, start_ns, max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S,
+                checkpoint_dir=self.checkpoints, archive_id=archive)
             result = query_replay(db, symbol, start_ns, end_ns,
                                   max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
         except ReplayLimitError as exc:
@@ -102,7 +104,9 @@ class ReplayHandler(BaseHTTPRequestHandler):
             '仅 Type=0 成交计入；其他类型排除，不按价格数量去重真实成交。',
             '页面按毫秒合并显示；文件以 received_ns、event_seq 保留原始顺序。',
         ]
-        if initial_book:
+        if used_cp:
+            warnings.append(f'已回填区间前盘口（检查点 + 补放 {rebuild_count} 条）；初始盘口完整性仍视为不完整。')
+        elif initial_book:
             warnings.append(f'已回填区间前盘口，重建事件 {rebuild_count} 条；初始盘口完整性仍视为不完整。')
         else:
             warnings.append('区间前没有可回填的盘口，从空盘口应用区间内增量。')
@@ -148,11 +152,13 @@ class ReplayHandler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--recordings', default='market_archive/ipc_sessions')
+    parser.add_argument('--checkpoints', default='')
     parser.add_argument('--port', type=int, default=18787)
     args = parser.parse_args()
 
     ReplayHandler.index_html = INDEX_FILE.read_bytes()
     ReplayHandler.recordings = args.recordings
+    ReplayHandler.checkpoints = args.checkpoints
     server = ThreadingHTTPServer(('127.0.0.1', args.port), ReplayHandler)
     try:
         server.serve_forever()
