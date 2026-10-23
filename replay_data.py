@@ -121,24 +121,21 @@ def _scan_archive(path):
         db.close()
     if not session_id:
         session_id = path.stem
-    # 按 day -> symbol 聚合；同一 symbol 跨 feed 合并首末时间并去重 feed。
-    days_map = {}
+    # 按 (day, symbol) 聚合；同一 symbol 跨 feed 合并首末时间并去重 feed。
+    symbols_map = {}
+    days_set = set()
     for day, symbol, feed, _count, first_ns, last_ns in rows:
-        symbols = days_map.setdefault(day, {})
-        entry = symbols.setdefault(symbol, {'first_ns': first_ns, 'last_ns': last_ns, 'feeds': set()})
+        days_set.add(day)
+        entry = symbols_map.setdefault((day, symbol), {'first_ns': first_ns, 'last_ns': last_ns, 'feeds': set()})
         entry['first_ns'] = min(entry['first_ns'], first_ns)
         entry['last_ns'] = max(entry['last_ns'], last_ns)
         entry['feeds'].add(feed)
-    days = [
-        {'day': day,
-         'symbols': [
-             {'symbol': symbol, 'first_ns': str(v['first_ns']), 'last_ns': str(v['last_ns']),
-              'feeds': sorted(v['feeds'])}
-             for symbol, v in sorted(symbols.items())
-         ]}
-        for day, symbols in sorted(days_map.items())
+    symbols = [
+        {'day': day, 'symbol': symbol, 'first_ns': str(v['first_ns']), 'last_ns': str(v['last_ns']),
+         'feeds': sorted(v['feeds'])}
+        for (day, symbol), v in sorted(symbols_map.items())
     ]
-    return {'id': session_id, 'days': days}
+    return {'id': session_id, 'days': sorted(days_set), 'symbols': symbols}
 
 
 def list_archives(root):

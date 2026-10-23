@@ -4,12 +4,15 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from replay_data import list_archives
+
 ALLOWED_HOSTS = {'127.0.0.1', 'localhost'}
 INDEX_FILE = Path(__file__).resolve().parent / 'public' / 'sqlite-replay.html'
 
 
 class ReplayHandler(BaseHTTPRequestHandler):
     index_html = b''
+    recordings = ''
 
     def log_message(self, fmt, *args):
         pass
@@ -42,6 +45,8 @@ class ReplayHandler(BaseHTTPRequestHandler):
                 self._serve_index()
             elif self.path == '/api/health':
                 self._send_json(200, {'status': 'ok'})
+            elif self.path == '/api/catalog':
+                self._send_json(200, list_archives(self.recordings))
             else:
                 self._send_json(404, {'error': {'message': 'not found'}})
         except Exception:
@@ -55,6 +60,7 @@ def main():
     args = parser.parse_args()
 
     ReplayHandler.index_html = INDEX_FILE.read_bytes()
+    ReplayHandler.recordings = args.recordings
     server = ThreadingHTTPServer(('127.0.0.1', args.port), ReplayHandler)
     try:
         server.serve_forever()

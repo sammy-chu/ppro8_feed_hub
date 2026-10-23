@@ -126,18 +126,20 @@ class ReplayDataTest(unittest.TestCase):
             self.assertIn('broken.sqlite3', result['errors'][0]['archive'])
 
             a = next(x for x in result['archives'] if x['id'] == 'a' * 32)
-            self.assertEqual([d['day'] for d in a['days']], ['2026-10-22', '2026-10-23'])
-            amd22 = next(s for s in a['days'][0]['symbols'] if s['symbol'] == 'AMD.BL')
+            self.assertEqual(a['days'], ['2026-10-22', '2026-10-23'])
+            amd22 = next(s for s in a['symbols'] if s['day'] == '2026-10-22' and s['symbol'] == 'AMD.BL')
             self.assertEqual(amd22['first_ns'], '100')
             self.assertEqual(amd22['last_ns'], '200')
             self.assertEqual(amd22['feeds'], ['l2', 'tos'])
-            sym23 = {s['symbol']: s for s in a['days'][1]['symbols']}
-            self.assertEqual(sym23['AMD.BL']['first_ns'], '300')
-            self.assertEqual(sym23['AMD.BL']['last_ns'], '400')
-            self.assertEqual(sym23['INTC']['feeds'], ['l2'])
+            amd23 = next(s for s in a['symbols'] if s['day'] == '2026-10-23' and s['symbol'] == 'AMD.BL')
+            self.assertEqual(amd23['first_ns'], '300')
+            self.assertEqual(amd23['last_ns'], '400')
+            intc23 = next(s for s in a['symbols'] if s['day'] == '2026-10-23' and s['symbol'] == 'INTC')
+            self.assertEqual(intc23['feeds'], ['l2'])
 
             b = next(x for x in result['archives'] if x['id'] == 'b' * 32)
-            self.assertEqual(b['days'][0]['symbols'][0]['symbol'], 'NVDA')
+            self.assertEqual(b['days'], ['2026-10-23'])
+            self.assertEqual(b['symbols'][0]['symbol'], 'NVDA')
 
     def test_list_archives_missing_table_state(self):
         with tempfile.TemporaryDirectory() as tmp:
