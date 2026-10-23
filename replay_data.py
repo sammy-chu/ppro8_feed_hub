@@ -6,6 +6,8 @@
 from collections import Counter
 import json
 import math
+from pathlib import Path
+import sqlite3
 
 # 错误示例最多保留的条数，避免把巨量坏行全部塞进响应。
 MAX_ERROR_EXAMPLES = 20
@@ -100,3 +102,56 @@ def query_replay(connection, symbol, start_ns, end_ns):
         'counts': dict(counts),
         'error_examples': error_examples,
     }
+
+
+def _scan_archive(path):
+    """读取单个库的 coverage 聚合，返回该会话的目录描述。"""
+    db = sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        rows = db.execute('''SELECT day, symbol, feed, count, first_ns, last_ns
+                             FROM coverage ORDER BY day, symbol, feed''').fetchall()
+        session_id = None
+        try:
+            hello_row = db.execute("SELECT value FROM metadata WHERE key='hello'").fetchone()
+            if hello_row:
+                session_id = json.loads(hello_row[0]).get('session_id')
+        except Exception:
+            session_id = None
+    finally:
+        db.close()
+    if not session_id:
+        session_id = path.stem
+    # 按 day -> symbol 聚合；同一 symbol 跨 feed 合并首末时间并去重 feed。
+    days_map = {}
+    for day, symbol, feed, _count, first_ns, last_ns in rows:
+        symbols = days_map.setdefault(day, {})
+        entry = symbols.setdefault(symbol, {'first_ns': first_ns, 'last_ns': last_ns, 'feeds': set()})
+        entry['first_ns'] = min(entry['first_ns'], first_ns)
+        entry['last_ns'] = max(entry['last_ns'], last_ns)
+        entry['feeds'].add(feed)
+    days = [
+        {'day': day,
+         'symbols': [
+             {'symbol': symbol, 'first_ns': str(v['first_ns']), 'last_ns': str(v['last_ns']),
+              'feeds': sorted(v['feeds'])}
+             for symbol, v in sorted(symbols.items())
+         ]}
+        for day, symbols in sorted(days_map.items())
+    ]
+    return {'id': session_id, 'days': days}
+
+
+def list_archives(root):
+    """扫描 root 下的 *.sqlite3，返回各会话的 coverage 聚合与单库错误。
+
+    不遍历 events 表；单个库损坏只进入 errors，不影响其他库。
+    返回 {'archives': [...], 'errors': [...]}。
+    """
+    archives = []
+    errors = []
+    for path in sorted(Path(root).glob('*.sqlite3')):
+        try:
+            archives.append(_scan_archive(path))
+        except Exception as exc:
+            errors.append({'archive': path.name, 'error': f'{type(exc).__name__}: {exc}'})
+    return {'archives': archives, 'errors': errors}

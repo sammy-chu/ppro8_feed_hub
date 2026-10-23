@@ -1,12 +1,13 @@
 import json
 import sqlite3
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from replay_data import convert_event, query_replay, ExcludedTos, MAX_ERROR_EXAMPLES
+from replay_data import convert_event, query_replay, list_archives, ExcludedTos, MAX_ERROR_EXAMPLES
 
 
 def _mk_db():
@@ -20,9 +21,20 @@ def _insert(db, seq, feed, received_ns, fields, symbol='AMD.BL'):
                (seq, feed, received_ns, json.dumps(fields), symbol))
 
 
+def _make_archive(path, session_id, coverage_rows):
+    db = sqlite3.connect(path)
+    db.execute('CREATE TABLE coverage (day TEXT, symbol TEXT, feed TEXT, count INTEGER, first_ns INTEGER, last_ns INTEGER)')
+    db.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
+    db.execute("INSERT INTO metadata VALUES ('hello', ?)", (json.dumps({'session_id': session_id}),))
+    db.executemany('INSERT INTO coverage VALUES (?,?,?,?,?,?)', coverage_rows)
+    db.commit()
+    db.close()
+
+
 class ReplayDataTest(unittest.TestCase):
     def test_same_ns_ordered_by_seq(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         _insert(db, 3, 'l2', 200, {'Price': '10.0', 'Volume': '100', 'Side': 'A'})
         _insert(db, 1, 'l2', 200, {'Price': '10.1', 'Volume': '200', 'Side': 'B'})
         result = query_replay(db, 'AMD.BL', 100, 300)
@@ -30,6 +42,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_start_inclusive_end_exclusive(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         for seq, ns in [(1, 100), (2, 200), (3, 300)]:
             _insert(db, seq, 'l2', ns, {'Price': '10.0', 'Volume': '100', 'Side': 'A'})
         result = query_replay(db, 'AMD.BL', 100, 300)
@@ -37,6 +50,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_zero_volume_delete_preserved(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         _insert(db, 1, 'l2', 100, {'Price': '10.0', 'Volume': '0', 'Side': 'A'})
         result = query_replay(db, 'AMD.BL', 0, 200)
         self.assertEqual(len(result['events']), 1)
@@ -44,6 +58,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_duplicate_trades_kept(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         for seq, ns in [(1, 100), (2, 200)]:
             _insert(db, seq, 'tos', ns, {'Price': '10.0', 'Size': '5', 'Type': '0'})
         result = query_replay(db, 'AMD.BL', 0, 300)
@@ -51,6 +66,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_non_realtime_tos_excluded(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         _insert(db, 1, 'tos', 100, {'Price': '10.0', 'Size': '5', 'Type': '1'})
         result = query_replay(db, 'AMD.BL', 0, 200)
         self.assertEqual(result['trades'], [])
@@ -58,6 +74,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_bad_json_and_nan_counted(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         db.execute('INSERT INTO events (seq, feed, received_ns, fields_json, symbol) VALUES (?,?,?,?,?)',
                    (1, 'l2', 100, 'not-json', 'AMD.BL'))
         _insert(db, 2, 'l2', 200, {'Price': 'NaN', 'Volume': '100', 'Side': 'A'})
@@ -68,6 +85,7 @@ class ReplayDataTest(unittest.TestCase):
 
     def test_error_examples_limited(self):
         db = _mk_db()
+        self.addCleanup(db.close)
         for seq in range(1, MAX_ERROR_EXAMPLES + 5):
             db.execute('INSERT INTO events (seq, feed, received_ns, fields_json, symbol) VALUES (?,?,?,?,?)',
                        (seq, 'l2', seq, 'bad', 'AMD.BL'))
@@ -87,6 +105,52 @@ class ReplayDataTest(unittest.TestCase):
     def test_convert_event_excluded_tos(self):
         with self.assertRaises(ExcludedTos):
             convert_event('AMD.BL', 1, 'tos', 100, json.dumps({'Price': '10.0', 'Size': '5', 'Type': '1'}))
+
+    def test_list_archives_discovers_and_isolates_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _make_archive(root / 'a.sqlite3', 'a' * 32, [
+                ('2026-10-22', 'AMD.BL', 'l2', 10, 100, 200),
+                ('2026-10-22', 'AMD.BL', 'tos', 5, 120, 180),
+                ('2026-10-23', 'AMD.BL', 'l2', 8, 300, 400),
+                ('2026-10-23', 'INTC', 'l2', 3, 310, 390),
+            ])
+            _make_archive(root / 'b.sqlite3', 'b' * 32, [
+                ('2026-10-23', 'NVDA', 'tos', 7, 500, 600),
+            ])
+            (root / 'broken.sqlite3').write_text('not a sqlite file', encoding='utf-8')
+
+            result = list_archives(root)
+            self.assertEqual(len(result['archives']), 2)
+            self.assertEqual(len(result['errors']), 1)
+            self.assertIn('broken.sqlite3', result['errors'][0]['archive'])
+
+            a = next(x for x in result['archives'] if x['id'] == 'a' * 32)
+            self.assertEqual([d['day'] for d in a['days']], ['2026-10-22', '2026-10-23'])
+            amd22 = next(s for s in a['days'][0]['symbols'] if s['symbol'] == 'AMD.BL')
+            self.assertEqual(amd22['first_ns'], '100')
+            self.assertEqual(amd22['last_ns'], '200')
+            self.assertEqual(amd22['feeds'], ['l2', 'tos'])
+            sym23 = {s['symbol']: s for s in a['days'][1]['symbols']}
+            self.assertEqual(sym23['AMD.BL']['first_ns'], '300')
+            self.assertEqual(sym23['AMD.BL']['last_ns'], '400')
+            self.assertEqual(sym23['INTC']['feeds'], ['l2'])
+
+            b = next(x for x in result['archives'] if x['id'] == 'b' * 32)
+            self.assertEqual(b['days'][0]['symbols'][0]['symbol'], 'NVDA')
+
+    def test_list_archives_missing_table_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = sqlite3.connect(root / 'no_coverage.sqlite3')
+            db.execute('CREATE TABLE events (seq INTEGER PRIMARY KEY)')
+            db.commit()
+            db.close()
+            result = list_archives(root)
+            self.assertEqual(result['archives'], [])
+            self.assertEqual(len(result['errors']), 1)
+            self.assertIn('no_coverage.sqlite3', result['errors'][0]['archive'])
+            self.assertIn('coverage', result['errors'][0]['error'])
 
 
 if __name__ == '__main__':
