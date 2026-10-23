@@ -17,7 +17,7 @@ main{max-width:1680px}
 </head>
 <body><main>
 <header><div><h1>L2 盘口与成交回放</h1><div id="meta" class="sub"></div></div><div><label class="file">导入盘口<input id="file" type="file" accept=".csv,.json,.gz,.ndjson" aria-label="导入 L2 增量或盘口快照"></label> <label class="file">导入成交<input id="tradeFile" type="file" accept=".csv,.json,.ndjson" aria-label="导入成交记录"></label></div></header>
-<div class="picker" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;font-size:13px;"><label>会话 <select id="archiveSelect" aria-label="录制会话"></select></label><label>日期 <select id="daySelect" aria-label="录制日期"></select></label><label>股票 <input id="symbolSelect" list="recordedSymbols" aria-label="股票" placeholder="搜索股票"></label><datalist id="recordedSymbols"></datalist><label>开始 <input id="rangeStart" type="datetime-local" step="0.001" aria-label="开始时间"></label><label>结束 <input id="rangeEnd" type="datetime-local" step="0.001" aria-label="结束时间"></label><button id="loadRange" disabled>加载回放</button><span id="pickerStatus" class="sub"></span></div>
+<div class="picker" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;font-size:13px;"><label>会话 <select id="archiveSelect" aria-label="录制会话"></select></label><label>日期 <select id="daySelect" aria-label="录制日期"></select></label><label>股票 <input id="symbolSelect" list="recordedSymbols" aria-label="股票" placeholder="搜索股票"></label><datalist id="recordedSymbols"></datalist><label>开始 <input id="rangeStart" type="datetime-local" step="0.001" aria-label="开始时间"></label><label>结束 <input id="rangeEnd" type="datetime-local" step="0.001" aria-label="结束时间"></label><button id="loadRange" disabled>加载回放</button><span id="pickerStatusEl" class="sub"></span></div>
 <div class="notice" id="notice">部分盘口：缺少起始完整快照，仅展示已观测到的档位。按接收时间毫秒推进，同一毫秒的更新合并应用。</div>
 <section class="quotes" aria-label="最优报价"><div class="quote"><div class="label">最高买价</div><div class="value bid" id="bestBid">—</div></div><div class="quote"><div class="label">最低卖价</div><div class="value ask" id="bestAsk">—</div></div><div class="quote"><div class="label">价差</div><div class="value" id="spread">—</div></div></section>
 <div class="sub" id="tradeSummary" style="margin-bottom:12px"></div>
@@ -244,7 +244,7 @@ $('tradeFile').onchange=async e=>{
 };
 // —— 目录选择器（步骤 6）——
 let catalog={archives:[],errors:[]};
-function pickerStatus(text){const el=$('pickerStatus');if(el)el.textContent=text;}
+function pickerStatus(text){const el=$('pickerStatusEl');if(el)el.textContent=text;}
 function beijingOf(ns){const ms=Number(BigInt(ns)/1000000n);return new Date(ms+8*3600000).toISOString().slice(0,23);}
 function currentArchive(){return catalog.archives.find(a=>a.id===$('archiveSelect').value);}
 function currentSymbols(){const a=currentArchive();return a?a.symbols.filter(s=>s.day===$('daySelect').value):[];}
