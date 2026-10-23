@@ -71,7 +71,15 @@ function recvMs(e){
   return Number(BigInt(seconds)*1000n+BigInt((fraction+'000').slice(0,3)));
 }
 function rawData(doc){
-  const events=doc.events.slice().sort((a,b)=>Number(a.recv)-Number(b.recv));
+  const events=doc.events.slice().sort((a,b)=>{
+    if(a.received_ns!==undefined&&b.received_ns!==undefined){
+      const d=BigInt(a.received_ns)-BigInt(b.received_ns);
+      if(d!==0n)return d>0n?1:-1;
+      const ds=BigInt(a.event_seq||0)-BigInt(b.event_seq||0);
+      return ds===0n?0:(ds>0n?1:-1);
+    }
+    return Number(a.recv)-Number(b.recv);
+  });
   const book=new Map(),sequences=new Map(),snapshots=[];let timestamp=null;
   function emit(){
     const sides={B:new Map(),A:new Map()};
@@ -86,11 +94,11 @@ function rawData(doc){
     const ts=recvMs(e);if(!Number.isFinite(ts))throw new Error('无效接收时间');
     if(timestamp!==null&&ts!==timestamp)emit();timestamp=ts;
     if(!['A','B'].includes(e.side))continue;
-    const price=Number(e.price),volume=Number(e.volume),seq=Number(e.seq||0),mmid=String(e.mmid||'');
+    const price=Number(e.price),volume=Number(e.volume),seq=(e.event_seq!==undefined||e.seq!==undefined)?BigInt(e.event_seq??e.seq):0n,mmid=String(e.mmid||'');
     if(!Number.isFinite(price)||price<=0||!Number.isFinite(volume)||volume<0)throw new Error('L2 增量价格或数量无效');
     const key=JSON.stringify([e.side,price,mmid]);
-    if(seq>0&&seq<=(sequences.get(key)??-1))continue;
-    if(seq>0)sequences.set(key,seq);
+    if(seq>0n&&seq<=(sequences.get(key)??-1n))continue;
+    if(seq>0n)sequences.set(key,seq);
     if(volume===0)book.delete(key);else book.set(key,{side:e.side,price,volume,mmid});
   }
   if(timestamp!==null)emit();return{symbol:doc.symbol||'VEEA.BL',partial:true,snapshots,eventCount:events.length};
@@ -234,8 +242,8 @@ function currentSymbols(){const a=currentArchive();return a?a.symbols.filter(s=>
 function fillArchives(){
   const sel=$('archiveSelect');sel.textContent='';
   for(const a of catalog.archives){const opt=document.createElement('option');opt.value=a.id;opt.textContent=a.id;sel.appendChild(opt);}
-  if(catalog.archives.length){sel.value=catalog.archives[0].id;fillDays();}
-  else pickerStatus(catalog.errors.length?('目录加载失败：'+catalog.errors[0].error):'目录为空');
+  if(catalog.archives.length){sel.value=catalog.archives[0].id;fillDays();$('loadRange').disabled=false;}
+  else{$('loadRange').disabled=true;pickerStatus(catalog.errors.length?('目录加载失败：'+catalog.errors[0].error):'目录为空');}
 }
 function fillDays(){
   const a=currentArchive();const sel=$('daySelect');sel.textContent='';
@@ -254,7 +262,7 @@ function fillSymbols(){
 function setDefaultRange(sym){
   const startNs=BigInt(sym.first_ns),lastNs=BigInt(sym.last_ns);
   const fiveMin=5n*60n*1000000000n;
-  const endNs=startNs+fiveMin<lastNs?startNs+fiveMin:lastNs;
+  const endNs=startNs+fiveMin<lastNs?startNs+fiveMin:lastNs+1000000n;
   $('rangeStart').value=beijingOf(startNs.toString());
   $('rangeEnd').value=beijingOf(endNs.toString());
 }
@@ -265,6 +273,41 @@ async function loadCatalog(){
 $('archiveSelect').onchange=fillDays;
 $('daySelect').onchange=fillSymbols;
 $('symbolSelect').oninput=()=>{const s=currentSymbols().find(x=>x.symbol===$('symbolSelect').value);if(s)setDefaultRange(s);};
+// —— 一键加载（步骤 7）——
+let loadSeq=0,loadAbort=null;
+function describeReport(report){
+  if(!report)return '';
+  const items=[];
+  if(report.initial_book_complete===false)items.push('初始盘口不完整（未回填区间前）');
+  const counts=report.counts||{};
+  let excluded=0;for(const k in counts)if(k.startsWith('tos_excluded_type_'))excluded+=counts[k];
+  if(excluded)items.push('排除非实时 TOS '+excluded+' 条');
+  const invalid=(counts.l2_invalid||0)+(counts.tos_invalid||0);
+  if(invalid)items.push('跳过无效事件 '+invalid+' 条');
+  return items.join('；');
+}
+async function loadRange(){
+  const archive=$('archiveSelect').value,symbol=$('symbolSelect').value,start=$('rangeStart').value,end=$('rangeEnd').value;
+  if(!archive||!symbol||!start||!end){pickerStatus('请完整选择会话、股票和时间范围');return;}
+  const mySeq=++loadSeq;if(loadAbort)loadAbort.abort();loadAbort=new AbortController();
+  const btn=$('loadRange');btn.disabled=true;btn.textContent='加载中…';pickerStatus('正在加载…');
+  try{
+    const params=new URLSearchParams({archive,symbol,start:start+'+08:00',end:end+'+08:00'});
+    const response=await fetch('/api/replay?'+params,{signal:loadAbort.signal});
+    const doc=await response.json();
+    if(mySeq!==loadSeq)return;
+    if(!response.ok)throw new Error(doc.error?.message||('加载失败 HTTP '+response.status));
+    load(doc);
+    pickerStatus(describeReport(doc.report));
+  }catch(error){
+    if(error.name==='AbortError'||mySeq!==loadSeq)return;
+    pickerStatus('加载失败：'+error.message);
+    $('error').textContent='加载失败：'+error.message;$('error').hidden=false;
+  }finally{
+    if(mySeq===loadSeq){btn.disabled=false;btn.textContent='加载回放';}
+  }
+}
+$('loadRange').onclick=loadRange;
 loadCatalog();
 load(JSON.parse($('initial-data').textContent));
 </script></body></html>
