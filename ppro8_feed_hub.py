@@ -54,6 +54,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from l2_raw_recorder import L2RawRecorder
+from recording_ipc import RecordingBridge
 from callback_diagnostics import stage, timed_lock, measured
 from hub_subscriptions import SubscriptionManager, load_active_symbols
 
@@ -115,6 +116,10 @@ parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--record-backend', choices=('ipc', 'local'), default='ipc', help='Independent recorder handoff (default) or legacy in-process files')
+parser.add_argument('--record-ipc-port', type=int, default=18786, help='Loopback recording worker TCP port')
+parser.add_argument('--record-buffer-mb', type=int, default=128, help='Conservative Hub volatile handoff byte budget MiB')
+parser.add_argument('--record-drain-timeout', type=float, default=10, help='Hub shutdown handoff drain timeout seconds')
 parser.add_argument('--record-batch-size', type=int, default=2048, help='Maximum raw events drained per write batch')
 parser.add_argument('--record-flush-interval', type=float, default=0.5, help='Raw file fsync interval seconds; larger values increase crash-loss exposure')
 parser.add_argument('--record-shards', type=int, default=32, help='Raw file partitions per feed for --record-all; 0 keeps per-symbol files')
@@ -681,12 +686,20 @@ def main():
         missing = selected - {s.upper() for s in symbols}
         if missing:
             raise ValueError(f'L2 raw recording symbols not subscribed: {sorted(missing)}')
-        _l2_raw_recorder = L2RawRecorder(
-            args.l2_raw_output, selected, queue_size=args.record_queue_size,
-            max_open_files=args.record_max_open_files,
-            feeds=('l2', 'tos') if args.record_all else ('l2',),
-            shards=args.record_shards if args.record_all else 0,
-            batch_size=args.record_batch_size, flush_interval=args.record_flush_interval)
+        feeds = ('l2', 'tos') if args.record_all else ('l2',)
+        if args.record_backend == 'ipc':
+            _l2_raw_recorder = RecordingBridge(
+                args.l2_raw_output, selected, feeds=feeds, port=args.record_ipc_port,
+                capacity=args.record_queue_size, max_bytes=args.record_buffer_mb * 1024 * 1024,
+                batch_size=min(args.record_batch_size, 512), drain_timeout=args.record_drain_timeout)
+            logger.info('Independent recording bridge listening on 127.0.0.1:%d; start market_recording_worker.py',
+                        args.record_ipc_port)
+        else:
+            _l2_raw_recorder = L2RawRecorder(
+                args.l2_raw_output, selected, queue_size=args.record_queue_size,
+                max_open_files=args.record_max_open_files, feeds=feeds,
+                shards=args.record_shards if args.record_all else 0,
+                batch_size=args.record_batch_size, flush_interval=args.record_flush_interval)
         try:
             _l2_raw_recorder.write_coverage(subscriptions.coverage_snapshot(), get_client().get_all_queue_stats())
         except Exception:

@@ -579,7 +579,7 @@ class PPro8Client:
                 # 从队列中获取数据，设置超时避免阻塞
                 text = data_queue.get(timeout=1.0)
                 
-                started = diagnostics.begin()
+                started = diagnostics.begin(udp_port)
                 failed = False
                 try:
                     # 调用回调函数处理数据

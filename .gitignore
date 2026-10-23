@@ -113,6 +113,7 @@ kapp/
 mes_live/
 mes_live_deploy/
 market_archive/
+player_exports/
 
 # ========================
 # 进程 PID 文件

@@ -7,9 +7,14 @@ import time
 _local = threading.local()
 
 
-def begin():
+def begin(port=None):
+    _local.port = port
     _local.stages = {}
     return time.perf_counter()
+
+
+def current_port():
+    return getattr(_local, 'port', None)
 
 
 def add(name, seconds):
@@ -52,6 +57,7 @@ def finish(stats, start, failed=False):
     elapsed = (time.perf_counter() - start) * 1000
     values = getattr(_local, 'stages', {})
     _local.stages = None
+    _local.port = None
     stats['callback_count'] = stats.get('callback_count', 0) + 1
     stats['callback_errors'] = stats.get('callback_errors', 0) + int(failed)
     stats['callback_total_ms'] = stats.get('callback_total_ms', 0.0) + elapsed

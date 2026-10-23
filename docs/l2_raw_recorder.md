@@ -1,3 +1,5 @@
+> 当前默认录制后端已切换为独立进程 IPC。首次切换与日常操作见 [独立录制说明](independent_recording.md)。本文件下方 JSONL、分片及刷盘参数说明主要适用于 `--record-backend local`。
+
 # L2 原始消息文件录制
 
 由 `ppro8_feed_hub.py` 调用 `l2_raw_recorder.py`，不需要单独启动模块。

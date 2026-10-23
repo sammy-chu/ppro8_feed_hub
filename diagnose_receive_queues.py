@@ -23,7 +23,7 @@ def compare(before, after, seconds):
                    dropped=delta('dropped'), callback_errors=delta('callback_errors'),
                    callback_avg_ms=round(delta('callback_total_ms') / count, 3) if count else None,
                    callback_max_session_ms=round(current.get('callback_max_ms', 0), 3))
-        for key in ('record_total', 'record_lock_wait', 'record_sequence_wait', 'record_stats_wait', 'record_queue_wait',
+        for key in ('record_total', 'record_ipc_lock_wait', 'record_lock_wait', 'record_sequence_wait', 'record_stats_wait', 'record_queue_wait',
                     'book_buffer_lock_wait', 'redis_batch_total', 'redis_execute'):
             row[key + '_ms_per_callback'] = round((stages.get(key, 0) - old_stages.get(key, 0)) / count, 3) if count else None
         rows.append(row)
@@ -42,6 +42,13 @@ def main():
     previous = None
     for _ in range(args.samples):
         try:
+            hub_status = json.loads((Path(args.root) / 'hub_recording_status.json').read_text(encoding='utf-8'))
+            print(json.dumps(dict(hub_handoff={key: hub_status.get(key) for key in
+                             ('session_id', 'updated_at', 'state', 'connected', 'queue_depth', 'buffer_bytes',
+                              'accepted', 'acked', 'dropped', 'last_ack_at')}), ensure_ascii=False), flush=True)
+        except (OSError, ValueError):
+            pass
+        try:
             path = max(Path(args.root).glob('*/coverage_*.json'), key=lambda p: p.stat().st_mtime)
             report = json.loads(path.read_text(encoding='utf-8'))
             stamp = datetime.fromisoformat(report['updated_at'].replace('Z', '+00:00'))
@@ -49,6 +56,7 @@ def main():
                                   report_age_s=round((datetime.now(timezone.utc)-stamp).total_seconds(), 1),
                                   recorder_queue=report['queue_depth'],
                                   summary=report.get('summary', {}), writer=report.get('writer', {}),
+                                  bridge=report.get('bridge', {}),
                                   transport_totals={key: sum((v or {}).get(key, 0) for v in report.get('transport', {}).values())
                                                     for key in ('received', 'processed', 'dropped', 'queue_size')}), ensure_ascii=False), flush=True)
             if previous and previous['session_id'] == report['session_id']:
