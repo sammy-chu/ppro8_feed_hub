@@ -79,8 +79,8 @@ def normalize(symbol, trade_id, fields, tz='Asia/Shanghai', trade_date=None):
                 dt = datetime.fromisoformat(f'{date}T{raw}').replace(tzinfo=zone)
                 return min((dt-timedelta(days=1),dt,dt+timedelta(days=1)),
                            key=lambda value:abs(value.timestamp()-event)).timestamp()
-            # A quote from after the trade, or an old carried-forward quote, is insufficient evidence.
-            if all(0 <= event-quote_event(raw) <= 3 for raw in (bid_time,ask_time)):
+            # Quotes must not come from after the trade; carried-forward quotes have no age limit.
+            if all(0 <= event-quote_event(raw) for raw in (bid_time,ask_time)):
                 quote_source = 'per_tick_l1_market_time'
         except ValueError:
             pass

@@ -61,12 +61,24 @@ class ClusterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalize('TEST.BL','1',dict(fields,market_time=''))
 
-    def test_quote_time_future_stale_missing(self):
+    def test_quote_time_future_missing_and_old_quotes(self):
         fields=dict(price='10',size=50,ts=1792540801,event_time=1792540801,
                     bid='9',ask='11',quote_time='2026-10-21T08:00:00+08:00')
         self.assertTrue(normalize('TEST.BL','1',fields).inside_spread())
-        for value in ('','2026-10-21T08:00:02+08:00','2026-10-21T07:59:57+08:00'):
+        for value in ('','2026-10-21T08:00:02+08:00'):
             self.assertFalse(normalize('TEST.BL','1',dict(fields,quote_time=value)).inside_spread())
+
+    def test_old_quotes_allow_both_microstructure_profiles(self):
+        fields=dict(price='10',size=50,ts=1792540801,event_time=1792540801,
+                    bid='9',ask='11',bid_market_time='07:59:00',ask_market_time='07:58:00')
+        ticks=[normalize('TEST.BL',str(i),dict(fields,event_time=1792540801+i*.001)) for i in range(6)]
+        self.assertTrue(all(t.inside_spread() for t in ticks))
+        for profile, window in (('absorption',3000),('split',50)):
+            with self.subTest(profile=profile):
+                events=Micro(MConfig(profile,window,5,1,6)).process({},ticks[-1],ticks)
+                self.assertTrue(any(e['event_type']=='CLUSTER_DETECTED' for e in events))
+        for changed in (dict(ask_market_time='08:00:02'),dict(bid='11'),dict(ask=''),dict(bid_market_time='bad')):
+            self.assertFalse(normalize('TEST.BL','bad',dict(fields,**changed)).inside_spread())
 
     def test_invalid_quote_member_does_not_hide_valid_suffix(self):
         ts=[replace(tick(0,100),quote_source='missing')]+[tick(i,100+i*.001) for i in range(1,6)]
