@@ -13,10 +13,16 @@ main{max-width:1680px}
 .replay-panels .scroll{height:min(58vh,530px);max-height:530px}
 .replay-panels td,.replay-panels th{padding:9px 8px}
 @media(max-width:950px){.replay-panels{grid-template-columns:minmax(0,1fr)}.replay-panels .scroll{height:auto;max-height:430px}}
+/* MPID detail layout on the original dark replay panels. */
+.books table{table-layout:fixed}
+.books th:first-child{width:40%}.books th:nth-child(2){width:28%}.books th:nth-child(3){width:32%}
+.books .quote-row td{background:var(--band);color:#000}
+.books .quote-row:hover td{background:var(--band);filter:brightness(1.12)}
+.books .summary-row td{background:#192334;font-weight:600}
 </style>
 </head>
 <body><main>
-<header><div><h1>L2 盘口与成交回放</h1><div id="meta" class="sub"></div></div><div><label class="file">导入盘口<input id="file" type="file" accept=".csv,.json,.gz,.ndjson" aria-label="导入 L2 增量或盘口快照"></label> <label class="file">导入成交<input id="tradeFile" type="file" accept=".csv,.json,.ndjson" aria-label="导入成交记录"></label></div></header>
+<header><div><h1>L2 盘口与成交回放</h1><div id="meta" class="sub"></div></div><div><label class="file">加载本地回放包<input id="packageFolder" type="file" webkitdirectory multiple aria-label="选择回放包文件夹"></label> <label class="file">导入盘口<input id="file" type="file" accept=".csv,.json,.gz,.ndjson" aria-label="导入 L2 增量或盘口快照"></label> <label class="file">导入成交<input id="tradeFile" type="file" accept=".csv,.json,.ndjson" aria-label="导入成交记录"></label></div></header>
 <div class="picker" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;font-size:13px;"><label>会话 <select id="archiveSelect" aria-label="录制会话"></select></label><label>日期 <select id="daySelect" aria-label="录制日期"></select></label><label>股票 <input id="symbolSelect" list="recordedSymbols" aria-label="股票" placeholder="搜索股票"></label><datalist id="recordedSymbols"></datalist><label>开始 <input id="rangeStart" type="datetime-local" step="0.001" aria-label="开始时间"></label><label>结束 <input id="rangeEnd" type="datetime-local" step="0.001" aria-label="结束时间"></label><button id="loadRange" disabled>加载回放</button><span id="pickerStatusEl" class="sub"></span><span id="copyTime" class="sub"></span></div>
 <div class="notice" id="notice">部分盘口：缺少起始完整快照，仅展示已观测到的档位。按接收时间毫秒推进，同一毫秒的更新合并应用。</div>
 <section class="quotes" aria-label="最优报价"><div class="quote"><div class="label">最高买价</div><div class="value bid" id="bestBid">—</div></div><div class="quote"><div class="label">最低卖价</div><div class="value ask" id="bestAsk">—</div></div><div class="quote"><div class="label">价差</div><div class="value" id="spread">—</div></div></section>
@@ -27,7 +33,7 @@ main{max-width:1680px}
 <div class="bottomline"><span id="frame"></span><span><input type="time" id="jumpTime" step="0.001" aria-label="跳转时间（北京时间，精确到毫秒）"> <button id="jump">跳转</button></span></div><div id="error" class="error" role="alert" hidden></div>
 </section>
 <div class="replay-panels">
-<section class="books"><div class="book"><div class="bookhead"><h2 class="bid">买盘 · Bid</h2><small id="bidCount"></small></div><div class="scroll"><table><thead><tr><th>档位</th><th>价格</th><th>挂单量</th><th>MMID 数</th></tr></thead><tbody id="bids"></tbody></table></div></div><div class="book"><div class="bookhead"><h2 class="ask">卖盘 · Ask</h2><small id="askCount"></small></div><div class="scroll"><table><thead><tr><th>档位</th><th>价格</th><th>挂单量</th><th>MMID 数</th></tr></thead><tbody id="asks"></tbody></table></div></div></section>
+<section class="books"><div class="book"><div class="bookhead"><h2 class="bid">买盘 · Bid</h2><small id="bidCount"></small></div><div class="scroll"><table><thead><tr><th>MPID</th><th>Px</th><th>Sz</th></tr></thead><tbody id="bids"></tbody></table></div></div><div class="book"><div class="bookhead"><h2 class="ask">卖盘 · Ask</h2><small id="askCount"></small></div><div class="scroll"><table><thead><tr><th>MPID</th><th>Px</th><th>Sz</th></tr></thead><tbody id="asks"></tbody></table></div></div></section>
 <section class="book"><div class="bookhead"><h2>逐笔成交 · Time &amp; Sales</h2><small id="tradeCount"></small></div><div class="scroll"><table><thead><tr><th>接收时间（北京）</th><th>市场时间</th><th>价格</th><th>数量</th><th>买卖方向</th><th>价格 Tick</th></tr></thead><tbody id="tape"></tbody></table></div></section>
 </div>
 <footer>主时间轴按北京时间接收时间对齐：盘口 recv、成交 ts_ms；市场时间单独显示。点击档位查看 MMID 明细，空格播放/暂停，方向键步进。<br>原始时间按毫秒推进；屏幕刷新频率有限，一次刷新可能包含多条更新，均已应用。成交方向为空时显示“—”，不推断买卖。文件仅在浏览器本地读取。</footer>
@@ -81,7 +87,7 @@ function rawData(doc){
     return Number(a.recv)-Number(b.recv);
   });
   const book=new Map(),sequences=new Map(),snapshots=[];let timestamp=null;
-  if(Array.isArray(doc.initial_book)&&doc.initial_book.length){
+  if(Array.isArray(doc.initial_book)){
     for(const q of doc.initial_book){
       const side=q.side,price=Number(q.price),volume=Number(q.volume),mmid=String(q.mmid||'');
       if(!['A','B'].includes(side)||!Number.isFinite(price)||price<=0||!Number.isFinite(volume)||volume<0)continue;
@@ -167,30 +173,34 @@ function schedule(){
     const next=mode==='time'?asOfFrame(data.timeline,Math.min(data.timeline.at(-1).ts_ms,startClock+elapsed)):Math.min(data.timeline.length-1,startIndex+Math.floor(elapsed/500));
     clock=mode==='time'?Math.min(data.timeline.at(-1).ts_ms,startClock+elapsed):data.timeline[next].ts_ms;
     if(next!==index){index=next;render();}else renderClock();
-    if(clock>=data.timeline.at(-1).ts_ms){pause();return;}
+    if(clock>=data.timeline.at(-1).ts_ms){if(streamState&&streamState.cursor<streamState.end){advanceChunk();return;}pause();return;}
     $('status').textContent='播放中 · 毫秒时间轴';timer=requestAnimationFrame(tick);
   }
   timer=requestAnimationFrame(tick);
 }
 function toggle(){if(playing){pause();return;}if(clock>=data.timeline.at(-1).ts_ms){index=0;clock=data.timeline[0].ts_ms;}playing=true;$('play').textContent='暂停';render();schedule();}
 function go(i){index=Math.max(0,Math.min(data.timeline.length-1,i));clock=data.timeline[index].ts_ms;pause();render();}
-function seekTime(ts){clock=Math.max(data.timeline[0].ts_ms,Math.min(data.timeline.at(-1).ts_ms,ts));index=asOfFrame(data.timeline,clock);pause();render();}
+function seekTime(ts){if(streamState?.package){seekPackage(ts);return;}clock=Math.max(data.timeline[0].ts_ms,Math.min(data.timeline.at(-1).ts_ms,ts));index=asOfFrame(data.timeline,clock);pause();render();}
 function renderSide(side){
-  const list=data.timeline[index][side],prev=index?data.timeline[index-1][side]:[];
-  const before=new Map(prev.map(r=>[r[0],JSON.stringify(r)]));const depth=Number($('depth').value);const visible=depth?list.slice(0,depth):list;
-  const box=$(side);box.replaceChildren();const max=Math.max(1,...visible.map(r=>r[1]));
-  $(side==='bids'?'bidCount':'askCount').textContent=list.length+' 档';
-  for(let i=0;i<visible.length;i++){
-    const [price,volume,mm]=visible[i],tr=document.createElement('tr');tr.className='level';
-    if(index&&before.get(price)!==JSON.stringify(visible[i]))tr.classList.add('changed');
-    tr.style.setProperty('--fill',side==='bids'?'#17423888':'#4c263288');tr.style.setProperty('--width',(volume/max*85)+'%');
-    [i+1,price.toFixed(2),number.format(volume),Object.keys(mm).length||'—'].forEach((value,j)=>{const td=document.createElement('td');td.textContent=value;if(j===1)td.className='price '+(side==='bids'?'bid':'ask');tr.append(td);});
-    tr.tabIndex=0;tr.setAttribute('aria-label',(side==='bids'?'买':'卖')+' '+price+'，数量 '+volume+'，查看明细');
-    const expand=()=>{expanded[side]=expanded[side]===price?null:price;renderSide(side);};tr.onclick=expand;tr.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();expand();}};box.append(tr);
-    if(expanded[side]===price){const detail=document.createElement('tr');detail.className='detail';const cell=document.createElement('td');cell.colSpan=4;cell.textContent=Object.entries(mm).map(([k,v])=>k+': '+number.format(v)).join('  ·  ')||'无 MMID 明细';detail.append(cell);box.append(detail);}
+  const list=data.timeline[index][side],depth=Number($('depth').value);
+  const visible=depth?list.slice(0,depth):list,box=$(side);box.replaceChildren();
+  const palette=['#ffff66','#ff2525','#009dff','#8755ad','#2929ee','#00d914','#d21bd0','#b9ad65','#60bcab','#cba000'];
+  $(side==='bids'?'bidCount':'askCount').textContent=list.length+' 档 · 色带区分价位';
+  function row(values,cls,color){
+    const tr=document.createElement('tr');tr.className=cls;
+    if(color)tr.style.setProperty('--band',color);
+    for(const value of values){const td=document.createElement('td');td.textContent=value;tr.append(td);}
+    box.append(tr);
   }
-  if(!visible.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=4;td.className='empty';td.textContent='当前没有已知档位';tr.append(td);box.append(tr);}
+  visible.forEach(([price,volume,mm],rank)=>{
+    const entries=Object.entries(mm).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
+    if(!entries.length)entries.push(['—',volume]);
+    entries.forEach(([mpid,size],i)=>row([mpid||'—',price.toFixed(2),number.format(size)],
+      'quote-row'+(i===0?' group-start':''),palette[rank%palette.length]));
+  });
+  if(!visible.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=3;td.className='empty';td.textContent='当前没有已知报价';tr.append(td);box.append(tr);}
 }
+
 function render(){
   const s=data.timeline[index],b=s.bids[0]?.[0],a=s.asks[0]?.[0];
   $('bestBid').textContent=b===undefined?'—':b.toFixed(2);$('bestAsk').textContent=a===undefined?'—':a.toFixed(2);$('spread').textContent=a===undefined||b===undefined?'—':(a-b).toFixed(2);
@@ -199,21 +209,22 @@ function render(){
 }
 function renderTrades(){
   const end=data.timeline[index].tradeEnd,box=$('tape');box.replaceChildren();
-  $('tradeCount').textContent='已播 '+end+' / '+data.trades.length+' 笔 · 显示最近 50 笔';
-  for(let i=end-1;i>=Math.max(0,end-50);i--){
-    const t=data.trades[i],row=document.createElement('tr');
+  const visible=recentTrades(data,end,streamState?.history||[]);
+  $('tradeCount').textContent='当前块已播 '+end+' / '+data.trades.length+' 笔 · 跨块显示最近 '+visible.length+' 笔';
+  for(let i=visible.length-1;i>=0;i--){
+    const t=visible[i],row=document.createElement('tr');
     row.setAttribute('aria-label','成交 '+time(t.ts_ms,true)+'，价格 '+t.price+'，数量 '+t.size);
     const side=String(t.side||'').toUpperCase(),tick=String(t.tick||'').toUpperCase();
     const values=[time(t.ts_ms,true),t.market_time||'—',t.price.toFixed(2),number.format(t.size),side==='B'?'B 买':side==='S'?'S 卖':'—',tick==='U'?'▲':tick==='D'?'▼':tick||'—'];
     values.forEach((v,j)=>{const cell=document.createElement('td');cell.textContent=v;if(j===2)cell.className=tick==='U'?'bid':tick==='D'?'ask':'';row.append(cell);});box.append(row);
   }
-  if(!end){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=6;cell.className='empty';cell.textContent=data.trades.length?'当前时刻尚无成交':'未导入成交数据';row.append(cell);box.append(row);}
+  if(!visible.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=6;cell.className='empty';cell.textContent=data.trades.length?'当前时刻尚无成交':'未导入成交数据';row.append(cell);box.append(row);}
 }
 function renderClock(){
-  $('current').textContent=time(clock,true);$('seek').value=Math.floor(clock-data.timeline[0].ts_ms);$('seek').setAttribute('aria-valuetext',time(clock,true));
+  $('current').textContent=time(clock,true);$('seek').value=Math.floor(clock-(streamState?.package?streamState.packageStart:data.timeline[0].ts_ms));$('seek').setAttribute('aria-valuetext',time(clock,true));
   if(document.activeElement!==$('jumpTime'))$('jumpTime').value=time(clock,true);
-  const point=data.timeline[index],trade=point.tradeEnd?data.trades[point.tradeEnd-1]:null;
-  $('tradeSummary').textContent='最新成交 '+(trade?trade.price.toFixed(2)+' × '+number.format(trade.size)+' · '+time(trade.ts_ms,true):'—')+'　已播成交量（本文件） '+number.format(data.cumulative[point.tradeEnd])+'　盘口最近更新 '+(point.bookTime===null?'尚无记录':time(point.bookTime,true));
+  const point=data.timeline[index],trade=point.tradeEnd?data.trades[point.tradeEnd-1]:(streamState?.history?.at(-1)||null);
+  $('tradeSummary').textContent='最新成交 '+(trade?trade.price.toFixed(2)+' × '+number.format(trade.size)+' · '+time(trade.ts_ms,true):'—')+'　已播成交量（所选区间） '+number.format((streamState?.volume||0)+data.cumulative[point.tradeEnd])+'　盘口最近更新 '+(point.bookTime===null?'尚无记录':time(point.bookTime,true));
 }
 function load(doc){
   const next=normalize(doc);if(data)pause();data=next;index=0;clock=data.timeline[0].ts_ms;expanded={bids:null,asks:null};
@@ -221,18 +232,18 @@ function load(doc){
   $('meta').textContent=data.symbol+' · '+new Date(first+8*3600000).toISOString().slice(0,10)+' · '+data.timeline.length+' 个联合时刻'+(data.eventCount?' · '+data.eventCount+' 条盘口增量':'')+' · '+data.trades.length+' 笔成交';
   $('notice').hidden=!data.partial;$('start').textContent=time(first,true);$('end').textContent=time(last,true);$('seek').max=last-first;$('error').hidden=true;render();pause();
 }
-$('play').onclick=toggle;$('first').onclick=()=>go(0);$('prev').onclick=()=>go(index-1);$('next').onclick=()=>go(index+1);$('seek').oninput=e=>seekTime(data.timeline[0].ts_ms+Number(e.target.value));$('depth').onchange=render;
+$('play').onclick=toggle;$('first').onclick=()=>streamState?.package?seekPackage(streamState.packageStart):go(0);$('prev').onclick=()=>go(index-1);$('next').onclick=()=>go(index+1);$('seek').onchange=e=>seekTime((streamState?.package?streamState.packageStart:data.timeline[0].ts_ms)+Number(e.target.value));$('depth').onchange=render;
 $('speed').onchange=schedule;$('mode').onchange=schedule;
 $('jump').onclick=()=>{const value=$('jumpTime').value;if(!value)return;const day=new Date(data.timeline[0].ts_ms+8*3600000).toISOString().slice(0,10);seekTime(Date.parse(day+'T'+value+'+08:00'));};
 document.addEventListener('keydown',e=>{if(['INPUT','SELECT','BUTTON','TEXTAREA','TR'].includes(e.target.tagName))return;if(e.code==='Space'){e.preventDefault();toggle();}else if(e.key==='ArrowLeft'){e.preventDefault();go(index-1);}else if(e.key==='ArrowRight'){e.preventDefault();go(index+1);}});
 $('file').onchange=async e=>{
-  const file=e.target.files[0];if(!file)return;pause();
+  const file=e.target.files[0];if(!file)return;streamState=null;if(loadAbort)loadAbort.abort();pause();
   try{let bytes=await file.arrayBuffer();if(file.name.endsWith('.gz')){if(!globalThis.DecompressionStream)throw new Error('当前浏览器不支持 gzip，请导入 CSV');bytes=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();}
     const text=new TextDecoder().decode(bytes);load(file.name.endsWith('.csv')?csvData(text):file.name.endsWith('.ndjson')?{events:text.split(/\r?\n/).filter(s=>s.trim()).map(JSON.parse)}:JSON.parse(text));
   }catch(error){$('error').textContent='导入失败：'+error.message;$('error').hidden=false;}finally{e.target.value='';}
 };
 $('tradeFile').onchange=async e=>{
-  const file=e.target.files[0];if(!file)return;pause();
+  const file=e.target.files[0];if(!file)return;streamState=null;if(loadAbort)loadAbort.abort();pause();
   try{
     const text=(await file.text()).replace(/^\uFEFF/,'');let trades;
     if(file.name.endsWith('.csv')){const [headers,...rows]=csvRows(text);trades=rows.map(row=>Object.fromEntries(headers.map((h,i)=>[h,row[i]])));}
@@ -302,19 +313,149 @@ function describeReport(report){
   if(invalid)items.push('跳过无效事件 '+invalid+' 条');
   return items.join('；');
 }
+// Only the current normalized chunk and one raw prefetched chunk are retained.
+let streamState=null;
+async function fetchChunk(state,from,width=60000,continuation=false){
+  if(state.package)return readPackageChunk(state,from);
+  const end=Math.min(state.end,from+width);
+  const params=new URLSearchParams({archive:state.archive,symbol:state.symbol,
+    start:new Date(from).toISOString(),end:new Date(end).toISOString(),initial:continuation?'skip':'build'});
+  const response=await fetch('/api/replay?'+params,{signal:state.signal});
+  const doc=await response.json();
+  if(response.status===413&&width>1000&&!doc.error?.message?.includes('历史')&&!doc.error?.message?.includes('初始盘口'))return fetchChunk(state,from,Math.max(1000,Math.floor(width/2)),continuation);
+  if(response.status===404&&doc.error?.message==='empty_range')
+    return {doc:{symbol:state.symbol,events:[],trades:[],initial_book:[],start_ns:String(BigInt(from)*1000000n)},from,end};
+  if(!response.ok)throw new Error(doc.error?.message||('HTTP '+response.status));
+  return {doc,from,end};
+}
+function installChunk(state,chunk){
+  state.history=chunk.history||[];
+  load(chunk.doc);
+  // Carry the last state through the silent tail up to the exclusive boundary.
+  const tail=data.timeline.at(-1);
+  if(tail.ts_ms<chunk.end-1)data.timeline.push({...tail,ts_ms:chunk.end-1});
+  state.cursor=state.package?chunk.position+1:chunk.end;
+  $('end').textContent=time(chunk.end-1,true);
+  $('seek').max=state.package?state.packageEnd-1-state.packageStart:chunk.end-1-data.timeline[0].ts_ms;
+  if(state.package){$('start').textContent=time(state.packageStart,true);$('end').textContent=time(state.packageEnd-1,true);}
+  renderClock();
+  pickerStatus('分块回放 '+time(chunk.from)+' — '+time(chunk.end)+' / 结束 '+time(state.package?state.packageEnd:state.end));
+  // Resolve failures as values immediately, preventing unhandled prefetch rejection.
+  state.pending=state.cursor<state.end?fetchChunk(state,state.cursor,60000,true).then(value=>({value}),error=>({error})):null;
+}
+async function advanceChunk(){
+  const state=streamState;
+  pause();$('status').textContent='等待下一块…';
+  try{
+    const pending=await state.pending;
+    if(state!==streamState||state.signal.aborted)return;
+    if(pending.error)throw pending.error;
+    const tail=data.timeline.at(-1);
+    const initial=[];
+    for(const [side,levels] of [['B',tail.bids],['A',tail.asks]]){
+      for(const [price,volume,mm] of levels){
+        const entries=Object.entries(mm);
+        if(entries.length)for(const [mmid,size] of entries)initial.push({side,price,volume:size,mmid});
+        else initial.push({side,price,volume,mmid:''});
+      }
+    }
+    if(!state.package)pending.value.doc.initial_book=initial;
+    pending.value.doc.start_ns=String(BigInt(pending.value.from)*1000000n);
+    if(!state.package)pending.value.history=recentTrades(data,data.trades.length,state.history||[]);
+    state.volume+=data.cumulative.at(-1);
+    installChunk(state,pending.value);
+    playing=true;$('play').textContent='暂停';schedule();
+  }catch(error){if(error.name!=='AbortError'){pickerStatus('下一块加载失败：'+error.message);$('status').textContent='已暂停，请重新加载';}}
+}
+function recentTrades(current,end,history){
+  return history.concat(current.trades.slice(Math.max(0,end-50),end)).slice(-50);
+}
+async function readPackageChunk(state,position){
+  const entry=state.manifest.chunks[position];
+  const doc=JSON.parse(await state.files.get(entry.file).text());
+  if(doc.symbol!==state.symbol||doc.session_id!==entry.session_id||!Array.isArray(doc.ordered_events)||!Array.isArray(doc.initial_book))throw new Error('分块结构或身份不匹配：'+entry.file);
+  const events=[],trades=[];
+  for(const event of doc.ordered_events){
+    if(event.feed==='l2')events.push(event);
+    else if(event.feed==='tos')trades.push(event);
+    else throw new Error('未知事件类型');
+  }
+  const from=Number(BigInt(doc.start_ns)/1000000n);
+  const last=Number(BigInt(doc.last_ns)/1000000n);
+  // Next chunk may share the same millisecond; never discard events at that boundary.
+  const next=state.manifest.chunks[position+1];
+  const end=next?Math.max(last+1,Number(BigInt(next.start_ns)/1000000n)):last+1;
+  let history=[];
+  for(let i=position-1;i>=0&&history.length<50;i--){
+    if(state.signal.aborted)throw new DOMException('Cancelled','AbortError');
+    const previous=JSON.parse(await state.files.get(state.manifest.chunks[i].file).text());
+    const rows=previous.ordered_events.filter(e=>e.feed==='tos').map(e=>({...e,
+      ts_ms:Number(e.ts_ms),price:Number(e.price),size:Number(e.size)}));
+    history=rows.slice(-(50-history.length)).concat(history);
+  }
+  return {position,from,end,history,doc:{...doc,events,trades,partial:true}};
+}
+async function seekPackage(target){
+  const state=streamState,version=++state.seekVersion;
+  pause();target=Math.max(state.packageStart,Math.min(state.packageEnd-1,target));
+  let position=0;
+  for(let i=1;i<state.manifest.chunks.length;i++){
+    if(Number(BigInt(state.manifest.chunks[i].start_ns)/1000000n)<=target)position=i;else break;
+  }
+  pickerStatus('正在定位全局时间…');
+  try{
+    // Read earlier raw chunks for exact cumulative volume, discarding each after summing.
+    // Cache only numeric prefix totals, never historical snapshots.
+    while(state.prefixVolumes.length<=position){
+      const i=state.prefixVolumes.length-1,entry=state.manifest.chunks[i];
+      const raw=JSON.parse(await state.files.get(entry.file).text());
+      if(state!==streamState||version!==state.seekVersion)return;
+      const total=raw.ordered_events.filter(e=>e.feed==='tos').reduce((sum,e)=>sum+Number(e.size),0);
+      state.prefixVolumes.push(state.prefixVolumes.at(-1)+total);
+    }
+    const chunk=await readPackageChunk(state,position);
+    if(state!==streamState||version!==state.seekVersion)return;
+    state.volume=state.prefixVolumes[position];installChunk(state,chunk);
+    clock=target;index=asOfFrame(data.timeline,clock);pause();render();
+  }catch(error){if(state===streamState)pickerStatus('定位失败：'+error.message);}
+}
+async function openPackage(files){
+  streamState=null;pause();const version=++loadSeq;
+  if(loadAbort)loadAbort.abort();loadAbort=new AbortController();
+  try{
+    const map=new Map();
+    for(const file of files){if(map.has(file.name))throw new Error('存在重复文件名：'+file.name);map.set(file.name,file);}
+    if(!map.has('manifest.json'))throw new Error('文件夹中没有 manifest.json');
+    const manifest=JSON.parse(await map.get('manifest.json').text());
+    if(manifest.schema_version!==1||!manifest.symbol||!Array.isArray(manifest.chunks)||!manifest.chunks.length)throw new Error('回放包清单无效');
+    for(const entry of manifest.chunks){
+      if(!/^chunk_\d+\.json$/.test(entry.file)||!map.has(entry.file))throw new Error('缺少分块：'+entry.file);
+    }
+    const state={package:true,manifest,files:map,symbol:manifest.symbol,
+      end:manifest.chunks.length,cursor:0,volume:0,signal:loadAbort.signal,
+      packageStart:Number(BigInt(manifest.chunks[0].start_ns)/1000000n),
+      prefixVolumes:[0],seekVersion:0,packageEnd:Number(BigInt(manifest.chunks.at(-1).last_ns)/1000000n)+1};
+    const first=await readPackageChunk(state,0);
+    if(version!==loadSeq)return;
+    streamState=state;installChunk(state,first);
+    $('error').hidden=false;$('error').textContent='本地回放包 · '+manifest.symbol+' · '+manifest.date+' · '+manifest.chunks.length+' 块。会话切换重置盘口；会话重叠可能重复成交。';
+  }catch(error){if(version===loadSeq){pickerStatus('回放包加载失败：'+error.message);}}
+}
 async function loadRange(){
   const archive=$('archiveSelect').value,symbol=$('symbolSelect').value,start=$('rangeStart').value,end=$('rangeEnd').value;
   if(!archive||!symbol||!start||!end){pickerStatus('请完整选择会话、股票和时间范围');return;}
+  streamState=null;pause();
   const mySeq=++loadSeq;if(loadAbort)loadAbort.abort();loadAbort=new AbortController();
   const btn=$('loadRange');btn.disabled=true;btn.textContent='加载中…';pickerStatus('正在加载…');
   try{
-    const params=new URLSearchParams({archive,symbol,start:start+'+08:00',end:end+'+08:00'});
-    const response=await fetch('/api/replay?'+params,{signal:loadAbort.signal});
-    const doc=await response.json();
+    const from=Date.parse(start+'+08:00'),to=Date.parse(end+'+08:00');
+    if(!Number.isFinite(from)||!Number.isFinite(to)||to<=from)throw new Error('结束时间必须晚于开始时间');
+    const state={archive,symbol,end:to,cursor:from,volume:0,signal:loadAbort.signal,pending:null};
+    const chunk=await fetchChunk(state,from);
     if(mySeq!==loadSeq)return;
-    if(!response.ok)throw new Error(doc.error?.message||('加载失败 HTTP '+response.status));
-    load(doc);
-    pickerStatus(describeReport(doc.report));
+    streamState=state;
+    installChunk(state,chunk);
+
   }catch(error){
     if(error.name==='AbortError'||mySeq!==loadSeq)return;
     pickerStatus('加载失败：'+error.message);
@@ -323,6 +464,7 @@ async function loadRange(){
     if(mySeq===loadSeq){btn.disabled=false;btn.textContent='加载回放';}
   }
 }
+$('packageFolder').onchange=e=>{if(e.target.files.length)openPackage([...e.target.files]);e.target.value='';};
 $('loadRange').onclick=loadRange;
 loadCatalog();
 load(JSON.parse($('initial-data').textContent));

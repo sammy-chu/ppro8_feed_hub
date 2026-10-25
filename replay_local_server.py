@@ -37,11 +37,13 @@ class ReplayHandler(BaseHTTPRequestHandler):
         return host in ALLOWED_HOSTS
 
     def _serve_index(self):
+        body = INDEX_FILE.read_bytes()
         self.send_response(200)
+        self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Content-Length', str(len(self.index_html)))
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(self.index_html)
+        self.wfile.write(body)
 
     def _serve_replay(self, params):
         def get(key):
@@ -85,9 +87,13 @@ class ReplayHandler(BaseHTTPRequestHandler):
             if not db.execute('SELECT 1 FROM coverage WHERE symbol=? LIMIT 1', (symbol,)).fetchone():
                 self._send_json(404, {'error': {'message': 'symbol not in archive'}})
                 return
-            initial_book, rebuild_count, used_cp = build_initial_book(
-                db, symbol, start_ns, max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S,
-                checkpoint_dir=self.checkpoints, archive_id=archive)
+            if get('initial') == 'skip':
+                # Sequential chunks carry the prior terminal book in the client.
+                initial_book, rebuild_count, used_cp = [], 0, False
+            else:
+                initial_book, rebuild_count, used_cp = build_initial_book(
+                    db, symbol, start_ns, max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S,
+                    checkpoint_dir=self.checkpoints, archive_id=archive)
             result = query_replay(db, symbol, start_ns, end_ns,
                                   max_events=MAX_EVENTS, timeout_s=QUERY_TIMEOUT_S)
         except ReplayLimitError as exc:
@@ -151,10 +157,15 @@ class ReplayHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--data-root', help='prepared replay bundle root (resolved once at startup)')
     parser.add_argument('--recordings', default='market_archive/ipc_sessions')
     parser.add_argument('--checkpoints', default='')
     parser.add_argument('--port', type=int, default=18787)
     args = parser.parse_args()
+
+    if args.data_root:
+        from prepare_replay_data import resolve_bundle
+        args.recordings, args.checkpoints = resolve_bundle(args.data_root)
 
     ReplayHandler.index_html = INDEX_FILE.read_bytes()
     ReplayHandler.recordings = args.recordings
