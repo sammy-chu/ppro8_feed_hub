@@ -1,4 +1,26 @@
-# 单股全天离线回放包导出
+# 股票每日离线回放包导出
+
+## 多股票、日期范围批量导出
+
+指定日期的全部股票（从该日期内的 L2/TOS 数据自动发现）：
+
+```powershell
+python export_replay_day.py --source market_archive/ipc_sessions --all-symbols --date 2026-10-23 --output D:\replay_exports\all_2026-10-23
+```
+
+`--all-symbols` 与 `--symbol` 二选一，也可搭配日期范围。默认在终端显示股票发现、源库扫描、已读取行数、写出行数及股票/日期包的完成数量和百分比；长时间数据库扫描约每两秒报告一次状态。扫描阶段无法预先知道总行数，显示活动状态；写出阶段显示行数进度。最终 JSON 汇总写入 stdout，进度写入 stderr，可用 `--quiet` 关闭。全部股票模式即使只有一只股票也使用批量目录结构。
+
+```powershell
+python export_replay_day.py --source market_archive/ipc_sessions --symbol SOXL.BL TSLA.BL NVDA.BL --start-date 2026-10-20 --end-date 2026-10-23 --output D:\replay_exports\batch_2026-10-20_2026-10-23
+```
+
+日期范围包含首尾两天。`--symbol` 支持空格分隔、逗号分隔或重复指定；股票代码自动转大写并去重。多只股票同一天可使用 `--symbol SOXL.BL TSLA.BL --date 2026-10-23`。`--date` 与 `--start-date/--end-date` 二选一，起止日期必须同时提供。
+
+批量输出根目录下，每个股票每天生成独立目录，例如 `SOXL.BL_2026-10-23/manifest.json`，可单独加载回放。根目录的 `batch_manifest.json` 记录成功包和无有效数据而跳过的组合（包括周末或无录制日期）；全部无数据时只生成汇总文件。批量根目录必须不存在，任何其他错误都会清理本次暂存结果。单股票配合 `--date` 仍直接输出到指定目录，与旧命令兼容；使用日期范围即使仅一天也生成批量目录。
+
+批量模式逐股票、逐日期扫描源库，范围越大耗时越长；时区和分块参数对所有包统一生效。
+
+新录制库文件名格式为 `2026-10-23_040000_BJT_<session_id>.sqlite3`，前缀表示 Hub 会话开始的北京时间，不是数据仅包含的日期。会话跨午夜仍写入同一库，实际覆盖日期以库内 `coverage` 表为准。旧版 `<session_id>.sqlite3` 继续追加，不自动重命名；重启 worker 不会拆分已有会话。目录导出同时兼容两种名称。不要在录制过程中手动重命名 SQLite 或其 WAL/SHM 文件。
 
 命令在仓库根目录执行：
 
