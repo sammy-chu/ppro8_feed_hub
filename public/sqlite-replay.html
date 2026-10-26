@@ -19,6 +19,7 @@ main{max-width:1680px}
 .books .quote-row td{background:var(--band);color:#000}
 .books .quote-row:hover td{background:var(--band);filter:brightness(1.12)}
 .books .summary-row td{background:#192334;font-weight:600}
+.books .quote-row.l1-outside td,.books .quote-row.l1-outside:hover td{background:#68717d;color:#fff;filter:none}
 </style>
 </head>
 <body><main>
@@ -27,6 +28,7 @@ main{max-width:1680px}
 <div class="notice" id="notice">部分盘口：缺少起始完整快照，仅展示已观测到的档位。按接收时间毫秒推进，同一毫秒的更新合并应用。</div>
 <section class="quotes" aria-label="最优报价"><div class="quote"><div class="label">最高买价</div><div class="value bid" id="bestBid">—</div></div><div class="quote"><div class="label">最低卖价</div><div class="value ask" id="bestAsk">—</div></div><div class="quote"><div class="label">价差</div><div class="value" id="spread">—</div></div></section>
 <div class="sub" id="tradeSummary" style="margin-bottom:12px"></div>
+<div class="buttons" style="margin-bottom:12px"><label class="file">导入 L1<input id="l1File" type="file" accept=".json" aria-label="导入 L1 历史报价 JSON"></label><button id="clearL1" disabled>清除 L1</button><label><input id="hideL1Outside" type="checkbox">隐藏与 L1 不一致的盘口</label><span id="l1Summary" class="sub" role="status">未导入 L1 · 导入后，买盘高于 L1 买一、卖盘低于 L1 卖一的档位显示灰色</span></div>
 <section class="controls" aria-label="回放控制">
 <div class="buttons"><button id="first" title="回到第一帧">⏮</button><button id="prev" title="上一帧（左方向键）">上一帧</button><button id="play" class="primary">播放</button><button id="next" title="下一帧（右方向键）">下一帧</button><label>速度<select id="speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option><option value="50">50×</option><option value="100">100×</option></select></label><label>节奏<select id="mode"><option value="time" selected>原始时间 · 毫秒</option><option value="frames">逐帧 · 2 帧/秒</option></select></label><label>档数<select id="depth"><option value="10">前 10 档</option><option value="20">前 20 档</option><option value="0">全部档位</option></select></label><span class="status" id="status" role="status">已暂停</span></div>
 <div class="timebar"><span id="start"></span><strong id="current"></strong><span id="end"></span></div><input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="回放进度">
@@ -158,9 +160,53 @@ function mergeTimeline(snapshots,trades){
 function delayBetween(snapshots,i,mode,speed){return (mode==='time'?Math.max(1,snapshots[i+1].ts_ms-snapshots[i].ts_ms):500)/speed;}
 function nearestFrame(snapshots,ts){let lo=0,hi=snapshots.length;while(lo<hi){const m=(lo+hi)>>1;if(snapshots[m].ts_ms<ts)lo=m+1;else hi=m;}return Math.min(lo,snapshots.length-1);}
 function asOfFrame(snapshots,ts){let lo=0,hi=snapshots.length;while(lo<hi){const m=(lo+hi)>>1;if(snapshots[m].ts_ms<=ts)lo=m+1;else hi=m;}return Math.max(0,lo-1);}
+function l1Timestamp(value){
+  if(typeof value!=='string')return NaN;
+  let text=value.trim();
+  const local=text.match(/^(\d{2})\/(\d{2})\/(\d{4}) (.+)$/);
+  if(local)text=local[3]+'-'+local[2]+'-'+local[1]+'T'+local[4];
+  else text=text.replace(' ','T');
+  text=text.replace(/([+-]\d{2})$/,'$1:00').replace(/([+-]\d{2})(\d{2})$/,'$1:$2');
+  text=text.replace(/(\.\d{3})\d+/,'$1');
+  if(!/(Z|[+-]\d{2}:\d{2})$/i.test(text))return NaN;
+  return Date.parse(text);
+}
+function normalizeL1(doc){
+  if(!Array.isArray(doc)||!doc.length)throw new Error('L1 文件必须是非空报价数组');
+  return doc.map((r,i)=>{
+    const ts_ms=l1Timestamp(r.quote_ts),symbol=String(r.symbol||'').trim().toUpperCase();
+    const bid=r.bid===null||r.bid===undefined||r.bid===''?NaN:Number(r.bid);
+    const ask=r.ask===null||r.ask===undefined||r.ask===''?NaN:Number(r.ask);
+    if(!symbol||!Number.isFinite(ts_ms))throw new Error('L1 第 '+(i+1)+' 条缺少股票或有效 quote_ts（须带时区）');
+    // Retain unavailable quotes so an older valid spread is not carried across them.
+    return {symbol,ts_ms,bid,ask};
+  }).sort((a,b)=>a.ts_ms-b.ts_ms);
+}
+function l1AsOf(rows,symbol,ts){
+  const i=asOfFrame(rows,ts),r=rows[i];
+  if(!r||r.ts_ms>ts||r.symbol!==String(symbol).toUpperCase())return null;
+  if(Math.floor((r.ts_ms+28800000)/86400000)!==Math.floor((ts+28800000)/86400000))return null;
+  return r;
+}
+function l1Outside(side,price,quote){
+  if(!quote)return false;
+  const limit=side==='bids'?quote.bid:side==='asks'?quote.ask:NaN;
+  return Number.isFinite(limit)&&limit>0&&(side==='bids'?price>limit:price<limit);
+}
 /* CORE_END */
 const $=id=>document.getElementById(id);
 let data,index=0,playing=false,timer=null,clock=0,expanded={bids:null,asks:null};
+let l1BySymbol=new Map(),l1Count=0,l1ActiveKey='';
+function currentL1(){return l1AsOf(l1BySymbol.get(String(data.symbol).toUpperCase())||[],data.symbol,clock);}
+function renderL1(){
+  const q=currentL1(),key=String(data.symbol)+'/'+(q?q.ts_ms:'none');
+  $('clearL1').disabled=!l1Count;
+  $('l1Summary').textContent=!l1Count?'未导入 L1 · 导入后，买盘高于 L1 买一、卖盘低于 L1 卖一的档位显示灰色':
+    !q?'已导入 '+l1Count+' 条 L1 · 当前股票、日期和时刻无可用历史报价':
+    'L1 '+(Number.isFinite(q.bid)?q.bid.toFixed(2):'—')+' / '+(Number.isFinite(q.ask)?q.ask.toFixed(2):'—')+' · quote_ts '+time(q.ts_ms,true)+
+    ' · 买盘高于 L1 买一、卖盘低于 L1 卖一标灰；等于报价保留原色，无效报价侧不标灰';
+  if(key!==l1ActiveKey){l1ActiveKey=key;renderSide('bids');renderSide('asks');renderBest();}
+}
 const number=new Intl.NumberFormat('en-US');
 function time(ts,ms=false){return new Date(ts+8*3600000).toISOString().slice(11,ms?23:19);}
 function pause(){playing=false;cancelAnimationFrame(timer);$('play').textContent='播放';$('status').textContent=clock>=data.timeline.at(-1).ts_ms?'已到末帧':'已暂停';}
@@ -181,11 +227,20 @@ function schedule(){
 function toggle(){if(playing){pause();return;}if(clock>=data.timeline.at(-1).ts_ms){index=0;clock=data.timeline[0].ts_ms;}playing=true;$('play').textContent='暂停';render();schedule();}
 function go(i){index=Math.max(0,Math.min(data.timeline.length-1,i));clock=data.timeline[index].ts_ms;pause();render();}
 function seekTime(ts){if(streamState?.package){seekPackage(ts);return;}clock=Math.max(data.timeline[0].ts_ms,Math.min(data.timeline.at(-1).ts_ms,ts));index=asOfFrame(data.timeline,clock);pause();render();}
+function displayedLevels(side){
+  const list=data.timeline[index][side],quote=currentL1();
+  return $('hideL1Outside').checked?list.filter(([price])=>!l1Outside(side,price,quote)):list;
+}
+function renderBest(){
+  const b=displayedLevels('bids')[0]?.[0],a=displayedLevels('asks')[0]?.[0];
+  $('bestBid').textContent=b===undefined?'—':b.toFixed(2);$('bestAsk').textContent=a===undefined?'—':a.toFixed(2);$('spread').textContent=a===undefined||b===undefined?'—':(a-b).toFixed(2);
+}
 function renderSide(side){
-  const list=data.timeline[index][side],depth=Number($('depth').value);
+  const l1=currentL1();
+  const original=data.timeline[index][side],list=displayedLevels(side),depth=Number($('depth').value);
   const visible=depth?list.slice(0,depth):list,box=$(side);box.replaceChildren();
   const palette=['#ffff66','#ff2525','#009dff','#8755ad','#2929ee','#00d914','#d21bd0','#b9ad65','#60bcab','#cba000'];
-  $(side==='bids'?'bidCount':'askCount').textContent=list.length+' 档 · 色带区分价位';
+  $(side==='bids'?'bidCount':'askCount').textContent=list.length+' 档'+(original.length>list.length?' · 已隐藏 '+(original.length-list.length)+' 档':'')+' · 色带区分价位';
   function row(values,cls,color){
     const tr=document.createElement('tr');tr.className=cls;
     if(color)tr.style.setProperty('--band',color);
@@ -196,14 +251,13 @@ function renderSide(side){
     const entries=Object.entries(mm).sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
     if(!entries.length)entries.push(['—',volume]);
     entries.forEach(([mpid,size],i)=>row([mpid||'—',price.toFixed(2),number.format(size)],
-      'quote-row'+(i===0?' group-start':''),palette[rank%palette.length]));
+      'quote-row'+(i===0?' group-start':'')+(l1Outside(side,price,l1)?' l1-outside':''),palette[rank%palette.length]));
   });
-  if(!visible.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=3;td.className='empty';td.textContent='当前没有已知报价';tr.append(td);box.append(tr);}
+  if(!visible.length){const tr=document.createElement('tr'),td=document.createElement('td');td.colSpan=3;td.className='empty';td.textContent=original.length&& !list.length?'当前档位均与 L1 不一致，已隐藏':'当前没有已知报价';tr.append(td);box.append(tr);}
 }
 
 function render(){
-  const s=data.timeline[index],b=s.bids[0]?.[0],a=s.asks[0]?.[0];
-  $('bestBid').textContent=b===undefined?'—':b.toFixed(2);$('bestAsk').textContent=a===undefined?'—':a.toFixed(2);$('spread').textContent=a===undefined||b===undefined?'—':(a-b).toFixed(2);
+  renderBest();
   renderClock();$('frame').textContent='第 '+(index+1)+' / '+data.timeline.length+' 个联合时刻';$('prev').disabled=index===0;$('next').disabled=index===data.timeline.length-1;$('first').disabled=clock===data.timeline[0].ts_ms;
   renderSide('bids');renderSide('asks');renderTrades();
 }
@@ -221,6 +275,7 @@ function renderTrades(){
   if(!visible.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=6;cell.className='empty';cell.textContent=data.trades.length?'当前时刻尚无成交':'未导入成交数据';row.append(cell);box.append(row);}
 }
 function renderClock(){
+  renderL1();
   $('current').textContent=time(clock,true);$('seek').value=Math.floor(clock-(streamState?.package?streamState.packageStart:data.timeline[0].ts_ms));$('seek').setAttribute('aria-valuetext',time(clock,true));
   if(document.activeElement!==$('jumpTime'))$('jumpTime').value=time(clock,true);
   const point=data.timeline[index],trade=point.tradeEnd?data.trades[point.tradeEnd-1]:(streamState?.history?.at(-1)||null);
@@ -242,6 +297,17 @@ $('file').onchange=async e=>{
     const text=new TextDecoder().decode(bytes);load(file.name.endsWith('.csv')?csvData(text):file.name.endsWith('.ndjson')?{events:text.split(/\r?\n/).filter(s=>s.trim()).map(JSON.parse)}:JSON.parse(text));
   }catch(error){$('error').textContent='导入失败：'+error.message;$('error').hidden=false;}finally{e.target.value='';}
 };
+$('l1File').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{
+    const rows=normalizeL1(JSON.parse((await file.text()).replace(/^\uFEFF/,''))),grouped=new Map();
+    for(const row of rows){if(!grouped.has(row.symbol))grouped.set(row.symbol,[]);grouped.get(row.symbol).push(row);}
+    l1BySymbol=grouped;l1Count=rows.length;l1ActiveKey='';$('error').hidden=true;render();
+  }catch(error){$('error').textContent='L1 导入失败：'+error.message;$('error').hidden=false;}
+  finally{e.target.value='';}
+};
+$('hideL1Outside').onchange=render;
+$('clearL1').onclick=()=>{l1BySymbol=new Map();l1Count=0;l1ActiveKey='';render();};
 $('tradeFile').onchange=async e=>{
   const file=e.target.files[0];if(!file)return;streamState=null;if(loadAbort)loadAbort.abort();pause();
   try{
