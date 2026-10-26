@@ -37,6 +37,25 @@ def event(seq, feed='l2'):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_dated_filename_and_legacy_reconnect(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            greeting = hello()
+            greeting['started_at'] = '2026-10-22T20:00:00Z'
+            archive = SessionArchive(folder, greeting)
+            dated = archive.path
+            self.assertEqual(dated.name, '2026-10-23_040000_BJT_' + 'a'*32 + '.sqlite3')
+            archive.commit_events([event(1)])
+            archive.close()
+            legacy = dated.with_name('a'*32 + '.sqlite3')
+            dated.rename(legacy)
+            archive = SessionArchive(folder, greeting)
+            try:
+                self.assertEqual(archive.path, legacy)
+                self.assertEqual(archive.db.execute('SELECT count(*) FROM events').fetchone()[0], 1)
+                self.assertFalse(dated.exists())
+            finally:
+                archive.close()
+
     def test_commit_reopen_and_dedup_preserves_raw_and_coverage(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             archive = SessionArchive(folder, hello())

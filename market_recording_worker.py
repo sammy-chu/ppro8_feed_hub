@@ -32,7 +32,17 @@ class SessionArchive:
         self.output = Path(output).resolve()
         folder = self.output / 'ipc_sessions'
         folder.mkdir(parents=True, exist_ok=True)
-        self.path = folder / f'{session}.sqlite3'
+        # Keep reconnects (including archives created by older workers) in the
+        # same database. The prefix is the Hub session start in Beijing time,
+        # not a promise that all events belong to that calendar day.
+        started = datetime.fromisoformat(hello['started_at'].replace('Z', '+00:00'))
+        if started.tzinfo is None:
+            raise ValueError('Session started_at must include a timezone')
+        legacy = folder / f'{session}.sqlite3'
+        dated = folder / f"{started.astimezone(LOCAL):%Y-%m-%d_%H%M%S}_BJT_{session}.sqlite3"
+        if legacy.exists() and dated.exists():
+            raise ValueError('Multiple archives exist for this session')
+        self.path = legacy if legacy.exists() else dated
         self.db = sqlite3.connect(self.path, timeout=10)
         try:
             self.db.execute('PRAGMA journal_mode=WAL')
