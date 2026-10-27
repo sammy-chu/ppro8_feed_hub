@@ -292,6 +292,29 @@ class RecorderTests(unittest.TestCase):
             self.assertEqual(report['summary']['tos']['written'], 0)
             self.assertIn('disk full', report['error'])
 
+    def test_hub_l1_records_original_messages_before_numeric_parse(self):
+        source = Path(__file__).resolve().parents[1] / 'ppro8_feed_hub.py'
+        tree = ast.parse(source.read_text(encoding='utf-8'))
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_on_l2_l1')
+        with tempfile.TemporaryDirectory() as folder:
+            recorder = L2RawRecorder(folder, ['ACN.BL'], feeds=('l1', 'l2', 'tos'))
+            flushed = []
+            ns = dict(time=time, timed_lock=timed_lock, _l2_raw_recorder=recorder, _l2l1_buf=[],
+                      _l2l1_buf_lock=threading.Lock(), _L2L1_BUF_SIZE=1,
+                      _flush_l2l1_buf=lambda rows: flushed.extend(rows), _current_l1_state={})
+            exec(compile(ast.Module(body=[fn], type_ignores=[]), '<hub callback>', 'exec'), ns)
+            raw = 'LocalTime=08:00:00,Message=L1,Symbol=ACN.BL,BidPrice=28.81,AskPrice=28.90'
+            malformed = raw.replace('Message=L1', 'Message=L1DB').replace('28.81', 'bad')
+            ns['_on_l2_l1'](raw + '\n' + malformed)
+            recorder.close()
+            rows = self.read(folder)
+            self.assertEqual([r['raw'] for r in rows], [raw, malformed])
+            self.assertTrue(all(r['type'] == 'l1_raw' for r in rows))
+            self.assertEqual(rows[1]['fields']['Message'], 'L1DB')
+            self.assertEqual(rows[1]['fields']['BidPrice'], 'bad')
+            self.assertEqual(rows[0]['received_ns'], rows[1]['received_ns'])
+            self.assertTrue(flushed)
+
     def test_hub_records_before_numeric_parse(self):
         source = Path(__file__).resolve().parents[1] / 'ppro8_feed_hub.py'
         tree = ast.parse(source.read_text(encoding='utf-8'))

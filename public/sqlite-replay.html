@@ -28,7 +28,7 @@ main{max-width:1680px}
 <div class="notice" id="notice">部分盘口：缺少起始完整快照，仅展示已观测到的档位。按接收时间毫秒推进，同一毫秒的更新合并应用。</div>
 <section class="quotes" aria-label="最优报价"><div class="quote"><div class="label">最高买价</div><div class="value bid" id="bestBid">—</div></div><div class="quote"><div class="label">最低卖价</div><div class="value ask" id="bestAsk">—</div></div><div class="quote"><div class="label">价差</div><div class="value" id="spread">—</div></div></section>
 <div class="sub" id="tradeSummary" style="margin-bottom:12px"></div>
-<div class="buttons" style="margin-bottom:12px"><label class="file">导入 L1<input id="l1File" type="file" accept=".json" aria-label="导入 L1 历史报价 JSON"></label><button id="clearL1" disabled>清除 L1</button><label><input id="hideL1Outside" type="checkbox">隐藏与 L1 不一致的盘口</label><span id="l1Summary" class="sub" role="status">未导入 L1 · 导入后，买盘高于 L1 买一、卖盘低于 L1 卖一的档位显示灰色</span></div>
+<div class="buttons" style="margin-bottom:12px"><label><input id="hideL1Outside" type="checkbox" checked>隐藏与 L1 不一致的盘口</label><span id="l1Summary" class="sub" role="status">回放包尚无可用 L1 · 有 L1 报价时自动标记或隐藏不一致盘口</span></div>
 <section class="controls" aria-label="回放控制">
 <div class="buttons"><button id="first" title="回到第一帧">⏮</button><button id="prev" title="上一帧（左方向键）">上一帧</button><button id="play" class="primary">播放</button><button id="next" title="下一帧（右方向键）">下一帧</button><label>速度<select id="speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option><option value="50">50×</option><option value="100">100×</option></select></label><label>节奏<select id="mode"><option value="time" selected>原始时间 · 毫秒</option><option value="frames">逐帧 · 2 帧/秒</option></select></label><label>档数<select id="depth"><option value="10">前 10 档</option><option value="20">前 20 档</option><option value="0">全部档位</option></select></label><span class="status" id="status" role="status">已暂停</span></div>
 <div class="timebar"><span id="start"></span><strong id="current"></strong><span id="end"></span></div><input id="seek" type="range" min="0" max="1" value="0" step="1" aria-label="回放进度">
@@ -121,7 +121,7 @@ function rawData(doc){
   if(timestamp!==null)emit();return{symbol:doc.symbol||'VEEA.BL',partial:true,snapshots,eventCount:events.length};
 }
 function normalize(doc){
-  if(Array.isArray(doc?.events))doc={...rawData(doc),trades:doc.trades};
+  if(Array.isArray(doc?.events))doc={...rawData(doc),trades:doc.trades,l1:doc.l1};
   if(!doc||!Array.isArray(doc.snapshots)||!doc.snapshots.length)throw new Error('文件没有快照数据，请导入聚合后的 CSV 或 JSON');
   const snapshots=doc.snapshots.map(s=>{
     if(!Number.isFinite(s.ts_ms))throw new Error('无效时间戳');
@@ -146,10 +146,11 @@ function normalize(doc){
     return{...t,ts_ms,price,size};
   }).sort((a,b)=>a.ts_ms-b.ts_ms);
   const cumulative=[0];for(const t of trades)cumulative.push(cumulative.at(-1)+t.size);
-  return{symbol,partial:doc.partial!==false,snapshots,trades,cumulative,timeline:mergeTimeline(snapshots,trades),eventCount:doc.eventCount};
+  const l1=doc.l1||[];
+  return{symbol,partial:doc.partial!==false,snapshots,trades,l1,cumulative,timeline:mergeTimeline(snapshots,trades,l1),eventCount:doc.eventCount};
 }
-function mergeTimeline(snapshots,trades){
-  const times=[...new Set([...snapshots.map(s=>s.ts_ms),...trades.map(t=>t.ts_ms)])].sort((a,b)=>a-b);
+function mergeTimeline(snapshots,trades,l1=[]){
+  const times=[...new Set([...snapshots.map(s=>s.ts_ms),...trades.map(t=>t.ts_ms),...l1.map(q=>q.ts_ms)])].sort((a,b)=>a-b);
   const timeline=[];let bi=0,ti=0,book={bids:[],asks:[]},bookTime=null;
   for(const ts of times){
     while(bi<snapshots.length&&snapshots[bi].ts_ms<=ts){book=snapshots[bi++];bookTime=book.ts_ms;}
@@ -196,14 +197,14 @@ function l1Outside(side,price,quote){
 /* CORE_END */
 const $=id=>document.getElementById(id);
 let data,index=0,playing=false,timer=null,clock=0,expanded={bids:null,asks:null};
-let l1BySymbol=new Map(),l1Count=0,l1ActiveKey='';
-function currentL1(){return l1AsOf(l1BySymbol.get(String(data.symbol).toUpperCase())||[],data.symbol,clock);}
+let l1ActiveKey='';
+function currentL1(){return l1AsOf(data.l1||[],data.symbol,clock);}
 function renderL1(){
   const q=currentL1(),key=String(data.symbol)+'/'+(q?q.ts_ms:'none');
-  $('clearL1').disabled=!l1Count;
-  $('l1Summary').textContent=!l1Count?'未导入 L1 · 导入后，买盘高于 L1 买一、卖盘低于 L1 卖一的档位显示灰色':
-    !q?'已导入 '+l1Count+' 条 L1 · 当前股票、日期和时刻无可用历史报价':
-    'L1 '+(Number.isFinite(q.bid)?q.bid.toFixed(2):'—')+' / '+(Number.isFinite(q.ask)?q.ask.toFixed(2):'—')+' · quote_ts '+time(q.ts_ms,true)+
+  const count=data.l1?.length||0;
+  $('l1Summary').textContent=!count?'回放包尚无可用 L1 · 有 L1 报价时自动标记或隐藏不一致盘口':
+    !q?'包内 '+count+' 条 L1 · 当前股票、日期和时刻无可用历史报价':
+    'L1 '+(Number.isFinite(q.bid)?q.bid.toFixed(2):'—')+' / '+(Number.isFinite(q.ask)?q.ask.toFixed(2):'—')+' · 包内接收时间 '+time(q.ts_ms,true)+
     ' · 买盘高于 L1 买一、卖盘低于 L1 卖一标灰；等于报价保留原色，无效报价侧不标灰';
   if(key!==l1ActiveKey){l1ActiveKey=key;renderSide('bids');renderSide('asks');renderBest();}
 }
@@ -297,17 +298,7 @@ $('file').onchange=async e=>{
     const text=new TextDecoder().decode(bytes);load(file.name.endsWith('.csv')?csvData(text):file.name.endsWith('.ndjson')?{events:text.split(/\r?\n/).filter(s=>s.trim()).map(JSON.parse)}:JSON.parse(text));
   }catch(error){$('error').textContent='导入失败：'+error.message;$('error').hidden=false;}finally{e.target.value='';}
 };
-$('l1File').onchange=async e=>{
-  const file=e.target.files[0];if(!file)return;
-  try{
-    const rows=normalizeL1(JSON.parse((await file.text()).replace(/^\uFEFF/,''))),grouped=new Map();
-    for(const row of rows){if(!grouped.has(row.symbol))grouped.set(row.symbol,[]);grouped.get(row.symbol).push(row);}
-    l1BySymbol=grouped;l1Count=rows.length;l1ActiveKey='';$('error').hidden=true;render();
-  }catch(error){$('error').textContent='L1 导入失败：'+error.message;$('error').hidden=false;}
-  finally{e.target.value='';}
-};
 $('hideL1Outside').onchange=render;
-$('clearL1').onclick=()=>{l1BySymbol=new Map();l1Count=0;l1ActiveKey='';render();};
 $('tradeFile').onchange=async e=>{
   const file=e.target.files[0];if(!file)return;streamState=null;if(loadAbort)loadAbort.abort();pause();
   try{
@@ -440,10 +431,15 @@ async function readPackageChunk(state,position){
   const entry=state.manifest.chunks[position];
   const doc=JSON.parse(await state.files.get(entry.file).text());
   if(doc.symbol!==state.symbol||doc.session_id!==entry.session_id||!Array.isArray(doc.ordered_events)||!Array.isArray(doc.initial_book))throw new Error('分块结构或身份不匹配：'+entry.file);
-  const events=[],trades=[];
+  const events=[],trades=[],l1=[];
+  let quote=doc.initial_l1?{...doc.initial_l1}:null;
+  if(quote)l1.push({...quote,ts_ms:Number(BigInt(doc.start_ns)/1000000n)});
   for(const event of doc.ordered_events){
     if(event.feed==='l2')events.push(event);
     else if(event.feed==='tos')trades.push(event);
+    else if(event.feed==='l1'){
+      quote={...quote,...event};l1.push({...quote,ts_ms:Number(BigInt(event.received_ns)/1000000n)});
+    }
     else throw new Error('未知事件类型');
   }
   const from=Number(BigInt(doc.start_ns)/1000000n);
@@ -459,7 +455,7 @@ async function readPackageChunk(state,position){
       ts_ms:Number(e.ts_ms),price:Number(e.price),size:Number(e.size)}));
     history=rows.slice(-(50-history.length)).concat(history);
   }
-  return {position,from,end,history,doc:{...doc,events,trades,partial:true}};
+  return {position,from,end,history,doc:{...doc,events,trades,l1,partial:true}};
 }
 async function seekPackage(target){
   const state=streamState,version=++state.seekVersion;

@@ -70,6 +70,27 @@ market_archive/
 `coverage` 表按北京时间日期、股票、通道维护已提交条数和首末接收时间。
 `metadata` 表保存会话、股票全集、订阅配置、接收端统计和最近的交接缺口信息。
 
+### L1 原始消息录制
+
+`--record-all` 同时录制 `l1`、`l2`、`tos`。Hub 在解析数值、更新 Redis 之前，
+将收到的 `Message=L1` 和 `Message=L1DB` 文本交给录制通道，统一存为 `feed='l1'`；
+`raw` 保留原始消息行，`fields_json` 保留原字段（包括 Message、市场时间和无效数值）。
+`received_ns` 是 Hub 回调接收时间，与数据库写入时间不同。只指定 `--l2-raw-symbol`
+而不启用 `--record-all` 时，仍只录制 L2。
+
+无需 ALTER TABLE 或新建 L1 表：现有 `events`、`coverage` 的 feed 是自由文本。
+本次升级必须正常停止并重启 Hub，使新会话握手包含 l1；Worker 启动命令不变。
+旧会话仍可读取，历史未录制的 L1 不会补回。此功能不修改 Redis，也不录制 GetLv1 HTTP 响应。
+
+可在新会话数据库中核查：
+
+```sql
+SELECT feed, COUNT(*) FROM events GROUP BY feed;
+SELECT seq, symbol, received_ns, raw, fields_json
+FROM events WHERE feed='l1' AND symbol='ASST.BL'
+ORDER BY received_ns, seq LIMIT 20;
+```
+
 独立模式覆盖报告为 schema_version=2。`accepted` / `written` / `persisted` 均表示
 数据库中已提交且去重后的事件数；不能拿它们的相等证明 Hub 没有积压。
 应同时看 `bridge.accepted`、`bridge.acked`、`bridge.queue_depth`、`bridge.dropped`。

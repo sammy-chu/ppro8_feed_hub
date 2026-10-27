@@ -18,6 +18,29 @@ class NoValidEvents(ValueError):
     pass
 
 
+def coverage_candidates(db, start, end, symbol=None):
+    """Return candidate symbols, or None when legacy coverage is unavailable.
+
+    Recorder coverage is committed atomically with events. Compare nanoseconds
+    rather than coverage.day, which always uses Beijing time regardless of the
+    export timezone. Call within the same read transaction as the event query.
+    """
+    try:
+        if not db.execute('SELECT 1 FROM coverage LIMIT 1').fetchone():
+            return None
+        sql = """SELECT DISTINCT symbol FROM coverage
+                 WHERE count>0 AND last_ns>=? AND first_ns<?
+                 AND feed IN ('l1','l2','tos')"""
+        params = [start, end]
+        if symbol is not None:
+            sql += ' AND symbol=?'
+            params.append(symbol)
+        return {row[0] for row in db.execute(sql, params)}
+    except sqlite3.OperationalError:
+        # Older or externally prepared archives may have no usable summary.
+        return None
+
+
 def export_day(sources, output, symbol, day, offset='+08:00', chunk_seconds=60, max_events=20000,
                progress=None):
     if chunk_seconds <= 0 or max_events <= 0:
@@ -57,11 +80,16 @@ def export_day(sources, output, symbol, day, offset='+08:00', chunk_seconds=60, 
             db.set_progress_handler(heartbeat, 100000)
             try:
                 db.execute('BEGIN')
+                candidates = coverage_candidates(db, start, end, symbol)
+                if candidates is not None and not candidates:
+                    if progress:
+                        progress(f'{symbol} {day}: skipped {source.name} (coverage: no matching symbol/time)')
+                    continue
                 row = db.execute("SELECT value FROM metadata WHERE key='hello'").fetchone()
                 session = json.loads(row[0])['session_id'] if row else source.stem
                 sessions.setdefault(session, {'files': [], 'first_ns': None, 'last_ns': None})['files'].append(str(source))
                 for seq, ns, feed, fields in db.execute('''SELECT seq,received_ns,feed,fields_json FROM events
-                    WHERE symbol=? AND received_ns>=? AND received_ns<? AND feed IN ('l2','tos')''', (symbol,start,end)):
+                    WHERE symbol=? AND received_ns>=? AND received_ns<? AND feed IN ('l1','l2','tos')''', (symbol,start,end)):
                     scanned += 1
                     heartbeat()
                     old = merge.execute('SELECT ns,feed,fields FROM rows WHERE session=? AND seq=?',(session,seq)).fetchone()
@@ -80,7 +108,7 @@ def export_day(sources, output, symbol, day, offset='+08:00', chunk_seconds=60, 
         if progress:
             progress(f'{symbol} {day}: sorting {scanned:,} rows (building index)...')
         merge.execute('CREATE INDEX ordered ON rows(ns,session,seq)')
-        chunks=[]; book={}; active=None; chunk=None
+        chunks=[]; book={}; l1=None; active=None; chunk=None
         total = merge.execute('SELECT COUNT(*) FROM rows').fetchone()[0]
         if progress:
             progress(f'{symbol} {day}: writing {total:,} merged rows')
@@ -109,15 +137,18 @@ def export_day(sources, output, symbol, day, offset='+08:00', chunk_seconds=60, 
                 continue
             # A session switch is an explicit reset, including overlapping sessions.
             if active!=session:
-                flush();book={};active=session
+                flush();book={};l1=None;active=session
             if chunk and (ns-int(chunk['start_ns'])>=chunk_seconds*10**9 or len(chunk['ordered_events'])>=max_events):
                 flush()
             if chunk is None:
                 chunk=dict(schema_version=1,symbol=symbol,session_id=session,partial=True,
-                           start_ns=str(ns),initial_book=snapshot(),ordered_events=[])
+                           start_ns=str(ns),initial_book=snapshot(),initial_l1=l1,ordered_events=[])
             payload['session_id']=session
             chunk['ordered_events'].append(dict(feed=kind,**payload));chunk['last_ns']=str(ns)
             counts[kind+'_exported']+=1
+            if kind=='l1':
+                # L1 messages may update only one side. Carry the known opposite side.
+                l1=dict(l1 or {}, **payload)
             if kind=='l2':
                 key=(payload['side'],payload['price'],payload['mmid'])
                 if payload['volume']==0: book.pop(key,None)
@@ -133,7 +164,8 @@ def export_day(sources, output, symbol, day, offset='+08:00', chunk_seconds=60, 
                 'Only identical session/seq archive rows are deduplicated; conflicting identities fail.',
                 'Session coverage endpoints indicate observed coverage, not proof of loss or continuity.',
                 'Initial book starts empty at date boundary; no prior-day backfill.',
-                'Only TOS Type=0 is exported as trades; other types excluded.'])
+                'Only TOS Type=0 is exported as trades; other types excluded.',
+                'L1 events use Hub received_ns; initial_l1 carries same-session state before each chunk.'])
         (staging/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
         merge.close();(staging/'merge.sqlite3').unlink()
         staging.rename(output)
@@ -162,8 +194,13 @@ def discover_symbols(sources, start_day, end_day, offset='+08:00', progress=None
             return 0
         db.set_progress_handler(heartbeat, 100000)
         try:
+            db.execute('BEGIN')
+            candidates = coverage_candidates(db, start, end)
+            if candidates is not None:
+                symbols.update(s for s in candidates if s)
+                continue
             symbols.update(row[0] for row in db.execute(
-                "SELECT DISTINCT symbol FROM events WHERE received_ns>=? AND received_ns<? AND feed IN ('l2','tos') AND symbol IS NOT NULL AND symbol!=''",
+                "SELECT DISTINCT symbol FROM events WHERE received_ns>=? AND received_ns<? AND feed IN ('l1','l2','tos') AND symbol IS NOT NULL AND symbol!=''",
                 (start, end)))
         finally:
             db.close()

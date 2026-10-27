@@ -3,10 +3,65 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from export_replay_day import export_day, export_batch
+from export_replay_day import export_day, export_batch, coverage_candidates
 from replay_data import parse_time
 
 class DayExportTest(unittest.TestCase):
+    def test_coverage_skips_without_reading_events_and_handles_timezone(self):
+        with sqlite3.connect(':memory:') as db:
+            db.execute('CREATE TABLE coverage(day TEXT,symbol TEXT,feed TEXT,count INTEGER,first_ns INTEGER,last_ns INTEGER)')
+            start=parse_time('2026-10-23T00:00:00-04:00')
+            end=start+86400*10**9
+            self.assertIsNone(coverage_candidates(db,start,end,'X'))
+            db.executemany('INSERT INTO coverage VALUES (?,?,?,?,?,?)', [
+                ('2026-10-24','X','l2',1,end-1,end-1),
+                ('2026-10-24','Y','l2',1,end,end),
+                ('2026-10-23','Z','l2',1,start-1,start-1)])
+            self.assertEqual(coverage_candidates(db,start,end),{'X'})
+            self.assertEqual(coverage_candidates(db,start,end,'Y'),set())
+            self.assertEqual(coverage_candidates(db,start,end,'X'),{'X'})
+
+    def test_irrelevant_coverage_avoids_event_table_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'irrelevant.sqlite3'
+            with sqlite3.connect(source) as db:
+                # No events table: export must skip using coverage alone.
+                db.execute('CREATE TABLE coverage(symbol TEXT,feed TEXT,count INTEGER,first_ns INTEGER,last_ns INTEGER)')
+                ns=parse_time('2026-10-22T12:00:00+08:00')
+                db.execute('INSERT INTO coverage VALUES (?,?,?,?,?)',('X','l2',1,ns,ns))
+            db.close()
+            messages=[]
+            with self.assertRaisesRegex(ValueError,'no valid events'):
+                export_day([source],root/'out','X','2026-10-23',progress=messages.append)
+            self.assertTrue(any('coverage: no matching' in m for m in messages))
+
+    def test_l1_events_seed_partial_updates_invalid_and_session_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'source.sqlite3'
+            base=parse_time('2026-10-26T08:00:00+08:00')
+            with sqlite3.connect(source) as db:
+                db.executescript('CREATE TABLE metadata(key TEXT,value TEXT); CREATE TABLE events(seq INTEGER,symbol TEXT,feed TEXT,received_ns INTEGER,fields_json TEXT);')
+                rows=[('l1',dict(Message='L1',BidPrice='15.1',AskPrice='15.2')),
+                      ('l1',dict(Message='L1DB',Bid='15.15')),
+                      ('l2',dict(Side='B',Price='15.1',Volume='2')),
+                      ('l1',dict(BidPrice='NaN'))]
+                for seq,(feed,fields) in enumerate(rows,1):
+                    db.execute('INSERT INTO events VALUES (?,?,?,?,?)',(seq,'CWENE.TR',feed,base+seq*10**9,json.dumps(fields)))
+            db.close()
+            out=root/'out'
+            m=export_day([source],out,'CWENE.TR','2026-10-26',max_events=1)
+            self.assertEqual(m['counts']['l1_exported'],2)
+            self.assertEqual(m['counts']['l1_invalid'],1)
+            chunks=[json.loads((out/c['file']).read_text()) for c in m['chunks']]
+            self.assertIsNone(chunks[0]['initial_l1'])
+            self.assertEqual(chunks[0]['ordered_events'][0]['fields']['Message'],'L1')
+            self.assertEqual(chunks[1]['initial_l1']['bid'],15.1)
+            self.assertEqual(chunks[2]['initial_l1']['bid'],15.15)
+            self.assertEqual(chunks[2]['initial_l1']['ask'],15.2)
+            # L1-only symbols are included in automatic symbol discovery.
+            batch=export_batch([source],root/'batch',None,'2026-10-26','2026-10-26')
+            self.assertEqual(batch['packages'][0]['counts']['l1_exported'],2)
+
     def test_batch_symbols_dates_and_empty_days(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,4 +1,4 @@
-"""Independent durable L2/TOS recorder. Never connects to PPro8 or Redis.
+"""Independent durable L1/L2/TOS recorder. Never connects to PPro8 or Redis.
 
 Restart this process freely while Hub's bounded handoff buffer has capacity.
 SQLite is the authoritative raw archive, not a temporary JSONL export spool.

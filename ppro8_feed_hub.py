@@ -125,7 +125,7 @@ parser.add_argument('--record-flush-interval', type=float, default=0.5, help='Ra
 parser.add_argument('--record-shards', type=int, default=32, help='Raw file partitions per feed for --record-all; 0 keeps per-symbol files')
 parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw recording queue capacity')
 parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
-parser.add_argument('--record-all', action='store_true', help='Subscribe all whitelist symbols and record raw L2/TOS with coverage reports')
+parser.add_argument('--record-all', action='store_true', help='Subscribe all whitelist symbols and record raw L1/L2/TOS with coverage reports')
 parser.add_argument('--l2-raw-symbol', action='append', default=[],
                     help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
 parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
@@ -445,6 +445,8 @@ def _on_l2_l1(raw_text: str):
             except (KeyError, ValueError):
                 pass
         elif msg in ('L1', 'L1DB'):
+            if _l2_raw_recorder is not None and 'l1' in _l2_raw_recorder.feeds:
+                _l2_raw_recorder.record(sym, raw_line, pairs, received_ns, feed='l1')
             def _fp(k):
                 v = pairs.get(k)
                 try: return float(v) if v else None
@@ -686,7 +688,7 @@ def main():
         missing = selected - {s.upper() for s in symbols}
         if missing:
             raise ValueError(f'L2 raw recording symbols not subscribed: {sorted(missing)}')
-        feeds = ('l2', 'tos') if args.record_all else ('l2',)
+        feeds = ('l1', 'l2', 'tos') if args.record_all else ('l2',)
         if args.record_backend == 'ipc':
             _l2_raw_recorder = RecordingBridge(
                 args.l2_raw_output, selected, feeds=feeds, port=args.record_ipc_port,

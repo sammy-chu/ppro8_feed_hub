@@ -37,6 +37,29 @@ def event(seq, feed='l2'):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_l1_raw_commit_reopen_and_coverage(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            greeting = hello()
+            greeting['feeds'].append('l1')
+            row = event(1, 'l1')
+            row['raw'] = 'Message=L1DB,Symbol=A.BL,BidPrice=bad,AskPrice=28.63'
+            row['fields'] = dict(Message='L1DB', Symbol='A.BL', BidPrice='bad', AskPrice='28.63')
+            archive = SessionArchive(folder, greeting)
+            archive.commit_events([row])
+            archive.close()
+            archive = SessionArchive(folder, greeting)
+            try:
+                archive.commit_events([row])
+                saved = archive.db.execute("SELECT feed,raw,fields_json FROM events").fetchall()
+                self.assertEqual(len(saved), 1)
+                self.assertEqual(saved[0][:2], ('l1', row['raw']))
+                self.assertEqual(json.loads(saved[0][2]), row['fields'])
+                archive.write_coverage()
+                report = json.loads(next(Path(folder).glob('*/coverage_*.json')).read_text())
+                self.assertEqual(report['summary']['l1']['persisted'], 1)
+            finally:
+                archive.close()
+
     def test_dated_filename_and_legacy_reconnect(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             greeting = hello()

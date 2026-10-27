@@ -60,7 +60,7 @@ class RecordingBridge:
             raise ValueError('Invalid recording bridge limits')
         self.symbols = {s.upper() for s in symbols}
         self.feeds = set(feeds)
-        if not self.symbols or not self.feeds or not self.feeds <= {'l2', 'tos'}:
+        if not self.symbols or not self.feeds or not self.feeds <= {'l1', 'l2', 'tos'}:
             raise ValueError('Invalid recording bridge symbols or feeds')
         self.session_id = uuid.uuid4().hex
         self.started_at = datetime.now(timezone.utc).isoformat()

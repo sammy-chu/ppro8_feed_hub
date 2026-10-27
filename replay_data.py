@@ -37,7 +37,7 @@ def parse_time(value):
 
 
 def convert_event(symbol, seq, feed, received_ns, fields_json):
-    """把一行原始 events 记录转换成 ('l2'|'tos', payload)。
+    """把一行原始 events 记录转换成 ('l1'|'l2'|'tos', payload)。
 
     身份字段统一用字符串，避免 JavaScript 整数精度损失；source_sequence
     单独保留上游序号，与归档事件序号 event_seq 分开。
@@ -52,6 +52,28 @@ def convert_event(symbol, seq, feed, received_ns, fields_json):
         'symbol': symbol,
     }
     fields = json.loads(fields_json)
+    if feed == 'l1':
+        quote = {}
+        for name, aliases in {
+            'bid': ('BidPrice', 'Bid'), 'ask': ('AskPrice', 'Ask'),
+            'bid_size': ('BidSize',), 'ask_size': ('AskSize',),
+            'last': ('LastPrice', 'Last'), 'volume': ('Volume',),
+        }.items():
+            key = next((key for key in aliases if key in fields), None)
+            if key is None:
+                continue
+            value = fields[key]
+            if value is None or value == '':
+                quote[name] = None
+            else:
+                value = float(value)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError('invalid L1 ' + name)
+                quote[name] = value
+        if not quote:
+            raise ValueError('L1 has no quote fields')
+        return 'l1', dict(base, **quote, fields=fields,
+                          market_time=fields.get('MarketTime'), message=fields.get('Message', 'L1'))
     price = float(fields['Price'])
     size = float(fields['Volume'] if feed == 'l2' else fields['Size'])
     if not math.isfinite(price) or not math.isfinite(size) or price <= 0 or size < 0:

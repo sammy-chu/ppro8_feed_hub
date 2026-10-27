@@ -49,8 +49,8 @@ vm.runInContext(`
   load({symbol:'ASST.BL',partial:true,snapshots:[{ts_ms:ts,
     bids:[[192.89,5,{MOON:5}],[192.01,10,{BLUE:10}]],
     asks:[[192.52,5,{BRUC:5}],[192.70,10,{BLUE:10}]]}],trades:[]});
-  l1BySymbol=new Map([['ASST.BL',[{symbol:'ASST.BL',ts_ms:ts,bid:192.01,ask:192.70},
-    {symbol:'ASST.BL',ts_ms:ts+1000,bid:193,ask:192}]]]);l1Count=2;l1ActiveKey='';render();
+  data.l1=[{symbol:'ASST.BL',ts_ms:ts,bid:192.01,ask:192.70},
+    {symbol:'ASST.BL',ts_ms:ts+1000,bid:193,ask:192}];l1ActiveKey='';render();
 `,context);
 const setting=elements.get('hideL1Outside');
 assert.equal(elements.get('bestBid').textContent,'192.89');
@@ -65,6 +65,24 @@ vm.runInContext('clock-=1000;renderClock()',context);
 assert.equal(elements.get('bestBid').textContent,'192.01');
 setting.checked=false;setting.onchange();
 assert.equal(elements.get('bestBid').textContent,'192.89');
-setting.checked=true;elements.get('clearL1').onclick();
+setting.checked=true;vm.runInContext('data.l1=[];render()',context);
 assert.equal(elements.get('bestBid').textContent,'192.89');
-console.log('Hide setting, filtering before depth, quote cards, L1 clock changes and clear passed');
+console.log('Hide setting, filtering before depth, quote cards, L1 clock changes and missing L1 passed');
+
+(async()=>{
+  context.packageDoc={symbol:'ASST.BL',session_id:'test',start_ns:String(BigInt(ts)*1000000n),
+    last_ns:String(BigInt(ts+1000)*1000000n),initial_book:[{side:'B',price:192.89,volume:5,mmid:'MOON'}],
+    initial_l1:{symbol:'ASST.BL',bid:192.01,ask:192.70},ordered_events:[
+      {feed:'l1',symbol:'ASST.BL',received_ns:String(BigInt(ts+1000)*1000000n),bid:193},
+    ]};
+  await vm.runInContext(`(async()=>{
+    const state={symbol:'ASST.BL',manifest:{chunks:[{file:'chunk_00000.json',session_id:'test'}]},
+      files:new Map([['chunk_00000.json',{text:async()=>JSON.stringify(packageDoc)}]]),signal:{aborted:false}};
+    const chunk=await readPackageChunk(state,0);load(chunk.doc);
+    if(currentL1().bid!==192.01)throw Error('initial L1');
+    if(data.timeline.length!==2)throw Error('L1-only update missing from timeline');
+    clock+=1000;index=asOfFrame(data.timeline,clock);render();
+    if(currentL1().bid!==193||currentL1().ask!==192.70)throw Error('partial L1 update');
+  })()`,context);
+  console.log('Package L1 seed, partial update, L1-only timeline and no TOS/L2 events passed');
+})().catch(error=>{console.error(error);process.exitCode=1;});

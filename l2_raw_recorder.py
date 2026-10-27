@@ -1,4 +1,4 @@
-"""Asynchronous JSONL recorder for decoded PPro8 L2/TOS message lines.
+"""Asynchronous JSONL recorder for decoded PPro8 L1/L2/TOS message lines.
 
 Preserves each received line (including malformed numeric fields), without
 deduplication. Dates/hours use UTC+08:00; timestamps use UTC. This records
@@ -33,7 +33,7 @@ class L2RawRecorder:
         self.writer_stats = dict(batches=0, serialize_ms=0.0, write_ms=0.0, fsync_ms=0.0, fsync_count=0)
         self.shards = shards
         self.feeds = set(feeds)
-        if not self.feeds or not self.feeds <= {'l2', 'tos'}:
+        if not self.feeds or not self.feeds <= {'l1', 'l2', 'tos'}:
             raise ValueError('Unsupported recording feeds')
         self.coverage = {}
         self._stats_lock = threading.Lock()
