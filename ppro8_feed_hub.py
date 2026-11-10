@@ -129,7 +129,8 @@ parser.add_argument('--record-flush-interval', type=float, default=0.5, help='Ra
 parser.add_argument('--record-shards', type=int, default=32, help='Raw file partitions per feed for --record-all; 0 keeps per-symbol files')
 parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw recording queue capacity')
 parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
-parser.add_argument('--record-all', action='store_true', help='Subscribe all whitelist symbols and record raw L1/L2/TOS with coverage reports')
+parser.add_argument('--record-all', action='store_true', help='Record received raw L1/L2/TOS with coverage reports; does not enable inactive subscriptions')
+parser.add_argument('--subscribe-all', action='store_true', help='Explicitly subscribe inactive whitelist symbols too (high request volume)')
 parser.add_argument('--l2-raw-symbol', action='append', default=[],
                     help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
 parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
@@ -566,7 +567,7 @@ def _fetch_lv1_one(sym: str):
     except Exception:
         return None
 
-def _lv1_loop(symbols: list):
+def _lv1_loop(symbols: list, subscriptions):
     BATCH = 100
     while not _stop.is_set():
         t0 = time.monotonic()
@@ -574,7 +575,10 @@ def _lv1_loop(symbols: list):
             for i in range(0, len(symbols), BATCH):
                 if _stop.is_set():
                     break
-                batch = symbols[i: i + BATCH]
+                registered = subscriptions.registered_l1_symbols()
+                batch = [s for s in symbols[i: i + BATCH] if s in registered]
+                if not batch:
+                    continue
                 results = list(ex.map(_fetch_lv1_one, batch))
                 r = get_redis()
                 try:
@@ -646,7 +650,7 @@ def main():
         workers=args.subscription_workers,
         report_interval=args.subscription_report_interval,
         priority_symbols=args.l2_raw_symbol,
-        subscribe_all=args.record_all,
+        subscribe_all=args.subscribe_all,
         tr_start=args.tr_subscription_start,
         activity_loader=lambda: load_active_volumes(activity_redis, symbols, PFX),
         activity_refresh=args.subscription_active_refresh,
@@ -654,6 +658,9 @@ def main():
     L2_UDP_BASE = subscriptions.ranges['l2'][0]
     logger.info('UDP port ranges: %s', subscriptions.ranges)
     logger.info('TR 订阅开放时间: 北京时间 %s；活跃股票按累计成交量降序调度', args.tr_subscription_start)
+    logger.info('订阅范围: %s；原始录制: %s',
+                '全量（显式 --subscribe-all）' if args.subscribe_all else '普通股仅注册 L1，活跃后补齐 TOS/L2/L1 推送',
+                'L1/L2/TOS' if args.record_all else '仅指定股票 L2')
 
     logger.info("PPro8: %s", BASE_URL)
     logger.info("Redis: %s:%d/%d  前缀=%s", args.redis_host, args.redis_port,
@@ -713,7 +720,7 @@ def main():
 
     threads = [
         threading.Thread(target=subscriptions.run, daemon=True, name='Subscriptions'),
-        threading.Thread(target=_lv1_loop,     args=(symbols,), daemon=True, name='Lv1Loop'),
+        threading.Thread(target=_lv1_loop,     args=(symbols, subscriptions), daemon=True, name='Lv1Loop'),
         threading.Thread(target=_tos_flush_timer,               daemon=True, name='TosFlush'),
         threading.Thread(target=_l2l1_flush_timer,              daemon=True, name='L2L1Flush'),
         threading.Thread(target=_heartbeat_loop, args=(symbols,), daemon=True, name='Heartbeat'),

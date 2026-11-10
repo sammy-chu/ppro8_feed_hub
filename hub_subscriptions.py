@@ -124,6 +124,7 @@ class SubscriptionManager:
         subscription_allowed('VALIDATE.TR', tr_start)
         self.tr_start, self.wall_clock = tr_start, wall_clock
         self._held = set()
+        self.subscribe_all = subscribe_all
         self.activity_loader, self.activity_refresh = activity_loader, activity_refresh
         self.active_burst, self._active_streak = active_burst, 0
         self.activity_updated_at = None
@@ -164,14 +165,21 @@ class SubscriptionManager:
                     task['register_only'] = (task['priority'] == 2 and not subscribe_all)
                     self._enqueue(task)
                 elif task['priority'] != 2 or subscribe_all:
-                    # 默认只订活跃股；全量录制模式也调度非活跃股。
+                    # 全量录制与订阅范围独立；只有显式全量订阅才调度普通股推送。
                     self._enqueue(task)
         self._spare_start = {lane: low+count for lane, (low, high) in self.ranges.items()}
         self.next_ports = dict(self._spare_start)
 
     def coverage_snapshot(self):
         with self._state_lock:
-            return [dict(symbol=t['symbol'], feedtype=t['feedtype'], output=t['output'], error=t['error']) for _, t in self._items]
+            return [dict(symbol=t['symbol'], feedtype=t['feedtype'],
+                         output=t['output'] and not t.get('register_only'), error=t['error']) for _, t in self._items]
+
+    def registered_l1_symbols(self):
+        """Only query snapshots after L1 registration has been accepted."""
+        with self._state_lock:
+            return {t['symbol'] for _, t in self._items
+                    if t['feedtype'] == FeedType.L1.value and t['registered']}
 
     def _priority(self, symbol):
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
@@ -210,7 +218,7 @@ class SubscriptionManager:
                     task['register_only'] = False
                     task['output'] = False  # 已注册，仍需 SetOutput
                     changed = True
-                if task['output'] or task['exhausted']:
+                if task['output'] or task['exhausted'] or task.get('active'):
                     continue
                 if not task['queued']:
                     self._enqueue(task)
@@ -335,11 +343,11 @@ class SubscriptionManager:
                     raise RuntimeError(f'Register rejected: {getattr(result, "status_code", None)} {str(getattr(result, "content", ""))[:200]}')
                 with self._state_lock:
                     task['registered'] = True
-            if task.get('register_only'):
-                # 只注册不推送：非活跃股 L1 仅需 Register 供 GetLv1 查询 volume
-                with self._state_lock:
+            with self._state_lock:
+                if task.get('register_only'):
+                    # Promotion checks the same lock, so it cannot skip SetOutput by racing here.
                     task['output'], task['error'] = True, None
-                return
+                    return
             stage = 'SetOutput'
             if self.stop.is_set():
                 return
@@ -423,7 +431,9 @@ class SubscriptionManager:
                                         task['ready_at'] = batch['bind_ready_at']
                                         self._enqueue(task, task['ready_at'])
                                     continue
-                        pending[pool.submit(self._subscribe, batch, task)] = item
+                        with self._state_lock:
+                            task['active'] = True
+                            pending[pool.submit(self._subscribe, batch, task)] = item
                     with self._state_lock:
                         idle = not pending and not any(self._ready) and not self._delayed and not self._held
                     if idle and self.activity_loader is None:
@@ -510,6 +520,7 @@ class SubscriptionManager:
                 failures=failures, in_progress=active, priority_summary=tiers,
                 activity_updated_at=self.activity_updated_at, activity_error=self.activity_error,
                 tr_subscription_start=self.tr_start, subscription_timezone='Asia/Shanghai',
+                subscription_mode='all' if self.subscribe_all else 'active',
                 waiting_for_market_open=len(self._held), active_sort='volume_desc',
                 active_symbols_count=len(self.active_symbols),
                 active_volumes=dict(self.active_volumes),

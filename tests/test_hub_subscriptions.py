@@ -369,6 +369,43 @@ class SubscriptionTests(unittest.TestCase):
             self.assertNotIn(('C.BL','TOS'), client.reg)
             self.assertNotIn(('C.BL','L2'), client.reg)
             self.assertEqual({s for (s, ft), port in client.outputs}, {'A.BL','B.BL'})
+            self.assertEqual(manager.registered_l1_symbols(), {'A.BL', 'B.BL', 'C.BL'})
+            self.assertFalse(next(t for t in manager.coverage_snapshot()
+                                  if t['symbol'] == 'C.BL' and t['feedtype'] == 'L1')['output'])
+
+    def test_completed_observation_promotes_without_reregistering_l1(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client, ['A.BL'], active_symbols=[], workers=1)
+            self.assertEqual(manager.registered_l1_symbols(), set())
+            manager.run()
+            self.assertEqual(client.reg, [('A.BL', 'L1')])
+            self.assertEqual(client.outputs, [])
+            manager.promote_active({'A.BL': 100})
+            while True:
+                item = manager._take_ready()
+                if item is None:
+                    break
+                manager._subscribe(*item)
+            self.assertEqual(client.reg.count(('A.BL', 'L1')), 1)
+            self.assertEqual(len(client.reg), 3)
+            self.assertEqual(len(client.outputs), 3)
+            self.assertTrue(all(t['output'] for t in manager.coverage_snapshot()))
+
+    def test_promotion_during_l1_registration_does_not_duplicate_requests(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client, ['A.BL'], active_symbols=[], workers=1)
+            register = client.register_feed
+            def promote(req):
+                if req.feedtype.value == 'L1':
+                    manager.promote_active({'A.BL': 100})
+                return register(req)
+            client.register_feed = promote
+            manager.run()
+            self.assertEqual(len(client.reg), 3)
+            self.assertEqual(len(client.outputs), 3)
+            self.assertEqual(len(set(client.reg)), 3)
 
     def test_dynamic_promotion_no_duplicates(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
