@@ -37,6 +37,19 @@ def event(seq, feed='l2'):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_heartbeat_does_not_rewrite_large_source_metadata(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            archive = SessionArchive(folder, hello())
+            try:
+                archive.update_metadata(dict(type='metadata', bridge={'dropped': 1},
+                                             subscriptions=[{'large': 'x'*10000}], transport={}))
+                original = archive.db.execute("SELECT value FROM metadata WHERE key='source'").fetchone()[0]
+                archive.update_metadata(dict(type='heartbeat', bridge={'dropped': 9}))
+                self.assertEqual(archive.db.execute("SELECT value FROM metadata WHERE key='source'").fetchone()[0], original)
+                self.assertEqual(archive._load_metadata()['bridge']['dropped'], 9)
+            finally:
+                archive.close()
+
     def test_l1_raw_commit_reopen_and_coverage(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
             greeting = hello()
@@ -123,6 +136,119 @@ class ArchiveTests(unittest.TestCase):
 
 
 class BridgeTests(unittest.TestCase):
+    def test_close_interrupts_long_ack_timeout(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            bridge = self.make_bridge(folder, ack_timeout=30)
+            sock = socket.create_connection(('127.0.0.1', bridge.port), timeout=2)
+            try:
+                receive_frame(sock)  # deliberately never send ready
+                started = time.monotonic()
+                bridge.close()
+                self.assertLess(time.monotonic()-started, 2)
+                self.assertFalse(bridge._thread.is_alive())
+            finally:
+                sock.close()
+
+    def test_callbacks_do_not_wait_for_sender_lock(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            bridge = self.make_bridge(folder)
+            finished = threading.Event()
+            try:
+                with bridge._condition:
+                    worker = threading.Thread(target=lambda: (bridge.record('A.BL', 'one', {}), finished.set()))
+                    worker.start()
+                    self.assertTrue(finished.wait(1), 'Callback waited for sender lock')
+                worker.join(2)
+                self.assertEqual(bridge.snapshot()['accepted'], 1)
+            finally:
+                bridge.close()
+
+    def test_parallel_admission_respects_shared_capacity_and_ids(self):
+        from callback_diagnostics import begin, finish
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            bridge = self.make_bridge(folder, capacity=1000, max_bytes=1024*1024)
+            threads = []
+            def produce(port):
+                for i in range(100):
+                    started = begin(port)
+                    bridge.record('A.BL', str(i), {})
+                    finish({}, started)
+            try:
+                for port in range(32):
+                    thread = threading.Thread(target=produce, args=(7000+port,))
+                    thread.start()
+                    threads.append(thread)
+                for thread in threads:
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                state = bridge.snapshot()
+                self.assertEqual(state['accepted']+state['dropped'], 3200)
+                self.assertEqual(state['accepted'], 1000)
+                self.assertLessEqual(state['buffer_bytes'], state['max_bytes'])
+                seqs = [event['event_seq'] for _, event in bridge._pending]
+                self.assertEqual(seqs, sorted(set(seqs)))
+            finally:
+                bridge.close()
+
+    def test_credits_are_released_only_after_valid_ack(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            bridge = self.make_bridge(folder, max_bytes=1024)
+            try:
+                self.assertTrue(bridge.record('A.BL', 'one', {}))
+                sock, greeting = self.connect(bridge)
+                try:
+                    batch = self.next_events(sock)
+                    self.assertFalse(bridge.record('A.BL', 'two', {}))
+                    send_frame(sock, dict(type='ack', session_id=greeting['session_id'], seq=batch[-1]['event_seq']))
+                    self.assertTrue(wait_for(lambda: bridge.snapshot()['acked'] == 1))
+                    self.assertTrue(bridge.record('A.BL', 'three', {}))
+                finally:
+                    sock.close()
+            finally:
+                bridge.close()
+
+    def test_slow_coverage_renderer_does_not_delay_next_ack(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
+            server, client = socket.socketpair()
+            server.settimeout(2)
+            client.settimeout(2)
+            stop = threading.Event()
+            entered, release = threading.Event(), threading.Event()
+            failures = []
+            original = SessionArchive.render_coverage
+            def slow(view, *args):
+                entered.set()
+                release.wait(5)
+                return original(view, *args)
+            def run():
+                try:
+                    with client:
+                        consume_connection(client, folder, stop, report_interval=0.01)
+                except Exception as exc:
+                    failures.append(exc)
+            with patch.object(SessionArchive, 'render_coverage', slow):
+                worker = threading.Thread(target=run)
+                worker.start()
+                try:
+                    send_frame(server, hello())
+                    self.assertEqual(receive_frame(server)['type'], 'ready')
+                    send_frame(server, dict(type='events', events=[event(1)]))
+                    self.assertEqual(receive_frame(server)['seq'], 1)
+                    self.assertTrue(entered.wait(2))
+                    send_frame(server, dict(type='events', events=[event(2)]))
+                    self.assertEqual(receive_frame(server)['seq'], 2)
+                finally:
+                    release.set()
+                    stop.set()
+                    try:
+                        send_frame(server, dict(type='heartbeat', bridge={}))
+                    except OSError:
+                        pass
+                    worker.join(5)
+                    server.close()
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(failures, [])
+
     def make_bridge(self, folder, **kwargs):
         return RecordingBridge(folder, ['A.BL', 'GGI U.BL'], port=0, drain_timeout=0, **kwargs)
 

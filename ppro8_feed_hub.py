@@ -56,7 +56,8 @@ from typing import Optional
 from l2_raw_recorder import L2RawRecorder
 from recording_ipc import RecordingBridge
 from callback_diagnostics import stage, timed_lock, measured
-from hub_subscriptions import SubscriptionManager, load_active_symbols
+from hub_subscriptions import SubscriptionManager, load_active_volumes, subscription_allowed
+from detection_common.quote_history import QuoteHistory
 
 try:
     import redis
@@ -105,6 +106,7 @@ parser.add_argument('--port',          type=int,   default=8080,   help='PPro8 H
 parser.add_argument('--udp-port',      type=int,   default=7000,   help='TOS UDP 起始端口；L2/L1 范围按股票数自动分配')
 parser.add_argument('--subscription-retries', type=int, default=3, help='初轮后失败项补订轮数')
 parser.add_argument('--subscription-workers', type=int, default=4, help='订阅工作线程数，每线程复用独立 HTTP Session')
+parser.add_argument('--tr-subscription-start', default='14:50', help='TR 开始注册、推送和快照查询的北京时间 HH:MM')
 parser.add_argument('--subscription-report-interval', type=float, default=5, help='异步订阅进度报告间隔秒')
 parser.add_argument('--subscription-active-refresh', type=float, default=30, help='活跃股票优先级刷新间隔秒')
 parser.add_argument('--subscription-active-burst', type=int, default=9, help='每派发此数量活跃任务后穿插一个普通任务')
@@ -116,8 +118,10 @@ parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
+parser.add_argument('--market-tz', default='Asia/Shanghai', help='PPro8 MarketTime timezone for historical L1 matching')
 parser.add_argument('--record-backend', choices=('ipc', 'local'), default='ipc', help='Independent recorder handoff (default) or legacy in-process files')
 parser.add_argument('--record-ipc-port', type=int, default=18786, help='Loopback recording worker TCP port')
+parser.add_argument('--record-ipc-timeout', type=float, default=30, help='Durable recording ACK timeout in seconds')
 parser.add_argument('--record-buffer-mb', type=int, default=128, help='Conservative Hub volatile handoff byte budget MiB')
 parser.add_argument('--record-drain-timeout', type=float, default=10, help='Hub shutdown handoff drain timeout seconds')
 parser.add_argument('--record-batch-size', type=int, default=2048, help='Maximum raw events drained per write batch')
@@ -272,7 +276,7 @@ _tos_buf: list = []          # [(sym, ts, price, size), ...]
 _tos_buf_lock = threading.Lock()
 _tos_last_flush = [time.monotonic()]
 
-_current_l1_state = {}  # sym -> {'bid': 0.0, 'ask': 0.0}
+_quote_history = QuoteHistory(args.market_tz)
 
 def _flush_tos_buf(buf: list):
     if not buf:
@@ -346,10 +350,10 @@ def _on_tos(raw_text: str):
             mmid = (pairs.get('MmId') or pairs.get('Mmid') or '').strip()
             side = pairs.get('Side', '').strip()
             
-            # 获取成交瞬间的 L1 报价，附加到成交流中以消除时间错位
-            l1 = _current_l1_state.get(sym, {'bid': 0.0, 'ask': 0.0})
-            current_bid = l1['bid']
-            current_ask = l1['ask']
+            # A delayed TOS must use an already received quote at/before its MarketTime.
+            l1 = _quote_history.asof(sym, market_time, received_ns / 1e9)
+            current_bid = l1.get('bid', 0.0)
+            current_ask = l1.get('ask', 0.0)
             
             local_buf.append((sym, time.time(), price, size, market_time, condition, tick, mmid, side,
                               current_bid, current_ask,l1.get('bid_market_time',''),l1.get('ask_market_time','')))
@@ -467,15 +471,7 @@ def _on_l2_l1(raw_text: str):
             
             if bid is not None or ask is not None or last is not None:
                 local_buf.append(('L1', sym, bid, ask, last, bid_size, ask_size, volume, tick, market_time))
-                quote_state = dict(_current_l1_state.get(sym, {'bid': 0.0, 'ask': 0.0}))
-                if bid is not None:
-                    quote_state['bid'] = bid
-                    quote_state['bid_market_time'] = market_time or ''
-                if ask is not None:
-                    quote_state['ask'] = ask
-                    quote_state['ask_market_time'] = market_time or ''
-                # Publish one immutable snapshot, avoiding price/time pairs from different updates.
-                _current_l1_state[sym] = quote_state
+                _quote_history.update(sym, market_time, received_ns / 1e9, bid=bid, ask=ask)
     if not local_buf:
         return
     with timed_lock(_l2l1_buf_lock, 'book_buffer_lock_wait'):
@@ -540,6 +536,8 @@ def unsubscribe_l2():
 # ══════════════════════════════════════════════════════════════════
 
 def _fetch_lv1_one(sym: str):
+    if not subscription_allowed(sym, args.tr_subscription_start):
+        return None
     text = _http_get(f"{BASE_URL}/GetLv1?symbol={sym}", timeout=3)
     if not text:
         return None
@@ -649,11 +647,13 @@ def main():
         report_interval=args.subscription_report_interval,
         priority_symbols=args.l2_raw_symbol,
         subscribe_all=args.record_all,
-        activity_loader=lambda: load_active_symbols(activity_redis, symbols, PFX),
+        tr_start=args.tr_subscription_start,
+        activity_loader=lambda: load_active_volumes(activity_redis, symbols, PFX),
         activity_refresh=args.subscription_active_refresh,
         active_burst=args.subscription_active_burst)
     L2_UDP_BASE = subscriptions.ranges['l2'][0]
     logger.info('UDP port ranges: %s', subscriptions.ranges)
+    logger.info('TR 订阅开放时间: 北京时间 %s；活跃股票按累计成交量降序调度', args.tr_subscription_start)
 
     logger.info("PPro8: %s", BASE_URL)
     logger.info("Redis: %s:%d/%d  前缀=%s", args.redis_host, args.redis_port,
@@ -672,7 +672,7 @@ def main():
     # 验证 PPro8 连接
     # Preserve scheduling hints before startup cleanup removes Redis snapshots.
     try:
-        subscriptions.promote_active(load_active_symbols(activity_redis, symbols, PFX))
+        subscriptions.promote_active(load_active_volumes(activity_redis, symbols, PFX))
         logger.info('Initial active priority symbols: %d', len(subscriptions.active_symbols))
     except Exception as exc:
         logger.warning('Initial active priority unavailable; using whitelist order: %s', exc)
@@ -693,7 +693,8 @@ def main():
             _l2_raw_recorder = RecordingBridge(
                 args.l2_raw_output, selected, feeds=feeds, port=args.record_ipc_port,
                 capacity=args.record_queue_size, max_bytes=args.record_buffer_mb * 1024 * 1024,
-                batch_size=min(args.record_batch_size, 512), drain_timeout=args.record_drain_timeout)
+                batch_size=args.record_batch_size, drain_timeout=args.record_drain_timeout,
+                ack_timeout=args.record_ipc_timeout)
             logger.info('Independent recording bridge listening on 127.0.0.1:%d; start market_recording_worker.py',
                         args.record_ipc_port)
         else:

@@ -32,9 +32,13 @@ Hub 仍需单独启动。新监测器要求重启更新后的 Hub，以取得逐
 - 批内按成交时间和成交 ID 排序。跨批迟到数据跳过并计入 `late`，不修改已归档事件；因此严重乱序数据应导出 CSV 排序回放核对。
 - 非法 Tick 跳过并计入 `invalid`；无有效行情时间不会触发检测。
 - 每笔簇成员必须有自己的有效 Bid/Ask，价格在闭区间内。
-- Hub 新增 `bid_market_time` 和 `ask_market_time`，分别记录两侧报价更新的 MarketTime。
-  两侧报价时间均不得晚于成交，且各自距成交不超过 3 秒；这是保守的证据有效期。
-  缺少时间字段、报价在成交之后或报价过旧，均按证据不足跳过，不读取最新 L1 Hash 代替历史盘口。
+- Hub 的 `bid_market_time` 和 `ask_market_time` 分别记录两侧报价更新的 MarketTime。
+  Hub 按成交 MarketTime，从当时已经收到的 L1 中分别选择不晚于成交的最新两侧报价，
+  避免较晚的 L1 先到、较早的成交后到时误用未来报价。每只股票每侧最多保留 256 次更新；
+  若需要的历史已被淘汰，按缺少证据处理。跨午夜按收包日期附近的 MarketTime 日期匹配。
+  Hub 的 `--market-tz` 默认 `Asia/Shanghai`，应与检测器 `--tz` 及 PPro8 配置一致。
+  两侧报价时间均不得晚于成交；当前实现不设置报价年龄上限。
+  缺少时间字段或只有未来报价，均按证据不足跳过，不读取最新 L1 Hash 代替历史盘口。
 - 这是 Hub 收包时保存的历史报价证据，不是完整交易所 L1 历史重建；网络乱序可能造成漏报。
 - `side` 使用簇最后一笔，`side_source` 保留为 feed 或 unknown，不推断机构意图。
 - 证据 `raw_ticks` 最大 100 条，超过时保留前 50 + 后 50，并设置 `truncated`。
@@ -100,6 +104,17 @@ py -m rzai_scanner.live --file BL.txt --tick-map ticks.csv --trade-date 2026-10-
 
 回放按股票分组、按成交时间和 ID 排序；大文件会读入内存。
 实时 stream 被拆成多批时，只保证批内排序，跨批迟到数据按上述规则跳过。
+
+JSON 分块导出可先用以下命令核查旧版最新报价匹配与历史报价匹配的差异，生成
+`audit.json`、可供 `--tick-map` 使用的 `ticks.csv` 和 `symbols.txt`：
+
+```powershell
+py audit_microstructure_replay.py D:\replay_exports\export_LITZ.BL_2026-10-27 --output logs\litz_microstructure_audit
+```
+
+核查工具使用默认检测阈值，逐笔按收包顺序重建可用 L1，再按成交时间重放。
+它不写实时 Redis 或 PostgreSQL；导出中的 session/event_seq 用作合成成交 ID，不能当作
+原 Redis trade_id 回填生产表。新 Hub 不会自动修正既有 Stream 或已落库信号。
 
 ## 验证
 

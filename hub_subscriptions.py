@@ -1,5 +1,7 @@
 """Port planning and bounded, resumable-in-process feed subscription retries."""
 import json
+import math
+from datetime import datetime, timezone, timedelta
 import logging
 import os
 from pathlib import Path
@@ -14,13 +16,13 @@ from ppro8_models import FeedType, OutputStatus, RegisterRequest, SetOutputReque
 LOG = logging.getLogger(__name__)
 
 
-def load_active_symbols(redis_client, symbols, prefix='ppro8'):
-    """返回当日累计成交量大于 0 的股票集合。
+def load_active_volumes(redis_client, symbols, prefix='ppro8'):
+    """返回当日累计成交量大于 0 的股票及其成交量。
 
     读取 ppro8:lv1:{symbol} 快照(由 hub 的 GetLv1 轮询写入)的 volume 字段。
     快照是当日数据，只要 volume > 0 即视为活跃，不再校验时间戳新鲜度。
     """
-    active = set()
+    active = {}
     for offset in range(0, len(symbols), 500):
         batch = symbols[offset:offset+500]
         pipe = redis_client.pipeline(transaction=False)
@@ -28,11 +30,25 @@ def load_active_symbols(redis_client, symbols, prefix='ppro8'):
             pipe.hget(f'{prefix}:lv1:{symbol}', 'volume')
         for symbol, value in zip(batch, pipe.execute()):
             try:
-                if value is not None and float(value) > 0:
-                    active.add(symbol)
+                volume = float(value) if value is not None else 0
+                if math.isfinite(volume) and volume > 0:
+                    active[symbol] = volume
             except (ValueError, TypeError):
                 continue
     return active
+
+
+def load_active_symbols(redis_client, symbols, prefix='ppro8'):
+    return set(load_active_volumes(redis_client, symbols, prefix))
+
+
+def subscription_allowed(symbol, start='14:50', now=None):
+    """TR requests open at Beijing time; other markets are unrestricted."""
+    hour, minute = map(int, start.split(':'))
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise ValueError('TR subscription start must be HH:MM')
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=8)))
+    return not symbol.upper().endswith('.TR') or (current.hour, current.minute) >= (hour, minute)
 
 
 def response_ok(response):
@@ -77,7 +93,8 @@ class SubscriptionManager:
     def __init__(self, client, symbols, group_size, base_port, callbacks, stop,
                  report_path, ports, retry_rounds=3, retry_delay=5,
                  request_interval=0.01, workers=4, report_interval=5, priority_symbols=(), active_symbols=(),
-                 activity_loader=None, activity_refresh=30, active_burst=9, subscribe_all=False):
+                 activity_loader=None, activity_refresh=30, active_burst=9, subscribe_all=False,
+                 tr_start='14:50', wall_clock=None):
         if group_size < 1 or retry_rounds < 0 or retry_delay < 0 or request_interval < 0 or workers < 1 or report_interval <= 0 or activity_refresh <= 0 or active_burst < 1:
             raise ValueError('Invalid subscription limits')
         count = (len(symbols) + group_size - 1) // group_size
@@ -103,6 +120,10 @@ class SubscriptionManager:
         self._progress_sample = (time.monotonic(), 0)
         self.priority_symbols = {s.upper() for s in priority_symbols}
         self.active_symbols = {s.upper() for s in active_symbols}
+        self.active_volumes = {s.upper(): float(v) for s, v in active_symbols.items()} if isinstance(active_symbols, dict) else {}
+        subscription_allowed('VALIDATE.TR', tr_start)
+        self.tr_start, self.wall_clock = tr_start, wall_clock
+        self._held = set()
         self.activity_loader, self.activity_refresh = activity_loader, activity_refresh
         self.active_burst, self._active_streak = active_burst, 0
         self.activity_updated_at = None
@@ -130,7 +151,8 @@ class SubscriptionManager:
             batch['bind_ready_at'] = 0
             for task in batch['tasks']:
                 task['priority'] = self._priority(task['symbol'])
-                task['rank'] = order[task['symbol']]*3 + feed_order[task['feedtype']]
+                task['order_rank'] = order[task['symbol']]*3 + feed_order[task['feedtype']]
+                task['rank'] = (-self.active_volumes.get(task['symbol'], 0), task['order_rank'])
                 task['generation'] = 0
                 task['queued'] = False
                 task['exhausted'] = False
@@ -154,9 +176,15 @@ class SubscriptionManager:
     def _priority(self, symbol):
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
 
+    def _allowed(self, symbol):
+        return subscription_allowed(symbol, self.tr_start, self.wall_clock() if self.wall_clock else None)
+
     def _enqueue(self, task, ready_at=0):
         task['generation'] += 1
         task['queued'] = True
+        if not self._allowed(task['symbol']):
+            self._held.add(task['index'])
+            return
         entry = (task['rank'], task['index'], task['generation'])
         if ready_at > time.monotonic():
             heapq.heappush(self._delayed, (ready_at, entry))
@@ -165,10 +193,13 @@ class SubscriptionManager:
 
     def promote_active(self, symbols):
         with self._state_lock:
+            if isinstance(symbols, dict):
+                self.active_volumes.update({s.upper(): float(v) for s, v in symbols.items()})
             self.active_symbols.update(s.upper() for s in symbols)
             self.activity_updated_at = time.time()
             self.activity_error = None
             for _, task in self._items:
+                task['rank'] = (-self.active_volumes.get(task['symbol'], 0), task['order_rank'])
                 if task['symbol'] not in self.active_symbols or task['priority'] == 0:
                     continue
                 changed = False
@@ -186,15 +217,23 @@ class SubscriptionManager:
                 elif changed and task.get('ready_at', 0) <= time.monotonic():
                     # 优先级/状态变化，重新入队到正确的堆
                     self._enqueue(task)
+            for queue in self._ready:
+                queue[:] = [(self._items[index][1]['rank'], index, generation) for _, index, generation in queue]
+                heapq.heapify(queue)
             self._wake.set()
 
     def _take_ready(self):
         now = time.monotonic()
+        for index in list(self._held):
+            task = self._items[index][1]
+            if self._allowed(task['symbol']):
+                self._held.remove(index)
+                self._enqueue(task, task.get('ready_at', 0))
         while self._delayed and self._delayed[0][0] <= now:
             _, entry = heapq.heappop(self._delayed)
             task = self._items[entry[1]][1]
             if task['generation'] == entry[2] and task['queued']:
-                heapq.heappush(self._ready[task['priority']], entry)
+                heapq.heappush(self._ready[task['priority']], (task['rank'], entry[1], entry[2]))
         for priority in range(3):
             queue = self._ready[priority]
             while queue:
@@ -386,7 +425,7 @@ class SubscriptionManager:
                                     continue
                         pending[pool.submit(self._subscribe, batch, task)] = item
                     with self._state_lock:
-                        idle = not pending and not any(self._ready) and not self._delayed
+                        idle = not pending and not any(self._ready) and not self._delayed and not self._held
                     if idle and self.activity_loader is None:
                         break
                     if pending:
@@ -427,7 +466,17 @@ class SubscriptionManager:
             tiers = {f'P{i}': dict(total=0, configured=0, pending=0, retry_waiting=0, exhausted=0) for i in range(3)}
             for batch in self.batches:
                 complete = 0
+                feed_states = {}
+                batch_symbols = list(dict.fromkeys(t['symbol'] for t in batch['tasks']))
+                symbol_index = {s: i for i, s in enumerate(batch_symbols)}
                 for task in batch['tasks']:
+                    flags = feed_states.setdefault(task['feedtype'], dict(configured=0, registered=0, waiting=0, register_only=0))
+                    bit = 1 << symbol_index[task['symbol']]
+                    for field, enabled in (
+                        ('configured', task['output']), ('registered', task['registered']),
+                        ('waiting', task['index'] in self._held), ('register_only', task.get('register_only'))):
+                        if enabled:
+                            flags[field] |= bit
                     tier = tiers[f"P{task['priority']}"]
                     tier['total'] += 1
                     tier['configured'] += bool(task['output'])
@@ -445,20 +494,25 @@ class SubscriptionManager:
                         active.append(dict(task, lane=batch['lane'], port=batch['port']))
                 batches.append(dict(lane=batch['lane'], port=batch['port'],
                     bind_error=batch['bind_error'], total=len(batch['tasks']), configured=complete,
-                    symbols=list(dict.fromkeys(t['symbol'] for t in batch['tasks']))))
+                    symbols=batch_symbols,
+                    feed_states={feed: {field: hex(mask) for field, mask in flags.items()}
+                                 for feed, flags in feed_states.items()}))
             summary['pending'] = summary['total']-summary['configured']
             summary['failed'], summary['in_progress'] = len(failures), len(active)
             sample_at = time.monotonic()
             elapsed = sample_at-self._progress_sample[0]
             recent_rate = max(0, summary['configured']-self._progress_sample[1])/elapsed if elapsed > 0 else 0
             self._progress_sample = (sample_at, summary['configured'])
-            report = dict(schema_version=3, state=self._state, round=self._round,
+            report = dict(schema_version=4, state=self._state, round=self._round,
                 updated_at=time.time(), workers=self.workers,
                 meaning='configured = Register and SetOutput accepted; not proof of reception',
                 port_ranges=self.ranges, summary=summary, batches=batches,
                 failures=failures, in_progress=active, priority_summary=tiers,
                 activity_updated_at=self.activity_updated_at, activity_error=self.activity_error,
+                tr_subscription_start=self.tr_start, subscription_timezone='Asia/Shanghai',
+                waiting_for_market_open=len(self._held), active_sort='volume_desc',
                 active_symbols_count=len(self.active_symbols),
+                active_volumes=dict(self.active_volumes),
                 recent_configured_per_second=recent_rate,
                 estimated_pending_seconds=summary['pending']/recent_rate if recent_rate > 0 else None)
         # JSON serialization and disk fsync occur without the state lock.

@@ -93,6 +93,31 @@ class DayExportTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 export_batch([source], out, ['X'], '2026-10-23', '2026-10-24')
 
+    def test_plus_symbols_export_automatically_and_explicitly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root/'source.sqlite3'
+            symbols = ['AAC+.BL', 'AMPX+.BL', 'BBAI+.BL', 'SOXL.BL']
+            with sqlite3.connect(source) as db:
+                db.executescript('CREATE TABLE metadata(key TEXT,value TEXT); CREATE TABLE events(seq INTEGER,symbol TEXT,feed TEXT,received_ns INTEGER,fields_json TEXT);')
+                for seq, symbol in enumerate(symbols):
+                    db.execute('INSERT INTO events VALUES (?,?,?,?,?)', (seq, symbol, 'l2',
+                        parse_time('2026-10-30T12:00:00+08:00'),
+                        json.dumps(dict(Side='A', Price='10', Volume='1'))))
+            db.close()
+            for mode, selection in [('all', None), ('explicit', [s.lower() for s in symbols])]:
+                out = root/mode
+                result = export_batch([source], out, selection, '2026-10-30', '2026-10-30')
+                self.assertEqual({p['symbol'] for p in result['packages']}, set(symbols))
+                self.assertEqual(result['skipped'], [])
+                for package in result['packages']:
+                    folder = out/package['directory']
+                    manifest = json.loads((folder/'manifest.json').read_text())
+                    self.assertEqual(manifest['symbol'], package['symbol'])
+                    chunk = json.loads((folder/manifest['chunks'][0]['file']).read_text())
+                    self.assertEqual(chunk['symbol'], package['symbol'])
+                    self.assertEqual(len(chunk['ordered_events']), 1)
+
     def test_batch_failure_cleanup_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)/'batch'

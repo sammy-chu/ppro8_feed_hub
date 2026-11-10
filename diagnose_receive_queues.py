@@ -49,7 +49,7 @@ def main():
         except (OSError, ValueError):
             pass
         try:
-            path = max(Path(args.root).glob('*/coverage_*.json'), key=lambda p: p.stat().st_mtime)
+            path = max(Path(args.root).rglob('coverage_*.json'), key=lambda p: p.stat().st_mtime)
             report = json.loads(path.read_text(encoding='utf-8'))
             stamp = datetime.fromisoformat(report['updated_at'].replace('Z', '+00:00'))
             print(json.dumps(dict(report=str(path), state=report['state'], updated_at=report['updated_at'],

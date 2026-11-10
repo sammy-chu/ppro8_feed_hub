@@ -35,6 +35,28 @@ Hub 端口被占用会在订阅线程启动前报错，不会悄悄连接到其�
 
 ## 日常重启录制程序
 
+### 高负载修复后的运行方式
+
+Hub 接收回调现在使用按端口分散的短准入锁和 C 层队列，不再取得 IPC 发送线程的锁。共享事件槽和字节额度在 ACK 前一直保留，断线不会提前释放；字节预算按最多 1024 字节向上取整，因此不会超过配置上限。不会因为某个端口空闲而把它的额度闲置在独立分区中。满额时仍显式计入 dropped。
+
+事件 `event_seq` 改为在交接收集阶段按交接顺序分配，不代表跨端口的接收时间排序；`received_ns` 保持原值。丢弃区间是收集时分配的缺失序号，首末接收时间记录被丢消息的观测范围。原始归档不变，离线导出仍按接收时间排序。
+
+worker 的完整 coverage JSON 由后台只读连接生成，读取覆盖统计和元数据后立即结束读事务，再渲染文件，不占用接收/ACK 循环。心跳只更新独立 bridge 元数据，不重复保存整份订阅列表。最终停止/断线报告仍会在退出前完成，报告失败只记日志，不阻止已可靠提交事件的 ACK。
+
+Hub 默认 IPC 批次改为最多 2048 条，并实际遵循 `--record-batch-size`，不再强制截为 512 条；每帧仍受 4 MiB 估算预算限制。`--record-ipc-timeout 30` 控制连接/ACK 超时，延长超时只用于容忍短暂磁盘抖动，不会解决持续吞吐不足。关闭时会主动中断 socket 等待。
+
+双写 coverage 新增 `writer` 中的 `batches`、`events`、`raw_commit_ms`、`replay_commit_ms`、`max_commit_ms`，均为当前连接的累计值，可对相邻报告求差，定位原始库或回放队列的提交成本。
+
+此修复修改了 Hub 内使用的 `recording_ipc.py` 和 Hub 参数，需要重启 Hub 才生效，仅重启 worker 不会更新旧 Hub 的锁实现。建议在维护窗口正常停止 Hub 和 worker，保持原有输出路径，先启动 worker，再按原订阅参数启动 Hub；旧回放积压在连接后由后台恢复，不阻塞新的录制握手。旧数据不会补齐此前已丢失的消息。
+
+如需同时保存 BL/TR 原始 SQLite 与实时回放包，可将启动命令改为：
+
+```powershell
+python market_recording_worker.py --symbol-file BL.txt --symbol-file TR.txt --replay-output D:\ReplayDATA
+```
+
+或运行 `start_dual_recording.bat`（回放目录默认为项目下 `ReplayDATA`）。只运行这一个 worker；不要同时运行独立 `realtime_replay_recorder.py`。所有原始分库和回放待写队列均提交成功后才 ACK，JSON 由后台发布。切换步骤、参数和恢复说明见 [实时回放包录制器](realtime_replay_recorder.md)。不加 `--replay-output` 时行为保持为原始 SQLite 录制。
+
 1. 在录制进程窗口按 Ctrl+C，等待其退出。
 2. 立即用同一条 `python market_recording_worker.py` 命令启动。
 3. Hub 窗口不操作，不停止订阅；检查 `connected=true`，`acked` 继续增长，交接队列回落。

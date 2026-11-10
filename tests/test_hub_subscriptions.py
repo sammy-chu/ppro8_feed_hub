@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone, timedelta
 import queue
 from pathlib import Path
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
-from hub_subscriptions import SubscriptionManager, response_ok, load_active_symbols
+from hub_subscriptions import SubscriptionManager, response_ok, load_active_symbols, load_active_volumes, subscription_allowed
 from ppro8_client import PPro8Client
 
 
@@ -54,6 +55,53 @@ class Client:
 
 
 class SubscriptionTests(unittest.TestCase):
+    def test_beijing_tr_boundary(self):
+        utc = timezone.utc
+        before = datetime(2026, 11, 10, 6, 49, 59, tzinfo=utc)
+        opened = datetime(2026, 11, 10, 6, 50, tzinfo=utc)
+        self.assertFalse(subscription_allowed('AKBNK.TR', now=before))
+        self.assertTrue(subscription_allowed('AKBNK.TR', now=opened))
+        self.assertTrue(subscription_allowed('A.BL', now=before))
+        with self.assertRaises(ValueError):
+            subscription_allowed('A.BL', '25:00')
+
+    def test_tr_waits_without_blocking_bl_then_opens(self):
+        current = [datetime(2026, 11, 10, 9, tzinfo=timezone(timedelta(hours=8)))]
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            client = Client()
+            manager = self.manager(folder, client, ['AKBNK.TR', 'A.BL'], workers=1,
+                                   subscribe_all=True, wall_clock=lambda: current[0])
+            thread = threading.Thread(target=manager.run)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while len(client.outputs) < 3 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual({s for s, ft in client.reg}, {'A.BL'})
+                self.assertTrue(thread.is_alive(), 'scheduler exited before TR opening')
+                current[0] = current[0].replace(hour=14, minute=50)
+                manager._wake.set()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(len(client.outputs), 6)
+                self.assertEqual(len(client.reg), 6)
+            finally:
+                manager.stop.set()
+                thread.join(timeout=5)
+
+    def test_volume_order_and_refresh_reorders_pending(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            manager = self.manager(folder, Client(), ['A.BL', 'B.BL', 'C.BL'],
+                                   active_symbols={'A.BL': 10, 'B.BL': 100, 'C.BL': 100})
+            self.assertEqual(manager._take_ready()[1]['symbol'], 'B.BL')
+            manager.promote_active({'A.BL': 1000, 'B.BL': 100, 'C.BL': 100})
+            self.assertEqual(manager._take_ready()[1]['symbol'], 'A.BL')
+
+    def test_load_volumes_ignores_invalid_and_nonfinite_values(self):
+        client = MagicMock()
+        client.pipeline.return_value.execute.return_value = ['10', 'nan', 'inf', '-1', None, 'bad']
+        self.assertEqual(load_active_volumes(client, list('ABCDEF')), {'A': 10})
+
     def manager(self, folder, client, symbols=None, **kw):
         syms = symbols or ['A.BL', 'B.BL']
         # 默认让全部白名单股票活跃，保持既有测试"全量订阅"的旧语义；
@@ -122,6 +170,9 @@ class SubscriptionTests(unittest.TestCase):
             self.assertEqual(sum(key==('B.BL','L2') for key, _ in client.outputs), 2)
             self.assertEqual(client.reg.count(('B.BL', 'L1')), 1)
             self.assertTrue(all(t['output'] for b in manager.batches for t in b['tasks']))
+            from subscription_monitor import build_snapshot
+            decoded = build_snapshot(json.loads((Path(folder)/'status.json').read_text()))
+            self.assertEqual(decoded['counts']['configured'], 2)
 
     def test_failed_bind_is_retried(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:

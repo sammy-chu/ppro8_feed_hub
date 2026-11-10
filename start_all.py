@@ -69,6 +69,11 @@ PROCESSES = [
         "分钟指标计算"
     ),
     (
+        "rect_scanner",
+        [sys.executable, "rect_scanner_live.py", "--backfill", "--scan-interval", "60"],
+        "实时矩形扫描 (启动回填，每60秒检测)"
+    ),
+    (
         "last_price",
         [sys.executable, "ppro8_last_price_writer.py"],
         "最新价写入"

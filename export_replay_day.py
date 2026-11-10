@@ -219,8 +219,8 @@ def export_batch(sources, output, symbols, start_day, end_day, offset='+08:00',
     if symbols is None:
         symbols = discover_symbols(sources, start_day, end_day, offset, progress)
     symbols = list(dict.fromkeys(s.upper().strip() for s in symbols))
-    if any(not re.fullmatch(r'[A-Z0-9][A-Z0-9._-]*', s) for s in symbols):
-        raise ValueError('symbols must contain letters, digits, dots, underscores or hyphens')
+    if any(not re.fullmatch(r'[A-Z0-9][A-Z0-9._+\-]*', s) for s in symbols):
+        raise ValueError('symbols must start with a letter or digit and contain only letters, digits, dots, underscores, plus signs or hyphens')
     sources = list(sources)
     output = Path(output).resolve()
     if output.exists():

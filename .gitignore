@@ -113,6 +113,8 @@ kapp/
 mes_live/
 mes_live_deploy/
 market_archive/
+ReplayDATA/
+reports/
 player_exports/
 
 # ========================
