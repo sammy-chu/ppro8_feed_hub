@@ -17,6 +17,7 @@ from urllib.parse import quote_plus, urlencode, quote
 
 import requests
 import callback_diagnostics as diagnostics
+from ppro8_request_control import RequestDeferred
 
 from ppro8_models import (
     ApiResponse, FeedType, Region, OutputStatus, OutputType,
@@ -46,6 +47,7 @@ class PPro8Client:
         self.port = port
         self.timeout = timeout
         self._http_local = threading.local()
+        self.request_control = None
         self.base_url = f"http://{host}:{port}"
         self.base_path = base_path.strip().strip("/")
         self.udp_listeners: Dict[int, Tuple[threading.Thread, threading.Event]] = {}
@@ -91,7 +93,7 @@ class PPro8Client:
         self._http_local.session = session
         return session
 
-    def _http_get(self, path: str) -> ApiResponse:
+    def _http_get(self, path: str, probe: bool = False) -> ApiResponse:
         """发送HTTP GET请求
         
         Args:
@@ -101,19 +103,25 @@ class PPro8Client:
             API响应对象
         """
         url = self._build_url(path)
-        max_retries = 3
+        max_retries = 1 if probe else 3
         last_error = None
         session = getattr(self._http_local, 'session', None)
         http_get = session.get if session is not None else requests.get
+
+        def send(target, retry):
+            if self.request_control is None:
+                return http_get(target, timeout=self.timeout)
+            return self.request_control.call(http_get, target, self.timeout,
+                retry=retry or getattr(self._http_local, 'subscription_retry', False), probe=probe)
         
         for attempt in range(max_retries):
             try:
-                resp = http_get(url, timeout=self.timeout)
-                if resp.status_code == 404 and "Invalid path:" in resp.text and not self.base_path:
+                resp = send(url, attempt > 0)
+                if resp.status_code == 404 and "Invalid path:" in resp.text and not self.base_path and not probe:
                     for alt_base in ("pproapi", "PProApi"):
                         alt_url = self._build_url(path, base_path=alt_base)
                         try:
-                            alt_resp = http_get(alt_url, timeout=self.timeout)
+                            alt_resp = send(alt_url, True)
                             if alt_resp.status_code == 200:
                                 self.base_path = alt_base
                                 return ApiResponse(
@@ -122,6 +130,8 @@ class PPro8Client:
                                     success=True,
                                     error_message=None
                                 )
+                        except RequestDeferred:
+                            raise
                         except Exception:
                             continue
                             
@@ -131,10 +141,17 @@ class PPro8Client:
                     success=resp.status_code == 200,
                     error_message=None if resp.status_code == 200 else resp.text
                 )
+            except RequestDeferred as e:
+                return ApiResponse(status_code=0, content=None, success=False, error_message=str(e))
             except Exception as e:
                 last_error = e
                 if attempt < max_retries - 1:
-                    time.sleep(0.5 * (attempt + 1))
+                    delay = 0.5 * (attempt + 1)
+                    if self.request_control is not None:
+                        if self.request_control.stop.wait(delay):
+                            break
+                    else:
+                        time.sleep(delay)
                 else:
                     self.logger.error(f"HTTP GET failed for {url}: {e}")
         

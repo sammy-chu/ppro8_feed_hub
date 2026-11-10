@@ -55,6 +55,17 @@ class Client:
 
 
 class SubscriptionTests(unittest.TestCase):
+    def test_volume_time_is_only_exposed_for_matching_sample(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            manager = self.manager(folder, Client(), ['A.BL'], active_symbols={'A.BL': 100})
+            manager.note_volume_times([('A.BL', {'volume': 200, 'ts': 1234})])
+            manager.save_report()
+            path = Path(folder)/'status.json'
+            self.assertNotIn('A.BL', json.loads(path.read_text())['volume_updated_at'])
+            manager.promote_active({'A.BL': 200})
+            manager.save_report()
+            self.assertEqual(json.loads(path.read_text())['volume_updated_at']['A.BL'], 1234)
+
     def test_beijing_tr_boundary(self):
         utc = timezone.utc
         before = datetime(2026, 11, 10, 6, 49, 59, tzinfo=utc)

@@ -121,6 +121,7 @@ class SubscriptionManager:
         self.priority_symbols = {s.upper() for s in priority_symbols}
         self.active_symbols = {s.upper() for s in active_symbols}
         self.active_volumes = {s.upper(): float(v) for s, v in active_symbols.items()} if isinstance(active_symbols, dict) else {}
+        self.volume_samples = {}
         subscription_allowed('VALIDATE.TR', tr_start)
         self.tr_start, self.wall_clock = tr_start, wall_clock
         self._held = set()
@@ -180,6 +181,14 @@ class SubscriptionManager:
         with self._state_lock:
             return {t['symbol'] for _, t in self._items
                     if t['feedtype'] == FeedType.L1.value and t['registered']}
+
+    def note_volume_times(self, results):
+        with self._state_lock:
+            for result in results:
+                if result is not None:
+                    symbol, values = result
+                    if values.get('volume') is not None:
+                        self.volume_samples[symbol] = (values['volume'], values['ts'])
 
     def _priority(self, symbol):
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
@@ -331,6 +340,8 @@ class SubscriptionManager:
             task['attempts'] += 1
             self._round = max(self._round, task['attempts']-1)
             task['active'] = True
+            if hasattr(self.client, '_http_local'):
+                self.client._http_local.subscription_retry = task['attempts'] > 1
         stage = 'Register'
         try:
             ft = FeedType(task['feedtype'])
@@ -524,6 +535,11 @@ class SubscriptionManager:
                 waiting_for_market_open=len(self._held), active_sort='volume_desc',
                 active_symbols_count=len(self.active_symbols),
                 active_volumes=dict(self.active_volumes),
+                recording_session_id=getattr(self, 'recording_session_id', None),
+                volume_updated_at={s: self.volume_samples[s][1] for s, v in self.active_volumes.items()
+                                   if s in self.volume_samples and self.volume_samples[s][0] == v},
+                request_control=self.client.request_control.snapshot()
+                    if getattr(self.client, 'request_control', None) is not None else None,
                 recent_configured_per_second=recent_rate,
                 estimated_pending_seconds=summary['pending']/recent_rate if recent_rate > 0 else None)
         # JSON serialization and disk fsync occur without the state lock.

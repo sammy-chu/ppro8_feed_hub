@@ -57,6 +57,7 @@ from l2_raw_recorder import L2RawRecorder
 from recording_ipc import RecordingBridge
 from callback_diagnostics import stage, timed_lock, measured
 from hub_subscriptions import SubscriptionManager, load_active_volumes, subscription_allowed
+from ppro8_request_control import RequestControl
 from detection_common.quote_history import QuoteHistory
 
 try:
@@ -131,6 +132,13 @@ parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw r
 parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
 parser.add_argument('--record-all', action='store_true', help='Record received raw L1/L2/TOS with coverage reports; does not enable inactive subscriptions')
 parser.add_argument('--subscribe-all', action='store_true', help='Explicitly subscribe inactive whitelist symbols too (high request volume)')
+parser.add_argument('--api-subscription-rate', type=float, default=10, help='Subscription HTTP attempts per second')
+parser.add_argument('--api-snapshot-rate', type=float, default=10, help='GetLv1 HTTP attempts per second')
+parser.add_argument('--api-total-rate', type=float, default=20, help='Total PProApi HTTP attempts per second')
+parser.add_argument('--api-queue-soft', type=int, default=500)
+parser.add_argument('--api-queue-hard', type=int, default=1000)
+parser.add_argument('--api-queue-resume', type=int, default=200)
+parser.add_argument('--api-control-file', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'api_control.json'))
 parser.add_argument('--l2-raw-symbol', action='append', default=[],
                     help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
 parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
@@ -539,7 +547,8 @@ def unsubscribe_l2():
 def _fetch_lv1_one(sym: str):
     if not subscription_allowed(sym, args.tr_subscription_start):
         return None
-    text = _http_get(f"{BASE_URL}/GetLv1?symbol={sym}", timeout=3)
+    response = get_client()._http_get(f'GetLv1?symbol={sym}')
+    text = response.content if response.success else None
     if not text:
         return None
     try:
@@ -593,6 +602,7 @@ def _lv1_loop(symbols: list, subscriptions):
                             pipe.hset(f"{PFX}:lv1:{sym}", mapping=fields)
                             n += 1
                     pipe.execute()
+                    subscriptions.note_volume_times(results)
                 except Exception as e:
                     logger.error("[GetLv1] Redis 写入失败: %s", e)
         elapsed = time.monotonic() - t0
@@ -635,6 +645,29 @@ def main():
     symbols = load_symbols()
     if not symbols:
         sys.exit(1)
+
+    control = RequestControl(_stop, args.api_control_file,
+        subscription_rate=args.api_subscription_rate, snapshot_rate=args.api_snapshot_rate,
+        total_rate=args.api_total_rate, soft=args.api_queue_soft,
+        hard=args.api_queue_hard, resume=args.api_queue_resume)
+    get_client().request_control = control
+
+    def api_control_loop():
+        last_log = 0
+        while not _stop.is_set():
+            path = control.probe_due()
+            if path:
+                # A rare repeated Register is the only queue feedback API this version offers.
+                from urllib.parse import parse_qs, urlparse
+                symbol = parse_qs(urlparse('/' + path).query).get('symbol', [''])[0]
+                if subscription_allowed(symbol, args.tr_subscription_start):
+                    get_client()._http_get(path, probe=True)
+            if time.monotonic() - last_log >= 10:
+                status = control.snapshot()
+                logger.info('[API控制] state=%s queue=%s 请求/10秒=%s retries=%s',
+                            status['state'], status['queue'], status['last_10_seconds'], status['retries'])
+                last_log = time.monotonic()
+            _stop.wait(1)
 
     activity_redis = redis.Redis(host=args.redis_host, port=args.redis_port,
         db=args.redis_db, password=args.redis_password, decode_responses=True,
@@ -717,6 +750,7 @@ def main():
             raise
         logger.info('Raw event recording: symbols=%d feeds=%s output=%s',
                     len(selected), sorted(_l2_raw_recorder.feeds), args.l2_raw_output)
+        subscriptions.recording_session_id = getattr(_l2_raw_recorder, 'session_id', None)
 
     threads = [
         threading.Thread(target=subscriptions.run, daemon=True, name='Subscriptions'),
@@ -724,6 +758,7 @@ def main():
         threading.Thread(target=_tos_flush_timer,               daemon=True, name='TosFlush'),
         threading.Thread(target=_l2l1_flush_timer,              daemon=True, name='L2L1Flush'),
         threading.Thread(target=_heartbeat_loop, args=(symbols,), daemon=True, name='Heartbeat'),
+        threading.Thread(target=api_control_loop, daemon=True, name='ApiControl'),
     ]
     for t in threads:
         t.start()

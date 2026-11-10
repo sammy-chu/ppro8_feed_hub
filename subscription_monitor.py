@@ -1,4 +1,4 @@
-"""Read-only local subscription monitor. Does not call PProApi or Redis."""
+"""Local subscription monitor and control-file editor. Never calls PProApi or Redis."""
 import argparse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +23,9 @@ def build_snapshot(report):
         feeds = ('TOS',) if batch['lane'] == 'tos' else ('L2', 'L1')
         for i, symbol in enumerate(batch['symbols']):
             row = rows.setdefault(symbol, dict(symbol=symbol, market=symbol.rsplit('.', 1)[-1],
-                                              volume=volumes.get(symbol), feeds={}, received={}))
+                                              volume=volumes.get(symbol),
+                                              volume_updated_at=report.get('volume_updated_at', {}).get(symbol),
+                                              feeds={}, received={}))
             for feed in feeds:
                 flags = batch.get('feed_states', {}).get(feed)
                 error = failures.get((symbol, feed)) or batch.get('bind_error')
@@ -49,7 +51,7 @@ def build_snapshot(report):
                 else:
                     status = 'unknown'
                 row['feeds'][feed] = dict(status=status, port=batch.get('port'), error=error)
-    counts = dict(total=len(rows), configured=0, active=0, waiting=0, failed=0, uncertain=0)
+    counts = dict(total=len(rows), configured=0, active=0, waiting=0, failed=0, uncertain=0, observing=0, pending=0)
     for row in rows.values():
         states = [row['feeds'].get(f, {}).get('status', 'unknown') for f in FEEDS]
         if any(s == 'failed' for s in states):
@@ -60,6 +62,12 @@ def build_snapshot(report):
             state = 'waiting'
         elif any(s in ('unknown', 'accepted_legacy') for s in states):
             state = 'uncertain'
+        elif report.get('subscription_mode') == 'active' and not row['volume'] and all(
+                s in ('pending', 'registered_only', 'registered') for s in states):
+            state = 'observing'
+            for feed in ('TOS', 'L2'):
+                if row['feeds'][feed]['status'] == 'pending':
+                    row['feeds'][feed]['status'] = 'observing'
         else:
             state = 'pending'
         row['status'] = state
@@ -69,15 +77,72 @@ def build_snapshot(report):
     return dict(updated_at=report.get('updated_at'), state=report.get('state'),
                 schema_version=report.get('schema_version', 0), summary=report.get('summary', {}),
                 counts=counts, active_count=report.get('active_symbols_count'),
-                tr_start=report.get('tr_subscription_start', '14:50'), rows=list(rows.values()))
+                tr_start=report.get('tr_subscription_start', '14:50'), rows=list(rows.values()),
+                request_control=report.get('request_control'), subscription_mode=report.get('subscription_mode'))
+
+
+def summarize_reception(snapshot):
+    markets = {}
+    for row in snapshot['rows']:
+        reception = row['received']
+        known = all(f in reception for f in FEEDS)
+        any_received = any(reception.get(f) for f in FEEDS)
+        row['reception'] = 'received' if any_received else 'none' if known else 'unknown'
+        row['last_received_ns'] = max((v for v in reception.values() if v), default=None)
+        row['problems'] = []
+        if row['volume'] and row['volume'] > 0 and row['reception'] == 'none':
+            row['problems'].append('active_no_data')
+        if row['status'] == 'configured' and known and not all(reception.get(f) for f in FEEDS):
+            row['problems'].append('accepted_missing_feed')
+        # Receiving data is evidence, never an inference from configuration acceptance.
+        row['display_status'] = 'received' if row['status'] == 'configured' and any_received else row['status']
+        summary = markets.setdefault(row['market'], dict(market=row['market'], total=0, observing=0,
+            active=0, waiting=0, configured=0, pending=0, failed=0, uncertain=0,
+            received=0, reception_unknown=0, active_no_data=0, received_feeds={f: 0 for f in FEEDS}))
+        summary['total'] += 1
+        if row['status'] in summary:
+            summary[row['status']] += 1
+        summary['active'] += bool(row['volume'] and row['volume'] > 0)
+        summary['received'] += any_received
+        summary['reception_unknown'] += row['reception'] == 'unknown'
+        summary['active_no_data'] += 'active_no_data' in row['problems']
+        for f in FEEDS:
+            summary['received_feeds'][f] += bool(reception.get(f))
+    snapshot['markets'] = list(markets.values())
 
 
 class SnapshotStore:
-    def __init__(self, report_path, archive_root):
+    def __init__(self, report_path, archive_root, control_path=None):
         self.report_path, self.archive_root = Path(report_path), Path(archive_root)
         self.lock = threading.Lock()
         self.cached = None
         self.expires = 0
+        self.control_path = Path(control_path) if control_path else ROOT / 'logs/api_control.json'
+
+    def update_controls(self, changes):
+        if not changes or any(k not in ('pause_subscriptions', 'pause_lv1_polling') or type(v) is not bool
+                              for k, v in changes.items()):
+            raise ValueError('只允许设置布尔值的订阅暂停和快照暂停开关')
+        with self.lock:
+            report = json.loads(self.report_path.read_text(encoding='utf-8-sig'))
+            control = report.get('request_control') or {}
+            path = control.get('control_file')
+            if not path or Path(path).resolve() != self.control_path.resolve():
+                raise ValueError('Hub 未启用控制，或控制文件路径不匹配')
+            if time.time() - float(report.get('updated_at', 0)) > 30:
+                raise ValueError('Hub 报告已过期，请先检查 Hub 是否运行')
+            try:
+                data = json.loads(self.control_path.read_text(encoding='utf-8-sig'))
+            except FileNotFoundError:
+                data = {k: bool(control.get(k)) for k in ('pause_subscriptions', 'pause_lv1_polling')}
+            if not isinstance(data, dict):
+                raise ValueError('控制文件格式错误')
+            data.update(changes)
+            self.control_path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.control_path.with_suffix('.json.tmp')
+            temp.write_text(json.dumps(data), encoding='utf-8')
+            temp.replace(self.control_path)
+            return data
 
     def read(self):
         with self.lock:
@@ -94,6 +159,8 @@ class SnapshotStore:
                     continue
                 try:
                     coverage = json.loads(latest.read_text(encoding='utf-8-sig'))
+                    if report.get('recording_session_id') and coverage.get('session_id') != report['recording_session_id']:
+                        continue
                     stamp = datetime.fromisoformat(coverage['updated_at']).timestamp()
                     started = datetime.fromisoformat(coverage['started_at']).timestamp()
                     if abs(time.time() - stamp) > 30 or started > float(snapshot['updated_at']) + 30:
@@ -105,8 +172,10 @@ class SnapshotStore:
                 source = evidence.get(row['market'])
                 if source:
                     row['reception_updated_at'] = source['updated_at']
-                    row['received'] = {feed: source['symbols'].get(row['symbol'], {}).get(feed.lower(), {})
-                                       .get('last_received_ns') for feed in FEEDS}
+                    recorded = source['symbols'].get(row['symbol'], {})
+                    row['received'] = {feed: recorded[feed.lower()].get('last_received_ns')
+                                       for feed in FEEDS if feed.lower() in recorded}
+            summarize_reception(snapshot)
             snapshot['served_at'] = time.time()
             snapshot['stale'] = time.time() - float(snapshot['updated_at'] or 0) > 30
             self.cached = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode('utf-8')
@@ -119,6 +188,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def do_POST(self):
+        host = self.headers.get('Host', '')
+        origin = self.headers.get('Origin')
+        if (host.split(':')[0] not in ('127.0.0.1', 'localhost')
+                or (origin and origin != 'http://' + host)
+                or self.headers.get('Content-Type', '').split(';')[0] != 'application/json'):
+            self.send_error(403)
+            return
+        if urlparse(self.path).path != '/api/control':
+            self.send_error(404)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            if not 0 < length <= 1024:
+                raise ValueError('无效的请求长度')
+            changes = json.loads(self.rfile.read(length))
+            if not isinstance(changes, dict):
+                raise ValueError('无效的控制参数')
+            data = dict(controls=self.store.update_controls(changes), message='指令已保存，等待 Hub 应用')
+            status = 200
+        except (OSError, ValueError, TypeError) as exc:
+            data, status = dict(error=str(exc)), 400
+        body = json.dumps(data, ensure_ascii=False).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         if (self.headers.get('Host') or '').split(':')[0] not in ('127.0.0.1', 'localhost'):
@@ -149,10 +248,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='本机股票订阅查询页面（只读）')
+    parser = argparse.ArgumentParser(description='本机股票订阅查询页面与请求暂停控制')
     parser.add_argument('--port', type=int, default=8096)
     parser.add_argument('--report', type=Path, default=ROOT / 'logs/subscription_status.json')
     parser.add_argument('--archive-root', type=Path, default=ROOT / 'market_archive')
+    parser.add_argument('--control-file', type=Path, default=ROOT / 'logs/api_control.json')
     parser.add_argument('--open-browser', action='store_true', help='打开浏览器；已有查询服务时直接复用')
     args = parser.parse_args()
     url = f'http://127.0.0.1:{args.port}'
@@ -166,7 +266,7 @@ def main():
                 return
         except (OSError, ValueError):
             pass
-    Handler.store = SnapshotStore(args.report, args.archive_root)
+    Handler.store = SnapshotStore(args.report, args.archive_root, args.control_file)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
     if args.open_browser:
         timer = threading.Timer(0.5, webbrowser.open, args=(url,))
