@@ -74,6 +74,11 @@ PROCESSES = [
         "BL K线长影线告警"
     ),
     (
+        "spike_retrace_alert_bl",
+        [sys.executable, "spike_retrace_alert_bl.py", "--file", "BL.txt"],
+        "BL 急涨急跌回撤告警"
+    ),
+    (
         "rect_scanner",
         [sys.executable, "rect_scanner_live.py", "--backfill", "--scan-interval", "60"],
         "实时矩形扫描 (启动回填，每60秒检测)"
