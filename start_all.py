@@ -69,6 +69,11 @@ PROCESSES = [
         "分钟指标计算"
     ),
     (
+        "kline_pin_alert_bl",
+        [sys.executable, "kline_pin_alert_bl.py", "--file", "BL.txt"],
+        "BL K线长影线告警"
+    ),
+    (
         "rect_scanner",
         [sys.executable, "rect_scanner_live.py", "--backfill", "--scan-interval", "60"],
         "实时矩形扫描 (启动回填，每60秒检测)"

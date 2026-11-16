@@ -286,7 +286,7 @@ def fetch_l1_and_trades(symbols: List[str]) -> Dict[str, dict]:
 # ══════════════════════════════════════════════════════════════════
 
 DB_CONFIG = {
-    'host':     os.getenv('DB_HOST',     '192.168.31.177'),
+    'host':     os.getenv('DB_HOST',     'localhost'),
     'port':     int(os.getenv('DB_PORT', '5432')),
     'dbname':   os.getenv('DB_NAME',     'ppro8_market_data'),
     'user':     os.getenv('DB_USER',     'postgres'),
