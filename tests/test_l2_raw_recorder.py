@@ -268,9 +268,10 @@ class RecorderTests(unittest.TestCase):
                       _tos_buf_lock=threading.Lock(), _TOS_BUF_SIZE=1,
                       _flush_tos_buf=lambda rows: flushed.extend(rows),
                       _tos_last_flush=[0], _quote_history=QuoteHistory())
+            ns['_mark_snapshot_seen'] = lambda symbol: None
             exec(compile(ast.Module(body=[fn], type_ignores=[]), '<hub callback>', 'exec'), ns)
             live = ' Symbol=A.BL,Message=TOS,Price=4.10,Size=50,Type=0 '
-            lines = [live, live, live.replace('Type=0', 'Type=2'), live.replace('Price=4.10', 'Price=bad')]
+            lines = [live, live, live.replace('Type=0', 'Type=1'), live.replace('Type=0', 'Type=2'), live.replace('Type=0', 'Type=3'), live.replace('Price=4.10', 'Price=bad')]
             ns['_on_tos']('\n'.join(lines))
             recorder.close()
             rows = self.read(folder)
@@ -303,6 +304,7 @@ class RecorderTests(unittest.TestCase):
             ns = dict(time=time, timed_lock=timed_lock, _l2_raw_recorder=recorder, _l2l1_buf=[],
                       _l2l1_buf_lock=threading.Lock(), _L2L1_BUF_SIZE=1,
                       _flush_l2l1_buf=lambda rows: flushed.extend(rows), _quote_history=QuoteHistory())
+            ns['_mark_snapshot_seen'] = lambda symbol: None
             exec(compile(ast.Module(body=[fn], type_ignores=[]), '<hub callback>', 'exec'), ns)
             raw = 'LocalTime=08:00:00,Message=L1,Symbol=ACN.BL,BidPrice=28.81,AskPrice=28.90'
             malformed = raw.replace('Message=L1', 'Message=L1DB').replace('28.81', 'bad')
@@ -326,6 +328,7 @@ class RecorderTests(unittest.TestCase):
             ns = dict(time=time, timed_lock=timed_lock, _l2_raw_recorder=recorder, _l2l1_buf=[],
                       _l2l1_buf_lock=threading.Lock(), _L2L1_BUF_SIZE=1,
                       _flush_l2l1_buf=lambda rows: flushed.extend(rows), _quote_history=QuoteHistory())
+            ns['_mark_snapshot_seen'] = lambda symbol: None
             exec(compile(ast.Module(body=[fn], type_ignores=[]), '<hub callback>', 'exec'), ns)
             raw = 'Symbol=ACN.BL,Message=L2,Side=B,Mmid=TEST,Price=234.5,Volume=0,SequenceNumber=1'
             malformed = raw.replace('Volume=0', 'Volume=bad')

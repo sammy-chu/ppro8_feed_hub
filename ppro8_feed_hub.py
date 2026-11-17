@@ -58,6 +58,8 @@ from recording_ipc import RecordingBridge
 from callback_diagnostics import stage, timed_lock, measured
 from hub_subscriptions import SubscriptionManager, load_active_volumes, subscription_allowed
 from ppro8_request_control import RequestControl
+from volume_polling import VolumePolling
+from tos_snapshot_jobs import SnapshotWorker, queue_directory
 from detection_common.quote_history import QuoteHistory
 
 try:
@@ -115,7 +117,7 @@ parser.add_argument('--subscription-retry-delay', type=float, default=5, help='�
 parser.add_argument('--subscription-request-interval', type=float, default=0.01, help='订阅 API 调用最小间隔秒')
 parser.add_argument('--subscription-report', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'subscription_status.json'), help='订阅结果及失败清单 JSON')
 parser.add_argument('--group-size',    type=int,   default=100,    help='每个 UDP 端口订阅的股票数')
-parser.add_argument('--lv1-interval',  type=int,   default=30,     help='GetLv1 轮询间隔秒')
+parser.add_argument('--lv1-interval',  type=int,   default=30,     help='同一股票两次 GetLv1 调度的最小间隔秒；实际受请求预算影响')
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
 parser.add_argument('--tos-stream-max',type=int,   default=2000,   help='每只股票 TOS Stream 最大保留条数')
@@ -190,6 +192,14 @@ def get_redis() -> 'redis.Redis':
 
 _stop = threading.Event()
 _l2_raw_recorder = None
+_snapshot_seen = set()
+_snapshot_seen_lock = threading.Lock()
+
+
+def _mark_snapshot_seen(symbol):
+    if symbol and symbol not in _snapshot_seen:
+        with _snapshot_seen_lock:
+            _snapshot_seen.add(symbol)
 
 def cleanup_redis_data():
     r = get_redis()
@@ -335,6 +345,7 @@ def _on_tos(raw_text: str):
             if _l2_raw_recorder is not None and 'tos' in _l2_raw_recorder.feeds:
                 _l2_raw_recorder.record(pairs.get('Symbol', '').strip(), raw_line, pairs, received_ns, feed='tos')
             sym   = pairs.get('Symbol', '').strip()
+            _mark_snapshot_seen(sym)
             price = float(pairs.get('Price', 0) or 0)
             if not sym or price <= 0:
                 continue
@@ -444,6 +455,8 @@ def _on_l2_l1(raw_text: str):
         msg = pairs.get('Message', ''); sym = pairs.get('Symbol', '')
         if not sym:
             continue
+        if msg in ('L1', 'L1DB', 'L2'):
+            _mark_snapshot_seen(sym)
         if msg == 'L2':
             if _l2_raw_recorder is not None:
                 _l2_raw_recorder.record(sym, raw_line, pairs, received_ns)
@@ -577,37 +590,38 @@ def _fetch_lv1_one(sym: str):
         return None
 
 def _lv1_loop(symbols: list, subscriptions):
-    BATCH = 100
-    while not _stop.is_set():
-        t0 = time.monotonic()
-        with ThreadPoolExecutor(max_workers=args.lv1_workers) as ex:
-            for i in range(0, len(symbols), BATCH):
-                if _stop.is_set():
-                    break
-                registered = subscriptions.registered_l1_symbols()
-                batch = [s for s in symbols[i: i + BATCH] if s in registered]
-                if not batch:
+    scheduler = VolumePolling(symbols, args.tr_subscription_start, args.lv1_interval)
+    with ThreadPoolExecutor(max_workers=min(args.lv1_workers, 10)) as ex:
+        while not _stop.is_set():
+            control = get_client().request_control
+            if control is not None:
+                state = control.snapshot()
+                if state['pause_lv1_polling'] or state['automatic_pause']:
+                    _stop.wait(1)
                     continue
-                results = list(ex.map(_fetch_lv1_one, batch))
-                r = get_redis()
-                try:
-                    pipe = r.pipeline(transaction=False)
-                    n = 0
-                    for res in results:
-                        if res is None:
-                            continue
-                        sym, data = res
-                        fields = {k: v for k, v in data.items() if v is not None}
-                        if fields:
-                            pipe.hset(f"{PFX}:lv1:{sym}", mapping=fields)
-                            n += 1
-                    pipe.execute()
-                    subscriptions.note_volume_times(results)
-                except Exception as e:
-                    logger.error("[GetLv1] Redis 写入失败: %s", e)
-        elapsed = time.monotonic() - t0
-        logger.info("[GetLv1] 一轮完成 %d 只，耗时 %.1fs", len(symbols), elapsed)
-        _stop.wait(max(0.0, args.lv1_interval - elapsed))
+            registered, volumes = subscriptions.volume_polling_inputs()
+            batch = scheduler.next_batch(registered, volumes)
+            if not batch:
+                _stop.wait(1)
+                continue
+            results = list(ex.map(_fetch_lv1_one, batch))
+            try:
+                pipe = get_redis().pipeline(transaction=False)
+                for result in results:
+                    if result is None:
+                        continue
+                    sym, data = result
+                    fields = {k: v for k, v in data.items() if v is not None}
+                    if fields:
+                        pipe.hset(f"{PFX}:lv1:{sym}", mapping=fields)
+                pipe.execute()
+                subscriptions.note_volume_times(results)
+                active = {sym: data['volume'] for result in results if result is not None
+                          for sym, data in [result] if data.get('volume', 0) and data['volume'] > 0}
+                if active:
+                    subscriptions.promote_active(active)
+            except Exception as exc:
+                logger.error("[GetLv1] 快照更新失败: %s", exc)
 
 # ══════════════════════════════════════════════════════════════════
 # 10. 心跳 & 订阅集合写入(供消费方判断 hub 是否存活/订阅范围)
@@ -760,6 +774,17 @@ def main():
         threading.Thread(target=_heartbeat_loop, args=(symbols,), daemon=True, name='Heartbeat'),
         threading.Thread(target=api_control_loop, daemon=True, name='ApiControl'),
     ]
+    if _l2_raw_recorder is not None and 'tos' in _l2_raw_recorder.feeds:
+        session_id = getattr(_l2_raw_recorder, 'session_id', None)
+        if session_id:
+            directory = queue_directory(args.api_control_file)
+            subscriptions.tos_snapshot = dict(enabled=True, session_id=session_id, directory=str(directory))
+            def eligible_snapshot(symbol):
+                with _snapshot_seen_lock:
+                    seen = symbol in _snapshot_seen
+                return not seen and subscriptions.tos_snapshot_eligible(symbol)
+            worker = SnapshotWorker(directory, session_id, get_client(), _stop, eligible_snapshot)
+            threads.append(threading.Thread(target=worker.run, daemon=True, name='TosSnapshots'))
     for t in threads:
         t.start()
 

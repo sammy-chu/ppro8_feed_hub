@@ -11,6 +11,7 @@ import queue
 from pathlib import Path
 import socket
 import struct
+import tempfile
 import threading
 import time
 import uuid
@@ -60,12 +61,30 @@ def receive_frame(sock, timeout=None, stop=None):
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix('.tmp')
-    with temp.open('w', encoding='utf-8') as handle:
-        handle.write(json.dumps(data, ensure_ascii=False, separators=(',', ':')))
-        handle.flush()
-        # Status is replaceable telemetry, not the durability boundary.
-    temp.replace(path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8',
+                                         dir=path.parent, prefix=path.name + '.',
+                                         suffix='.tmp', delete=False) as handle:
+            temp = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, separators=(',', ':'))
+            # Status is replaceable telemetry, not the durability boundary.
+        # Windows readers/scanners may briefly prevent replacing an open file.
+        # Bound retries, and propagate unrelated errors immediately.
+        for attempt in range(7):
+            try:
+                temp.replace(path)
+                break
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 6:
+                    raise
+                time.sleep(min(0.025 * 2 ** attempt, 0.2))
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                LOG.warning('Cannot remove temporary status file %s', temp, exc_info=True)
 
 
 class RecordingBridge:

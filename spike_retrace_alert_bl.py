@@ -6,7 +6,7 @@
 
 模型 (两阶段, 逐笔事件驱动):
   触发窗 --trigger-secs 5s 滑动窗, 同窗同步判定:
-      窗内 Σsize >= --min-vol (3000)  且  high - low >= --move-abs (0.05)
+      窗内 Σsize >= --min-vol (300)  且  high - low >= --move-abs (0.05)
       start_price = 窗口起点前最近一笔成交价 (无则回退窗内首笔)
       up_move = high - start_price ; down_move = start_price - low
       取较大者定方向: up -> 锚点=high ; down -> 锚点=low
@@ -24,7 +24,7 @@
 
 用法:
     python spike_retrace_alert_bl.py --file BL.txt
-    python spike_retrace_alert_bl.py --file BL.txt --min-vol 3000 --move-abs 0.05 \
+    python spike_retrace_alert_bl.py --file BL.txt --min-vol 300 --move-abs 0.05 \
         --trigger-secs 5 --watch-secs 3 --interval 1
 """
 import os, sys, time, signal, logging, argparse, threading
@@ -46,7 +46,7 @@ p.add_argument('--interval', type=float, default=1.0, help='轮询间隔秒(默�
 # ── 检测参数 ──
 p.add_argument('--trigger-secs', type=float, default=5.0, help='触发窗秒(默认5)')
 p.add_argument('--watch-secs', type=float, default=3.0, help='监管期秒(默认3)')
-p.add_argument('--min-vol', type=int, default=3000, help='触发窗累计成交量门槛(默认3000)')
+p.add_argument('--min-vol', type=int, default=300, help='触发窗累计成交量门槛(默认300)')
 p.add_argument('--move-abs', type=float, default=0.05, help='触发窗价格波动绝对值门槛(默认0.05)')
 p.add_argument('--retrace-ratio', type=float, default=1.0/3, help='回撤门槛/定向幅度(默认1/3)')
 p.add_argument('--cooldown-secs', type=float, default=0.0, help='命中后冷却秒(默认0=不冷却)')

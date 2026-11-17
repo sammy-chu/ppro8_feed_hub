@@ -9,6 +9,8 @@ import time
 from urllib.parse import urlparse
 from urllib.request import urlopen
 import webbrowser
+import uuid
+from tos_snapshot_jobs import queue_directory, atomic_json, recent_jobs
 
 ROOT = Path(__file__).resolve().parent
 FEEDS = ('TOS', 'L2', 'L1')
@@ -119,6 +121,47 @@ class SnapshotStore:
         self.expires = 0
         self.control_path = Path(control_path) if control_path else ROOT / 'logs/api_control.json'
 
+    def queue_tos_snapshots(self, symbols):
+        if (not isinstance(symbols, list) or not 0 < len(symbols) <= 500
+                or any(not isinstance(s, str) for s in symbols)):
+            raise ValueError('每批须包含 1～500 个股票代码')
+        snapshot = json.loads(self.read())
+        with self.lock:
+            report = json.loads(self.report_path.read_text(encoding='utf-8-sig'))
+            capability = report.get('tos_snapshot') or {}
+            directory = queue_directory(self.control_path)
+            if (time.time()-float(report.get('updated_at', 0)) > 30 or snapshot['stale']
+                    or not capability.get('enabled') or not capability.get('session_id')
+                    or Path(capability.get('directory', '')).resolve() != directory.resolve()):
+                raise ValueError('Hub 未启用 TOS 快照任务，或报告已过期；需启用 TOS 原始录制并加载新版 Hub')
+            eligible = {r['symbol'] for r in snapshot['rows']
+                        if 'active_no_data' in r['problems'] and r['feeds']['TOS']['status'] == 'configured'}
+            requested = list(dict.fromkeys(symbols))
+            if any(s not in eligible for s in requested):
+                raise ValueError('部分股票已收包、未活跃或尚未配置 TOS 推送，请刷新后重试')
+            busy = set()
+            for path in directory.glob('*.request.json'):
+                try:
+                    old = json.loads(path.read_text(encoding='utf-8'))
+                    if old.get('session_id') != capability['session_id']:
+                        continue
+                    state_path = path.with_name(old['id'] + '.status.json')
+                    state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+                    if ((state.get('state') == 'running'
+                         or state.get('state', 'queued') == 'queued' and time.time()-old['created_at'] < 600)
+                            or time.time()-old['created_at'] < 60):
+                        busy.update(old['symbols'])
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            selected = [s for s in requested if s not in busy]
+            if not selected:
+                raise ValueError('这些股票已在快照任务中或处于 60 秒冷却期，请勿重复提交')
+            ident = uuid.uuid4().hex
+            atomic_json(directory / (ident + '.request.json'), dict(
+                id=ident, session_id=capability['session_id'], created_at=time.time(), symbols=selected))
+            self.expires = 0
+            return dict(id=ident, state='queued', total=len(selected), deduplicated=len(requested)-len(selected))
+
     def update_controls(self, changes):
         if not changes or any(k not in ('pause_subscriptions', 'pause_lv1_polling') or type(v) is not bool
                               for k, v in changes.items()):
@@ -178,6 +221,8 @@ class SnapshotStore:
             summarize_reception(snapshot)
             snapshot['served_at'] = time.time()
             snapshot['stale'] = time.time() - float(snapshot['updated_at'] or 0) > 30
+            snapshot['tos_snapshot'] = report.get('tos_snapshot')
+            snapshot['snapshot_jobs'] = recent_jobs(queue_directory(self.control_path))
             self.cached = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode('utf-8')
             self.expires = time.monotonic() + 2
             return self.cached
@@ -197,18 +242,25 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get('Content-Type', '').split(';')[0] != 'application/json'):
             self.send_error(403)
             return
-        if urlparse(self.path).path != '/api/control':
+        route = urlparse(self.path).path
+        if route not in ('/api/control', '/api/tos-snapshots'):
             self.send_error(404)
             return
         try:
             length = int(self.headers.get('Content-Length', 0))
-            if not 0 < length <= 1024:
+            if not 0 < length <= (32768 if route == '/api/tos-snapshots' else 1024):
                 raise ValueError('无效的请求长度')
             changes = json.loads(self.rfile.read(length))
             if not isinstance(changes, dict):
                 raise ValueError('无效的控制参数')
-            data = dict(controls=self.store.update_controls(changes), message='指令已保存，等待 Hub 应用')
-            status = 200
+            if route == '/api/tos-snapshots':
+                if set(changes) != {'symbols'}:
+                    raise ValueError('只允许提交股票代码列表')
+                data = dict(job=self.store.queue_tos_snapshots(changes['symbols']), message='快照任务已排队，等待 Hub 请求')
+                status = 202
+            else:
+                data = dict(controls=self.store.update_controls(changes), message='指令已保存，等待 Hub 应用')
+                status = 200
         except (OSError, ValueError, TypeError) as exc:
             data, status = dict(error=str(exc)), 400
         body = json.dumps(data, ensure_ascii=False).encode('utf-8')

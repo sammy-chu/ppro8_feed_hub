@@ -55,6 +55,17 @@ class Client:
 
 
 class SubscriptionTests(unittest.TestCase):
+    def test_tr_l1_discovery_preempts_active_bl_only_after_opening(self):
+        current = [datetime(2026,11,11,14,49,tzinfo=timezone(timedelta(hours=8)))]
+        with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
+            manager = self.manager(folder, Client(), ['A.BL','B.BL','AKBNK.TR'],
+                                   active_symbols={'A.BL':100}, wall_clock=lambda:current[0])
+            self.assertEqual(manager._take_ready()[1]['symbol'], 'A.BL')
+            current[0] = current[0].replace(minute=50)
+            task = manager._take_ready()[1]
+            self.assertEqual((task['symbol'],task['feedtype']), ('AKBNK.TR','L1'))
+            self.assertTrue(task['register_only'])
+
     def test_volume_time_is_only_exposed_for_matching_sample(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
             manager = self.manager(folder, Client(), ['A.BL'], active_symbols={'A.BL': 100})

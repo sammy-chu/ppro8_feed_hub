@@ -125,6 +125,7 @@ class SubscriptionManager:
         subscription_allowed('VALIDATE.TR', tr_start)
         self.tr_start, self.wall_clock = tr_start, wall_clock
         self._held = set()
+        self.tr_discovery_offset = len(symbols) * 3
         self.subscribe_all = subscribe_all
         self.activity_loader, self.activity_refresh = activity_loader, activity_refresh
         self.active_burst, self._active_streak = active_burst, 0
@@ -154,7 +155,7 @@ class SubscriptionManager:
             for task in batch['tasks']:
                 task['priority'] = self._priority(task['symbol'])
                 task['order_rank'] = order[task['symbol']]*3 + feed_order[task['feedtype']]
-                task['rank'] = (-self.active_volumes.get(task['symbol'], 0), task['order_rank'])
+                task['rank'] = self._task_rank(task)
                 task['generation'] = 0
                 task['queued'] = False
                 task['exhausted'] = False
@@ -182,6 +183,16 @@ class SubscriptionManager:
             return {t['symbol'] for _, t in self._items
                     if t['feedtype'] == FeedType.L1.value and t['registered']}
 
+    def volume_polling_inputs(self):
+        with self._state_lock:
+            return self.registered_l1_symbols(), dict(self.active_volumes)
+
+    def tos_snapshot_eligible(self, symbol):
+        with self._state_lock:
+            return (self.active_volumes.get(symbol, 0) > 0 and self._allowed(symbol)
+                    and any(t['symbol'] == symbol and t['feedtype'] == 'TOS' and t['output']
+                            for _, t in self._items))
+
     def note_volume_times(self, results):
         with self._state_lock:
             for result in results:
@@ -192,6 +203,12 @@ class SubscriptionManager:
 
     def _priority(self, symbol):
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
+
+    def _task_rank(self, task):
+        rank = task['order_rank']
+        if task['priority'] == 2 and task['symbol'].endswith('.TR'):
+            rank -= self.tr_discovery_offset
+        return (-self.active_volumes.get(task['symbol'], 0), rank)
 
     def _allowed(self, symbol):
         return subscription_allowed(symbol, self.tr_start, self.wall_clock() if self.wall_clock else None)
@@ -216,7 +233,7 @@ class SubscriptionManager:
             self.activity_updated_at = time.time()
             self.activity_error = None
             for _, task in self._items:
-                task['rank'] = (-self.active_volumes.get(task['symbol'], 0), task['order_rank'])
+                task['rank'] = self._task_rank(task)
                 if task['symbol'] not in self.active_symbols or task['priority'] == 0:
                     continue
                 changed = False
@@ -227,6 +244,7 @@ class SubscriptionManager:
                     task['register_only'] = False
                     task['output'] = False  # 已注册，仍需 SetOutput
                     changed = True
+                task['rank'] = self._task_rank(task)
                 if task['output'] or task['exhausted'] or task.get('active'):
                     continue
                 if not task['queued']:
@@ -262,7 +280,8 @@ class SubscriptionManager:
                     break
         if self._ready[0]:
             priority = 0
-        elif self._ready[2] and (not self._ready[1] or self._active_streak >= self.active_burst):
+        elif self._ready[2] and (not self._ready[1] or self._active_streak >= self.active_burst
+                                or self._ready[2][0][0][1] < 0):
             priority = 2
             self._active_streak = 0
         elif self._ready[1]:
@@ -536,6 +555,7 @@ class SubscriptionManager:
                 active_symbols_count=len(self.active_symbols),
                 active_volumes=dict(self.active_volumes),
                 recording_session_id=getattr(self, 'recording_session_id', None),
+                tos_snapshot=getattr(self, 'tos_snapshot', None),
                 volume_updated_at={s: self.volume_samples[s][1] for s, v in self.active_volumes.items()
                                    if s in self.volume_samples and self.volume_samples[s][0] == v},
                 request_control=self.client.request_control.snapshot()

@@ -48,16 +48,6 @@ PROCESSES = [
         "L1 行情写入 (TR 专用表)"
     ),
     (
-        "l2_orderbook",
-        [
-            sys.executable, "l2_orderbook_writer.py", "--file", "TR.txt",
-            "--table-raw", "market_data.l2_raw_quotes_tr",
-            "--table-book", "market_data.l2_order_book_tr",
-            "--market-open-hour", "14",
-        ],
-        "L2 盘口写入 (TR 专用表)"
-    ),
-    (
         "bid_thick_monitor",
         [sys.executable, "bid_thick_monitor.py", "--file", "TR.txt"],
         "厚盘监控"

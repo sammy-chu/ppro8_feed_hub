@@ -26,6 +26,7 @@ class QuoteHistoryTests(unittest.TestCase):
                   _TOS_BUF_SIZE=1, _tos_last_flush=[0], _flush_tos_buf=rows.extend,
                   _l2l1_buf=[], _l2l1_buf_lock=threading.Lock(), _L2L1_BUF_SIZE=100,
                   _flush_l2l1_buf=lambda rows: None)
+        ns['_mark_snapshot_seen'] = lambda symbol: None
         exec(compile(ast.Module(body=functions, type_ignores=[]), '<hub callbacks>', 'exec'), ns)
         from unittest.mock import patch
         received = epoch('2026-10-27T14:13:35')
