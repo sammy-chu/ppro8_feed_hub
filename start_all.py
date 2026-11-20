@@ -17,6 +17,7 @@ import argparse
 import os
 import subprocess
 import json
+import socket
 
 # ──────────────────────────────────────────────────
 # 进程配置表
@@ -26,6 +27,11 @@ import json
 # cmd_list 会原样传给 subprocess.Popen
 
 PROCESSES = [
+    (
+        "channel_spread",
+        [sys.executable, "channel_spread_service.py", "--file", "BL.txt", "--interval", "5"],
+        "通道买卖差价检测与网页 (127.0.0.1:8765)"
+    ),
     (
         "ohlc_writer",
         [sys.executable, "ohlc_writer_hub.py", "--file", "BL.txt", "--interval", "10"],
@@ -173,6 +179,13 @@ def start_all(dry_run: bool = False):
         if str(name) in pids and is_running(pids[str(name)]):
             print(f"  {C.YELLOW}⚠ 跳过 {name:<20} 已经在运行 (PID={pids[str(name)]}){C.RESET}")
             continue
+
+        if name == 'channel_spread':
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1)
+                if sock.connect_ex(('127.0.0.1', 8765)) == 0:
+                    print(f"  {C.YELLOW}⚠ 跳过 {name:<20} 端口 8765 已被占用；请确认现有服务{C.RESET}")
+                    continue
 
         try:
             # 拼接命令供 cmd /k 使用
