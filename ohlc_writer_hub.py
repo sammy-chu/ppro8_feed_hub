@@ -212,7 +212,8 @@ def fetch_ohlc(symbol: str, raw: Optional[dict]) -> Optional[dict]:
     转换成下游写库逻辑需要的字段名(open_price/high_price/.../prev_close)。
     raw 为 None 或数据过期时返回 None(等价于原版"查询失败")。
     """
-    if not raw:
+    from hub_subscriptions import snapshot_today
+    if not raw or not snapshot_today(raw):
         return None
     try:
         ts = float(raw.get('ts', 0) or 0)

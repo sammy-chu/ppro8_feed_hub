@@ -37,7 +37,7 @@ class MicrostructureStore:
                 trade_date          DATE NOT NULL,
                 first_trade_id      TEXT NOT NULL,
                 last_trade_id       TEXT,
-                price               NUMERIC(18, 8) NOT NULL,
+                price               NUMERIC NOT NULL,
                 size                BIGINT NOT NULL,
                 count               INTEGER NOT NULL,
                 first_event_time    TIMESTAMPTZ NOT NULL,
@@ -47,8 +47,8 @@ class MicrostructureStore:
                 status              TEXT NOT NULL DEFAULT 'ACTIVE',
                 side                TEXT,
                 l1_valid            BOOLEAN NOT NULL DEFAULT FALSE,
-                bid_min             NUMERIC(18, 8),
-                ask_max             NUMERIC(18, 8),
+                bid_min             NUMERIC,
+                ask_max             NUMERIC,
                 config_version      TEXT NOT NULL,
                 raw_ticks           JSONB NOT NULL DEFAULT '[]'::jsonb,
                 truncated           BOOLEAN NOT NULL DEFAULT FALSE,
@@ -73,7 +73,7 @@ class MicrostructureStore:
                 event_type          TEXT NOT NULL,
                 event_time          TIMESTAMPTZ NOT NULL,
                 recorded_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                price               NUMERIC(18, 8) NOT NULL,
+                price               NUMERIC NOT NULL,
                 size                BIGINT NOT NULL,
                 count               INTEGER NOT NULL,
                 duration_ms         BIGINT NOT NULL DEFAULT 0,
@@ -94,6 +94,20 @@ class MicrostructureStore:
                     ))
             )
         ''')
+        # Raw market quotes can exceed the former numeric(18,8) limit.
+        # Only migrate constrained columns; avoid taking DDL locks on every start.
+        cur.execute("""SELECT table_name, column_name FROM information_schema.columns
+            WHERE table_schema=current_schema()
+              AND ((table_name='microstructure_state' AND column_name IN ('price','bid_min','ask_max'))
+                OR (table_name='microstructure_event' AND column_name='price'))
+              AND numeric_precision IS NOT NULL""")
+        constrained = cur.fetchall()
+        if constrained:
+            from psycopg2 import sql
+            cur.execute("SET LOCAL lock_timeout = '5s'")
+            for table, column in constrained:
+                cur.execute(sql.SQL('ALTER TABLE {} ALTER COLUMN {} TYPE NUMERIC').format(
+                    sql.Identifier(table), sql.Identifier(column)))
         cur.execute('CREATE INDEX IF NOT EXISTS idx_microstructure_state_symbol_date '
                     'ON microstructure_state (symbol, trade_date DESC)')
         cur.execute('CREATE INDEX IF NOT EXISTS idx_microstructure_state_active '

@@ -28,7 +28,7 @@ class PollingTests(unittest.TestCase):
         tr = [f'T{i}.TR' for i in range(8)]
         poll = self.make(bl+tr,hour=14,minute=49)
         self.assertFalse(any(s.endswith('.TR') for s in poll.next_batch(set(bl+tr),{})))
-        self.date = self.date.replace(minute=50)
+        self.date = self.date.replace(minute=56)
         self.now += 1
         result = poll.next_batch(set(bl+tr[:-1]),{s:1 for s in bl[:10]})
         self.assertGreaterEqual(sum(s.endswith('.TR') for s in result),5)
@@ -51,8 +51,42 @@ class PollingTests(unittest.TestCase):
         self.date=self.date.replace(hour=9)
         self.now+=86400
         self.assertEqual(poll.next_batch({'A.TR'},{}),[])
-        self.date=self.date.replace(hour=14,minute=50)
+        self.date=self.date.replace(hour=14,minute=56)
         self.assertEqual(poll.next_batch({'A.TR'},{}),['A.TR'])
+
+    def test_concentrated_refresh_starts_at_1456(self):
+        poll=self.make(['A.TR'],hour=14,minute=55)
+        self.date=self.date.replace(second=59)
+        poll.next_batch({'A.TR'},{})
+        self.assertEqual(poll.phase,'steady')
+        self.date=self.date.replace(minute=56,second=0)
+        self.now+=31
+        self.assertEqual(poll.next_batch({'A.TR'},{}),['A.TR'])
+        self.assertEqual(poll.phase,'tr_opening')
+
+    def test_fixed_beijing_deadline_and_zero_volume_recheck(self):
+        poll=self.make(['A.TR'],hour=15,minute=20)
+        self.assertEqual(poll.next_batch({'A.TR'},{}),['A.TR'])
+        poll.outcome('A.TR',True)  # A valid zero is still rechecked in the TR lane.
+        self.assertEqual(poll.phase,'tr_opening')
+        self.date=self.date.replace(minute=29,second=59)
+        self.now+=600
+        self.assertEqual(poll.next_batch({'A.TR'},{}),['A.TR'])
+        self.assertEqual(poll.phase,'tr_opening')
+        self.date=self.date.replace(minute=30,second=0)
+        self.now+=31
+        poll.next_batch({'A.TR'},{})
+        self.assertEqual(poll.phase,'steady')
+
+    def test_restart_after_deadline_does_not_reopen_window(self):
+        poll=self.make(['A.TR'],hour=15,minute=31)
+        poll.next_batch({'A.TR'},{})
+        self.assertEqual(poll.phase,'steady')
+        self.date+=timedelta(days=1)
+        self.date=self.date.replace(hour=14,minute=56)
+        self.now+=86400
+        poll.next_batch({'A.TR'},{})
+        self.assertEqual(poll.phase,'tr_opening')
 
 
 if __name__=='__main__':

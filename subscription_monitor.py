@@ -1,6 +1,6 @@
 """Local subscription monitor and control-file editor. Never calls PProApi or Redis."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -195,11 +195,8 @@ class SnapshotStore:
             snapshot = build_snapshot(report)
             # Coverage is optional. Never present an old recording session as live reception.
             evidence = {}
-            for market in {r['market'] for r in snapshot['rows']}:
-                paths = self.archive_root.joinpath(market).glob('*/coverage_*.json')
-                latest = max(paths, key=lambda p: p.stat().st_mtime, default=None)
-                if latest is None:
-                    continue
+            # Archive groups follow whitelist filenames, not necessarily market suffixes.
+            for latest in self.archive_root.glob('*/*/coverage_*.json'):
                 try:
                     coverage = json.loads(latest.read_text(encoding='utf-8-sig'))
                     if report.get('recording_session_id') and coverage.get('session_id') != report['recording_session_id']:
@@ -208,17 +205,56 @@ class SnapshotStore:
                     started = datetime.fromisoformat(coverage['started_at']).timestamp()
                     if abs(time.time() - stamp) > 30 or started > float(snapshot['updated_at']) + 30:
                         continue
-                    evidence[market] = dict(updated_at=stamp, symbols=coverage.get('symbols', {}))
+                    for symbol, recorded in coverage.get('symbols', {}).items():
+                        if symbol not in evidence or stamp > evidence[symbol]['updated_at']:
+                            evidence[symbol] = dict(updated_at=stamp, recorded=recorded)
                 except (OSError, ValueError, KeyError, TypeError):
                     continue
             for row in snapshot['rows']:
-                source = evidence.get(row['market'])
+                source = evidence.get(row['symbol'])
                 if source:
                     row['reception_updated_at'] = source['updated_at']
-                    recorded = source['symbols'].get(row['symbol'], {})
+                    recorded = source['recorded']
                     row['received'] = {feed: recorded[feed.lower()].get('last_received_ns')
                                        for feed in FEEDS if feed.lower() in recorded}
+            # A displayed volume is valid only with a timestamp for today's query.
+            today = datetime.now(timezone(timedelta(hours=8))).date()
+            for row in snapshot['rows']:
+                stamp = row.get('volume_updated_at')
+                if not stamp:
+                    row['volume'] = None
+                    row['volume_state'] = 'unknown'
+                elif datetime.fromtimestamp(stamp, timezone(timedelta(hours=8))).date() != today:
+                    row['volume'] = None
+                    row['volume_state'] = 'historical'
+                else:
+                    row['volume_state'] = 'stale' if time.time()-stamp > 120 else 'fresh'
             summarize_reception(snapshot)
+            snapshot['historical_priority'] = report.get('historical_priority')
+            snapshot['discovery_progress'] = report.get('discovery_progress')
+            try:
+                cache = json.loads(self.report_path.with_name('historical_volume_cache.json').read_text(encoding='utf-8-sig'))
+                historical = {}
+                for market, meta in (report.get('historical_priority') or {}).items():
+                    entry = cache.get(market, {})
+                    if meta.get('source') not in ('database','cache') or entry.get('reference_date') != meta.get('reference_date'):
+                        continue
+                    ranked = sorted(entry.get('volumes',{}).items(), key=lambda pair:(-pair[1],pair[0]))
+                    historical.update({symbol:dict(volume=volume, rank=i+1, reference_date=entry['reference_date'])
+                                       for i,(symbol,volume) in enumerate(ranked)})
+                for row in snapshot['rows']:
+                    row['historical'] = historical.get(row['symbol'])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            snapshot['volume_query_stats'] = None
+            try:
+                stats = json.loads(self.report_path.with_name('volume_query_stats.json').read_text(encoding='utf-8-sig'))
+                if abs(time.time()-stats['updated_at']) <= 30:
+                    snapshot['volume_query_stats'] = stats
+                    for row in snapshot['rows']:
+                        row['volume_query'] = stats.get('symbol_status', {}).get(row['symbol'])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
             snapshot['served_at'] = time.time()
             snapshot['stale'] = time.time() - float(snapshot['updated_at'] or 0) > 30
             snapshot['tos_snapshot'] = report.get('tos_snapshot')

@@ -23,7 +23,7 @@ p.add_argument('--range-mult', type=float, default=2.0, help='当前振幅是历
 p.add_argument('--shadow-ratio', type=float, default=0.45, help='单侧影线占整个振幅的比例阈值')
 p.add_argument('--body-ratio', type=float, default=0.55, help='实体占整个振幅的比例上限(超过则不视为针脚)')
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
-p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时')
+p.add_argument('--market-open-hour', type=int, default=0, help='开始检测的本地小时 (默认0=全天检测)')
 p.add_argument('--bar-secs', type=int, default=60, help='单根K线秒数(默认60=1分钟)')
 p.add_argument('--grace-secs', type=float, default=3.0, help='迟到成交容忍窗口秒(过后才关账)')
 # Redis (分钟K线由 ppro8:tos:{symbol} 逐笔成交实时合成, 与 tos_trades_writer 同源)

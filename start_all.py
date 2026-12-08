@@ -2,7 +2,7 @@
 一键启动所有交易数据采集进程
 =====================================
 用法:
-    python start_all.py           # 启动全部 (每个进程打开独立窗口)
+    python start_all.py           # 启动全部（后台运行，日志写入文件）
     python start_all.py --dry-run # 仅打印命令，不实际启动
     python start_all.py --stop    # 停止全部
     python start_all.py --status  # 查看所有进程状态
@@ -18,6 +18,9 @@ import os
 import subprocess
 import json
 import socket
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
 
 # ──────────────────────────────────────────────────
 # 进程配置表
@@ -51,7 +54,7 @@ PROCESSES = [
     ),
     (
         "intra_spread",
-        [sys.executable, "intra_spread_trade_printer.py", "--watch", "1"],
+        [sys.executable, "intra_spread_trade_printer.py", "--file", "BL.txt", "--watch", "1"],
         "价差交易打印"
     ),
     (
@@ -96,7 +99,7 @@ PROCESSES = [
     ),
     (
         "slip_trade",
-        [sys.executable, "slip_trade_printer.py", "--watch", "1"],
+        [sys.executable, "slip_trade_printer.py", "--file", "BL.txt", "--watch", "1"],
         "滑点交易打印"
     ),
     (
@@ -128,7 +131,8 @@ def _ts():
 # ──────────────────────────────────────────────────
 
 PIDS_FILE = "pids.json"
-CREATE_NEW_CONSOLE = 0x00000010
+CREATE_NO_WINDOW = 0x08000000
+LOG_DIR = os.path.join("logs", "bl")
 
 def load_pids():
     if os.path.exists(PIDS_FILE):
@@ -157,7 +161,7 @@ def is_running(pid):
 
 def start_all(dry_run: bool = False):
     print(f"\n{C.BOLD}{C.CYAN}{'─'*60}{C.RESET}")
-    print(f"{C.BOLD}  一键启动 {len(PROCESSES)} 个进程 (独立窗口模式){C.RESET}")
+    print(f"{C.BOLD}  一键启动 {len(PROCESSES)} 个进程 (后台模式){C.RESET}")
     print(f"{C.BOLD}{C.CYAN}{'─'*60}{C.RESET}\n")
 
     pids = load_pids()
@@ -188,12 +192,17 @@ def start_all(dry_run: bool = False):
                     continue
 
         try:
-            # 拼接命令供 cmd /k 使用
-            cmd_str = subprocess.list2cmdline(cmd)
-            # cmd /k title name && python script.py ...
-            win_cmd = ["cmd", "/k", f"title {name} && {cmd_str}"]
-            
-            proc = subprocess.Popen(win_cmd, creationflags=CREATE_NEW_CONSOLE)
+            os.makedirs(LOG_DIR, exist_ok=True)
+            log_path = os.path.join(LOG_DIR, f"{name}.log")
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            with open(log_path, "ab") as log:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                    creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    env=env,
+                )
             pids[name] = proc.pid
             started += 1
             print(f"  {C.GREEN}✓ 启动{C.RESET} {name:<20} pid={proc.pid}  {C.GREY}{desc}{C.RESET}")
@@ -207,6 +216,7 @@ def start_all(dry_run: bool = False):
         print(f"\n{C.BOLD}{C.CYAN}{'─'*60}{C.RESET}")
         print(f"  启动完毕  新启动: {C.GREEN}{started}{C.RESET}"
               + (f"  失败: {C.RED}{len(failed)}{C.RESET}" if failed else ""))
+        print(f"  日志目录: {LOG_DIR}")
         print(f"{C.BOLD}{C.CYAN}{'─'*60}{C.RESET}\n")
 
     return failed
@@ -259,16 +269,16 @@ def print_status():
 
 def monitor_loop():
     """持续监控，每 10 秒刷新状态，Ctrl+C 退出（不会停进程）"""
-    print(f"\n{C.GREY}按 Ctrl+C 退出监控（不会停止独立窗口的进程）{C.RESET}\n")
+    print(f"\n{C.GREY}按 Ctrl+C 退出监控（不会停止后台进程）{C.RESET}\n")
     try:
         while True:
             # 清屏
             os.system('cls' if os.name == 'nt' else 'clear')
-            print(f"{C.BOLD}{C.CYAN}  交易进程监控 (独立窗口)  {_ts()}{C.RESET}")
+            print(f"{C.BOLD}{C.CYAN}  交易进程监控 (后台)  {_ts()}{C.RESET}")
             print_status()
             time.sleep(10)
     except KeyboardInterrupt:
-        print(f"\n{C.GREY}已退出监控（子进程仍在独立窗口中运行）{C.RESET}\n")
+        print(f"\n{C.GREY}已退出监控（子进程仍在后台运行）{C.RESET}\n")
 
 # ──────────────────────────────────────────────────
 # 入口
@@ -276,7 +286,7 @@ def monitor_loop():
 
 def main():
     parser = argparse.ArgumentParser(
-        description='一键启动/停止/监控所有交易采集进程 (独立窗口版)',
+        description='一键启动/停止/监控所有交易采集进程 (后台版)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
@@ -335,7 +345,7 @@ def main():
     start_all(dry_run=False)
 
     if args.no_monitor:
-        print(f"{C.GREY}已启动全部进程（独立窗口模式，子进程在后台运行）{C.RESET}\n")
+        print(f"{C.GREY}已启动全部进程（后台模式，子进程在后台运行）{C.RESET}\n")
         return
 
     monitor_loop()

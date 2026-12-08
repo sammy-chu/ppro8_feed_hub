@@ -85,6 +85,23 @@ class MonitorTests(unittest.TestCase):
             snapshot = json.loads(SnapshotStore(path, root).read())
             self.assertEqual(snapshot['rows'][0]['reception'], 'unknown')
 
+    def test_reception_from_differently_named_archive_group(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            report = self.report()
+            report['recording_session_id'] = 'current-session'
+            path = root/'report.json'
+            path.write_text(json.dumps(report))
+            archive = root/'combined-list'/'2026-11-30'
+            archive.mkdir(parents=True)
+            now = datetime.now(timezone.utc).isoformat()
+            coverage = dict(session_id='current-session', updated_at=now, started_at=now,
+                            symbols={'A.BL': {f: dict(last_received_ns=123) for f in ('tos','l2','l1')}})
+            (archive/'coverage_current.json').write_text(json.dumps(coverage))
+            snapshot = json.loads(SnapshotStore(path, root).read())
+            self.assertEqual(snapshot['rows'][0]['received'], dict(TOS=123, L2=123, L1=123))
+            self.assertEqual(snapshot['markets'][0]['received_feeds']['TOS'], 1)
+
     def test_cache_refresh_and_stale(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'report.json'

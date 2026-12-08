@@ -50,6 +50,7 @@ import argparse
 import threading
 import datetime
 import xml.etree.ElementTree as ET
+from urllib.parse import urlencode
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -58,7 +59,12 @@ from recording_ipc import RecordingBridge
 from callback_diagnostics import stage, timed_lock, measured
 from hub_subscriptions import SubscriptionManager, load_active_volumes, subscription_allowed
 from ppro8_request_control import RequestControl
+from pathlib import Path
+from historical_volume_priority import load_history
 from volume_polling import VolumePolling
+from volume_query_stats import VolumeQueryStats, QueryFailure, parse_volume_snapshot
+from recording_ipc import atomic_json as write_volume_stats
+_volume_stats = VolumeQueryStats()
 from tos_snapshot_jobs import SnapshotWorker, queue_directory
 from detection_common.quote_history import QuoteHistory
 
@@ -117,6 +123,7 @@ parser.add_argument('--subscription-retry-delay', type=float, default=5, help='�
 parser.add_argument('--subscription-request-interval', type=float, default=0.01, help='订阅 API 调用最小间隔秒')
 parser.add_argument('--subscription-report', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'subscription_status.json'), help='订阅结果及失败清单 JSON')
 parser.add_argument('--group-size',    type=int,   default=100,    help='每个 UDP 端口订阅的股票数')
+parser.add_argument('--no-historical-priority', action='store_true', help='禁用历史成交量排名，回退原列表注册和查询优先级')
 parser.add_argument('--lv1-interval',  type=int,   default=30,     help='同一股票两次 GetLv1 调度的最小间隔秒；实际受请求预算影响')
 parser.add_argument('--lv1-workers',   type=int,   default=50,     help='GetLv1 并发线程数')
 parser.add_argument('--max-levels',    type=int,   default=20,     help='L2 每侧最多保留档数(写入Redis前截断)')
@@ -133,6 +140,9 @@ parser.add_argument('--record-shards', type=int, default=32, help='Raw file part
 parser.add_argument('--record-queue-size', type=int, default=100000, help='Raw recording queue capacity')
 parser.add_argument('--record-max-open-files', type=int, default=512, help='Raw recording file handle limit')
 parser.add_argument('--record-all', action='store_true', help='Record received raw L1/L2/TOS with coverage reports; does not enable inactive subscriptions')
+parser.add_argument('--subscription-order', choices=('file', 'volume'), default='file', help='Subscription order: whitelist file order (default) or dynamic volume priority')
+parser.add_argument('--verify-suffix-file', default=None, help='After whitelist subscriptions complete, verify bare symbols against NQ/AM/NY using rate-limited L1 snapshots')
+parser.add_argument('--stop-file', default=None, help='Exit cleanly when this file exists')
 parser.add_argument('--subscribe-all', action='store_true', help='Explicitly subscribe inactive whitelist symbols too (high request volume)')
 parser.add_argument('--api-subscription-rate', type=float, default=10, help='Subscription HTTP attempts per second')
 parser.add_argument('--api-snapshot-rate', type=float, default=10, help='GetLv1 HTTP attempts per second')
@@ -141,6 +151,7 @@ parser.add_argument('--api-queue-soft', type=int, default=500)
 parser.add_argument('--api-queue-hard', type=int, default=1000)
 parser.add_argument('--api-queue-resume', type=int, default=200)
 parser.add_argument('--api-control-file', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs', 'api_control.json'))
+parser.add_argument('--priority-symbol', action='append', default=['NET.NY'], help='Highest subscription priority symbol; repeatable, default NET.NY')
 parser.add_argument('--l2-raw-symbol', action='append', default=[],
                     help='逐条保存该股票的 L2 原始消息，可重复指定；默认不录制')
 parser.add_argument('--l2-raw-output', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'market_archive'),
@@ -206,7 +217,6 @@ def cleanup_redis_data():
     patterns = (
         f"{PFX}:l1:*",
         f"{PFX}:l2:*",
-        f"{PFX}:lv1:*",
         f"{PFX}:tos:*",
         f"{PFX}:hub:*",
     )
@@ -560,39 +570,46 @@ def unsubscribe_l2():
 def _fetch_lv1_one(sym: str):
     if not subscription_allowed(sym, args.tr_subscription_start):
         return None
-    response = get_client()._http_get(f'GetLv1?symbol={sym}')
-    text = response.content if response.success else None
-    if not text:
+    started = time.monotonic()
+    response = get_client()._http_get('GetLv1?' + urlencode({'symbol': sym}))
+    elapsed = (time.monotonic()-started)*1000
+    if not response.success:
+        detail = response.error_message or response.content or ''
+        if response.status_code == 0:
+            reason = ('deferred' if 'paused' in str(detail).lower() else
+                      'timeout' if 'timed out' in str(detail).lower() or 'timeout' in str(detail).lower()
+                      else 'connection_error')
+        else:
+            reason = 'http_error'
+        _volume_stats.record(sym, reason, elapsed, f'{response.status_code}: {detail}')
+        if reason != 'deferred':
+            get_scheduler = getattr(_volume_stats, 'scheduler', None)
+            if get_scheduler:
+                get_scheduler.outcome(sym, False)
         return None
     try:
-        root = ET.fromstring(text.strip())
-        node = root if root.tag == 'Level1Data' else root.find('.//Level1Data')
-        if node is None:
-            return None
-        def _f(k):
-            v = node.get(k)
-            try: return float(v) if v not in (None, '', '0') else None
-            except Exception: return None
-        def _i(k):
-            v = node.get(k)
-            try: return int(float(v)) if v not in (None, '') else None
-            except Exception: return None
-        return sym, {
-            'open':   _f('OpenPrice'),
-            'high':   _f('HighPrice'),
-            'low':    _f('LowPrice'),
-            'last':   _f('LastPrice'),
-            'close':  _f('ClosePrice'),
-            'volume': _i('Volume'),
-            'ts':     time.time(),
-        }
-    except Exception:
+        data = parse_volume_snapshot(response.content)
+    except QueryFailure as exc:
+        _volume_stats.record(sym, exc.reason, elapsed, str(exc))
+        if getattr(_volume_stats, 'scheduler', None):
+            _volume_stats.scheduler.outcome(sym, False)
         return None
+    return sym, data, elapsed
+
 
 def _lv1_loop(symbols: list, subscriptions):
-    scheduler = VolumePolling(symbols, args.tr_subscription_start, args.lv1_interval)
+    scheduler = VolumePolling(symbols, args.tr_subscription_start, args.lv1_interval, historical_volumes=subscriptions.historical_volumes)
+    subscriptions.volume_scheduler = scheduler
+    _volume_stats.scheduler = scheduler
+    last_stats = 0
     with ThreadPoolExecutor(max_workers=min(args.lv1_workers, 10)) as ex:
         while not _stop.is_set():
+            if time.monotonic()-last_stats >= 5:
+                try:
+                    write_volume_stats(Path(args.subscription_report).with_name('volume_query_stats.json'), _volume_stats.snapshot())
+                except Exception as exc:
+                    logger.warning('[GetLv1] 查询统计发布失败: %s', exc)
+                last_stats = time.monotonic()
             control = get_client().request_control
             if control is not None:
                 state = control.snapshot()
@@ -600,27 +617,40 @@ def _lv1_loop(symbols: list, subscriptions):
                     _stop.wait(1)
                     continue
             registered, volumes = subscriptions.volume_polling_inputs()
+            subscriptions.discovery_progress = scheduler.progress(registered)
             batch = scheduler.next_batch(registered, volumes)
             if not batch:
                 _stop.wait(1)
                 continue
             results = list(ex.map(_fetch_lv1_one, batch))
+            persisted = False
             try:
                 pipe = get_redis().pipeline(transaction=False)
                 for result in results:
                     if result is None:
                         continue
-                    sym, data = result
+                    sym, data, elapsed = result
                     fields = {k: v for k, v in data.items() if v is not None}
                     if fields:
-                        pipe.hset(f"{PFX}:lv1:{sym}", mapping=fields)
+                        key = f"{PFX}:lv1:{sym}"
+                        pipe.eval("redis.call('DEL',KEYS[1]); return redis.call('HSET',KEYS[1],unpack(ARGV))", 1, key,
+                                  *[v for pair in fields.items() for v in pair])
                 pipe.execute()
-                subscriptions.note_volume_times(results)
+                persisted = True
+                for result in results:
+                    if result is not None:
+                        _volume_stats.record(result[0], 'updated', result[2])
+                        scheduler.outcome(result[0], True)
+                subscriptions.note_volume_times([r[:2] if r else None for r in results])
                 active = {sym: data['volume'] for result in results if result is not None
-                          for sym, data in [result] if data.get('volume', 0) and data['volume'] > 0}
+                          for sym, data, elapsed in [result] if data.get('volume', 0) and data['volume'] > 0}
                 if active:
                     subscriptions.promote_active(active)
             except Exception as exc:
+                for result in results:
+                    if result is not None and not persisted:
+                        _volume_stats.record(result[0], 'redis_error', result[2], str(exc), fetched=True)
+                        scheduler.outcome(result[0], False)
                 logger.error("[GetLv1] 快照更新失败: %s", exc)
 
 # ══════════════════════════════════════════════════════════════════
@@ -638,6 +668,12 @@ def _heartbeat_loop(symbols: list):
         logger.error("[心跳] 写入订阅集合失败: %s", e)
     while not _stop.is_set():
         try:
+            if r.scard(sym_key) != len(set(symbols)):
+                pipe = r.pipeline(transaction=True)
+                pipe.delete(sym_key)
+                if symbols:
+                    pipe.sadd(sym_key, *symbols)
+                pipe.execute()
             r.set(f"{PFX}:hub:heartbeat", time.time(), ex=int(args.heartbeat_interval * 5))
         except Exception as e:
             logger.error("[心跳] 写入失败: %s", e)
@@ -656,6 +692,14 @@ signal.signal(signal.SIGINT,  _handle_signal)
 
 def main():
     global _l2_raw_recorder, L2_UDP_BASE
+    # Reject duplicate recording instances before requests or Redis cleanup.
+    if args.record_backend == 'ipc' and (args.record_all or args.l2_raw_symbol):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(('127.0.0.1', args.record_ipc_port))
+            except OSError as exc:
+                logger.error('Recording port %d is unavailable; check for an existing Hub. Startup cancelled before Redis cleanup: %s', args.record_ipc_port, exc)
+                return
     symbols = load_symbols()
     if not symbols:
         sys.exit(1)
@@ -687,6 +731,8 @@ def main():
         db=args.redis_db, password=args.redis_password, decode_responses=True,
         socket_connect_timeout=5, socket_timeout=5)
 
+    historical_volumes, history_metadata = ({}, {}) if args.no_historical_priority else load_history(symbols, Path(args.subscription_report).with_name('historical_volume_cache.json'))
+    logger.info('[历史排名] %s', history_metadata)
     subscriptions = SubscriptionManager(
         get_client(), symbols, args.group_size, TOS_UDP_BASE,
         {'tos': _on_tos, 'l2': _on_l2_l1}, _stop, args.subscription_report,
@@ -696,15 +742,24 @@ def main():
         request_interval=args.subscription_request_interval,
         workers=args.subscription_workers,
         report_interval=args.subscription_report_interval,
-        priority_symbols=args.l2_raw_symbol,
+        priority_symbols=list(dict.fromkeys(args.priority_symbol + args.l2_raw_symbol)),
         subscribe_all=args.subscribe_all,
         tr_start=args.tr_subscription_start,
         activity_loader=lambda: load_active_volumes(activity_redis, symbols, PFX),
         activity_refresh=args.subscription_active_refresh,
-        active_burst=args.subscription_active_burst)
+        active_burst=args.subscription_active_burst,
+        historical_volumes=historical_volumes, file_order=args.subscription_order == 'file')
+    for offset in range(0, len(symbols), 500):
+        batch = symbols[offset:offset+500]
+        pipe = activity_redis.pipeline(transaction=False)
+        for symbol in batch:
+            pipe.hgetall(f'{PFX}:lv1:{symbol}')
+        from hub_subscriptions import snapshot_today
+        subscriptions.note_volume_times([(symbol, values) for symbol, values in zip(batch, pipe.execute()) if snapshot_today(values)])
+    subscriptions.historical_priority = history_metadata
     L2_UDP_BASE = subscriptions.ranges['l2'][0]
     logger.info('UDP port ranges: %s', subscriptions.ranges)
-    logger.info('TR 订阅开放时间: 北京时间 %s；活跃股票按累计成交量降序调度', args.tr_subscription_start)
+    logger.info('TR 订阅开放时间: 北京时间 %s；订阅顺序=%s', args.tr_subscription_start, args.subscription_order)
     logger.info('订阅范围: %s；原始录制: %s',
                 '全量（显式 --subscribe-all）' if args.subscribe_all else '普通股仅注册 L1，活跃后补齐 TOS/L2/L1 推送',
                 'L1/L2/TOS' if args.record_all else '仅指定股票 L2')
@@ -785,6 +840,13 @@ def main():
                 return not seen and subscriptions.tos_snapshot_eligible(symbol)
             worker = SnapshotWorker(directory, session_id, get_client(), _stop, eligible_snapshot)
             threads.append(threading.Thread(target=worker.run, daemon=True, name='TosSnapshots'))
+    verification_file = args.verify_suffix_file
+    if verification_file:
+        from suffix_verification import run_verification
+        threads.append(threading.Thread(target=run_verification,
+            args=(get_client(), subscriptions, _stop, verification_file,
+                  Path(args.subscription_report).with_name('suffix_verification.json')),
+            daemon=True, name='SuffixVerification'))
     for t in threads:
         t.start()
 
@@ -793,6 +855,9 @@ def main():
     try:
         while not _stop.is_set():
             time.sleep(1)
+            if args.stop_file and Path(args.stop_file).exists():
+                _stop.set()
+                break
             if _l2_raw_recorder is not None:
                 _l2_raw_recorder.check_health()
                 if time.monotonic() - last_coverage >= 10:

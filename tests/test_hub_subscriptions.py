@@ -121,7 +121,7 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_load_volumes_ignores_invalid_and_nonfinite_values(self):
         client = MagicMock()
-        client.pipeline.return_value.execute.return_value = ['10', 'nan', 'inf', '-1', None, 'bad']
+        client.pipeline.return_value.execute.return_value = [{'volume':v,'ts':time.time()} for v in ['10', 'nan', 'inf', '-1', None, 'bad']]
         self.assertEqual(load_active_volumes(client, list('ABCDEF')), {'A': 10})
 
     def manager(self, folder, client, symbols=None, **kw):
@@ -133,6 +133,46 @@ class SubscriptionTests(unittest.TestCase):
             {'tos': 'tos_callback', 'l2': 'l2_callback'}, threading.Event(),
             Path(folder)/'status.json', {'tos': [], 'l2': []}, retry_delay=kw.pop('retry_delay', 0),
             request_interval=0, **kw)
+
+    def test_report_permission_failure_recovers_without_stopping_hub(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager=self.manager(folder,Client())
+            manager.report_interval=0
+            calls=[]
+            def save():
+                calls.append(1)
+                if len(calls)==1:
+                    raise PermissionError('busy')
+                manager._report_stop.set()
+            with patch.object(manager,'save_report',side_effect=save),self.assertLogs('hub_subscriptions',level='ERROR'):
+                manager._report_loop()
+            self.assertFalse(manager.stop.is_set())
+            self.assertIsNone(manager._report_error)
+            self.assertGreaterEqual(len(calls),2)
+
+    def test_persistent_report_io_failure_does_not_stop_hub(self):
+        with tempfile.TemporaryDirectory() as folder:
+            manager=self.manager(folder,Client())
+            def save():
+                manager._report_stop.set()
+                raise OSError('disk unavailable')
+            with patch.object(manager,'save_report',side_effect=save),self.assertLogs('hub_subscriptions',level='ERROR'):
+                manager._report_loop()
+            self.assertFalse(manager.stop.is_set())
+            self.assertIsInstance(manager._report_error,OSError)
+
+    def test_historical_rank_prioritizes_registration_without_replanning_ports(self):
+        with tempfile.TemporaryDirectory() as folder:
+            symbols=['A.BL','Z.BL','T.TR']
+            clock=lambda:datetime(2026,11,17,9,tzinfo=timezone(timedelta(hours=8)))
+            original=self.manager(folder,Client(),symbols,active_symbols=[],wall_clock=clock)
+            ranked=self.manager(folder,Client(),symbols,active_symbols=[],wall_clock=clock,
+                                historical_volumes={'Z.BL':1000,'T.TR':99999,'A.BL':10})
+            self.assertEqual([(b['port'],[t['symbol'] for t in b['tasks']]) for b in original.batches],
+                             [(b['port'],[t['symbol'] for t in b['tasks']]) for b in ranked.batches])
+            self.assertEqual(ranked._take_ready()[1]['symbol'],'Z.BL')
+            self.assertEqual(ranked._take_ready()[1]['symbol'],'A.BL')
+            self.assertIsNone(ranked._take_ready())
 
     def test_full_universe_nonoverlapping_ports(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as folder:
@@ -462,7 +502,7 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_active_loader_counts_positive_volume_only(self):
         client=MagicMock()
-        client.pipeline.return_value.execute.return_value=['1','100','2',None,'bad','0']
+        client.pipeline.return_value.execute.return_value=[{'volume':v,'ts':time.time()} for v in ['1','100','2',None,'bad','0']]
         self.assertEqual(load_active_symbols(client,list('ABCDEF')),{'A','B','C'})
 
     def test_background_activity_refresh_promotes_new_symbol(self):
@@ -501,3 +541,24 @@ class SubscriptionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FileOrderTests(unittest.TestCase):
+    def test_file_order_overrides_activity_and_historical_rank(self):
+        manager = SubscriptionManager.__new__(SubscriptionManager)
+        manager.file_order = True
+        manager.priority_symbols = set()
+        manager.active_symbols = {'B.NQ'}
+        manager.active_volumes = {'B.NQ': 1000000}
+        manager.historical_volumes = {'B.NQ': 2000000}
+        self.assertEqual(manager._priority('A.AM'), manager._priority('B.NQ'))
+        self.assertLess(manager._task_rank(dict(order_rank=0)), manager._task_rank(dict(order_rank=3)))
+
+
+class ExplicitPriorityTests(unittest.TestCase):
+    def test_priority_beats_file_order(self):
+        manager = SubscriptionManager.__new__(SubscriptionManager)
+        manager.file_order = True
+        manager.priority_symbols = {'NET.NY'}
+        self.assertLess(manager._task_rank(dict(symbol='NET.NY', order_rank=300)),
+                        manager._task_rank(dict(symbol='SOXL.AM', order_rank=0)))

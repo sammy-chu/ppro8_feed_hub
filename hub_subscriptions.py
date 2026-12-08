@@ -3,7 +3,6 @@ import json
 import math
 from datetime import datetime, timezone, timedelta
 import logging
-import os
 from pathlib import Path
 import time
 import threading
@@ -12,28 +11,36 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import xml.etree.ElementTree as ET
 
 from ppro8_models import FeedType, OutputStatus, RegisterRequest, SetOutputRequest
+from recording_ipc import atomic_json
 
 LOG = logging.getLogger(__name__)
 
 
-def load_active_volumes(redis_client, symbols, prefix='ppro8'):
-    """返回当日累计成交量大于 0 的股票及其成交量。
+def snapshot_today(values):
+    try:
+        stamp = float(values.get('ts', 0))
+        now = time.time()
+        zone = timezone(timedelta(hours=8))
+        return (math.isfinite(stamp) and 0 < stamp <= now + 5
+                and datetime.fromtimestamp(stamp, zone).date() == datetime.fromtimestamp(now, zone).date())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
 
-    读取 ppro8:lv1:{symbol} 快照(由 hub 的 GetLv1 轮询写入)的 volume 字段。
-    快照是当日数据，只要 volume > 0 即视为活跃，不再校验时间戳新鲜度。
-    """
+
+def load_active_volumes(redis_client, symbols, prefix='ppro8'):
+    """Only today's timestamped snapshots contribute to current activity."""
     active = {}
     for offset in range(0, len(symbols), 500):
         batch = symbols[offset:offset+500]
         pipe = redis_client.pipeline(transaction=False)
         for symbol in batch:
-            pipe.hget(f'{prefix}:lv1:{symbol}', 'volume')
-        for symbol, value in zip(batch, pipe.execute()):
+            pipe.hgetall(f'{prefix}:lv1:{symbol}')
+        for symbol, values in zip(batch, pipe.execute()):
             try:
-                volume = float(value) if value is not None else 0
-                if math.isfinite(volume) and volume > 0:
+                volume = float(values.get('volume', 0))
+                if snapshot_today(values) and math.isfinite(volume) and volume > 0:
                     active[symbol] = volume
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, AttributeError):
                 continue
     return active
 
@@ -94,7 +101,7 @@ class SubscriptionManager:
                  report_path, ports, retry_rounds=3, retry_delay=5,
                  request_interval=0.01, workers=4, report_interval=5, priority_symbols=(), active_symbols=(),
                  activity_loader=None, activity_refresh=30, active_burst=9, subscribe_all=False,
-                 tr_start='14:50', wall_clock=None):
+                 tr_start='14:50', wall_clock=None, historical_volumes=None, file_order=False):
         if group_size < 1 or retry_rounds < 0 or retry_delay < 0 or request_interval < 0 or workers < 1 or report_interval <= 0 or activity_refresh <= 0 or active_burst < 1:
             raise ValueError('Invalid subscription limits')
         count = (len(symbols) + group_size - 1) // group_size
@@ -122,6 +129,9 @@ class SubscriptionManager:
         self.active_symbols = {s.upper() for s in active_symbols}
         self.active_volumes = {s.upper(): float(v) for s, v in active_symbols.items()} if isinstance(active_symbols, dict) else {}
         self.volume_samples = {}
+        self.volume_day = datetime.now(timezone(timedelta(hours=8))).date()
+        self.file_order = file_order
+        self.historical_volumes = historical_volumes or {}
         subscription_allowed('VALIDATE.TR', tr_start)
         self.tr_start, self.wall_clock = tr_start, wall_clock
         self._held = set()
@@ -185,7 +195,15 @@ class SubscriptionManager:
 
     def volume_polling_inputs(self):
         with self._state_lock:
-            return self.registered_l1_symbols(), dict(self.active_volumes)
+            day = datetime.now(timezone(timedelta(hours=8))).date()
+            if day != self.volume_day:
+                self.active_volumes.clear()
+                self.volume_samples.clear()
+                self.active_symbols.clear()
+                self.volume_day = day
+            ready = {t['symbol'] for _, t in self._items if t['feedtype'] == 'L1' and t['registered']
+                     and time.monotonic()-t.get('registered_at', 0) >= 2}
+            return ready, dict(self.active_volumes)
 
     def tos_snapshot_eligible(self, symbol):
         with self._state_lock:
@@ -199,16 +217,27 @@ class SubscriptionManager:
                 if result is not None:
                     symbol, values = result
                     if values.get('volume') is not None:
-                        self.volume_samples[symbol] = (values['volume'], values['ts'])
+                        self.volume_samples[symbol] = (float(values['volume']), float(values['ts']))
+                        if float(values['volume']) == 0:
+                            self.active_volumes.pop(symbol, None)
+                            self.active_symbols.discard(symbol)
 
     def _priority(self, symbol):
+        if self.file_order:
+            return 0
         return 0 if symbol in self.priority_symbols else (1 if symbol in self.active_symbols else 2)
 
     def _task_rank(self, task):
         rank = task['order_rank']
+        if task.get('symbol') in self.priority_symbols:
+            return (-float('inf'), rank)
+        if self.file_order:
+            return (0, rank)
         if task['priority'] == 2 and task['symbol'].endswith('.TR'):
             rank -= self.tr_discovery_offset
-        return (-self.active_volumes.get(task['symbol'], 0), rank)
+        volume = (self.historical_volumes.get(task['symbol'], 0) if task['priority'] == 2
+                  else self.active_volumes.get(task['symbol'], 0))
+        return (-volume, rank)
 
     def _allowed(self, symbol):
         return subscription_allowed(symbol, self.tr_start, self.wall_clock() if self.wall_clock else None)
@@ -373,6 +402,7 @@ class SubscriptionManager:
                     raise RuntimeError(f'Register rejected: {getattr(result, "status_code", None)} {str(getattr(result, "content", ""))[:200]}')
                 with self._state_lock:
                     task['registered'] = True
+                    task['registered_at'] = time.monotonic()
             with self._state_lock:
                 if task.get('register_only'):
                     # Promotion checks the same lock, so it cannot skip SetOutput by racing here.
@@ -399,11 +429,19 @@ class SubscriptionManager:
                 task['active'] = False
 
     def _report_loop(self):
+        def publish():
+            try:
+                self.save_report()
+                self._report_error = None
+            except OSError as exc:
+                # Replaceable monitoring telemetry must not stop market ingestion.
+                self._report_error = exc
+                LOG.exception('Subscription report write failed; Hub continues, retrying next interval')
         try:
             while not self._report_stop.is_set():
-                self.save_report()
+                publish()
                 self._report_stop.wait(self.report_interval)
-            self.save_report()
+            publish()
         except Exception as exc:
             self._report_error = exc
             self.stop.set()
@@ -539,6 +577,9 @@ class SubscriptionManager:
                                  for feed, flags in feed_states.items()}))
             summary['pending'] = summary['total']-summary['configured']
             summary['failed'], summary['in_progress'] = len(failures), len(active)
+            active_tasks = [t for _, t in self._items if t['symbol'] in self.active_symbols]
+            active_conf = sum(bool(t['output']) for t in active_tasks)
+            active_total = len(active_tasks)
             sample_at = time.monotonic()
             elapsed = sample_at-self._progress_sample[0]
             recent_rate = max(0, summary['configured']-self._progress_sample[1])/elapsed if elapsed > 0 else 0
@@ -556,22 +597,16 @@ class SubscriptionManager:
                 active_volumes=dict(self.active_volumes),
                 recording_session_id=getattr(self, 'recording_session_id', None),
                 tos_snapshot=getattr(self, 'tos_snapshot', None),
+                historical_priority=getattr(self, 'historical_priority', None),
+                discovery_progress=getattr(self, 'discovery_progress', None),
                 volume_updated_at={s: self.volume_samples[s][1] for s, v in self.active_volumes.items()
                                    if s in self.volume_samples and self.volume_samples[s][0] == v},
                 request_control=self.client.request_control.snapshot()
                     if getattr(self.client, 'request_control', None) is not None else None,
                 recent_configured_per_second=recent_rate,
                 estimated_pending_seconds=summary['pending']/recent_rate if recent_rate > 0 else None)
-        # JSON serialization and disk fsync occur without the state lock.
-        self.report_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.report_path.with_suffix(self.report_path.suffix+'.tmp')
-        with temporary.open('w', encoding='utf-8') as f:
-            json.dump(report, f, ensure_ascii=False, separators=(',', ':'))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, self.report_path)
-        active_conf = tiers['P1']['configured']
-        active_total = tiers['P1']['total']
+        # Serialization and bounded Windows sharing retries occur outside the lock.
+        atomic_json(self.report_path, report)
         LOG.info('订阅进度: 总体 %d/%d 失败 %d | 活跃 %d 只 已订 %d/%d | state=%s',
                  summary['configured'], summary['total'], summary['failed'],
                  report['active_symbols_count'], active_conf, active_total, report['state'])

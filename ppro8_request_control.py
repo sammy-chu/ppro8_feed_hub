@@ -132,6 +132,7 @@ class RequestControl:
         self.acquire(kind, probe)
         start = self.clock()
         success = False
+        error_summary = None
         try:
             response = method(url, timeout=timeout)
             self.observe(response.text)
@@ -143,17 +144,22 @@ class RequestControl:
                                       for n in xml.iter('Success'))
                 except ET.ParseError:
                     pass
+            if not success:
+                error_summary = f'HTTP {response.status_code}: {response.text[:240]}'
             if success and kind == 'Register' and params.get('symbol') and not probe:
                 with self.lock:
                     self.probe_path = kind + '?' + parsed.query
             return response
+        except Exception as exc:
+            error_summary = f'{type(exc).__name__}: {str(exc)[:240]}'
+            raise
         finally:
             with self.lock:
                 self.errors[kind] += not success
                 self.retries[kind] += bool(retry)
                 self.last_request = dict(type=kind, symbol=params.get('symbol', [''])[0],
                                          feed=params.get('feedtype', [''])[0], retry=bool(retry),
-                                         probe=probe, success=success, at=self.wall(),
+                                         probe=probe, success=success, error_summary=error_summary, at=self.wall(),
                                          elapsed_ms=round((self.clock()-start)*1000, 2))
                 self.recent_requests.append(self.last_request)
 

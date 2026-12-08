@@ -51,7 +51,7 @@ p.add_argument('--move-abs', type=float, default=0.05, help='触发窗价格波�
 p.add_argument('--retrace-ratio', type=float, default=1.0/3, help='回撤门槛/定向幅度(默认1/3)')
 p.add_argument('--cooldown-secs', type=float, default=0.0, help='命中后冷却秒(默认0=不冷却)')
 p.add_argument('--rearm-secs', type=float, default=0.0, help='监管期失败后静默秒(默认0)')
-p.add_argument('--market-open-hour', type=int, default=14, help='开盘小时(本地时间>=才检测)')
+p.add_argument('--market-open-hour', type=int, default=0, help='开始检测的本地小时 (默认0=全天检测)')
 # ── 运维 ──
 p.add_argument('--truncate-on-start', action='store_true', help='启动时清空表')
 p.add_argument('--dry-run', action='store_true', help='不写库, 只打日志')
